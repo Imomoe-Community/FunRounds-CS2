@@ -12,6 +12,53 @@ use plugify::{Arr, Mat4x4, Str, Var, Vec2, Vec3, Vec4, scope};
 #[allow(unused_imports)]
 use std::sync::RwLock;
 
+/// Clears a bit in the TransmitEntity bitvec, marking an entity as not transmittable.
+///
+/// # Arguments
+/// * `info` - (ptr64): Pointer to the CCheckTransmitInfo structure.
+/// * `entityHandle` - (int32): The handle of the entity to mark as not transmittable.
+#[track_caller]
+#[allow(dead_code, non_snake_case)]
+pub fn ClearTransmitInfoEntity(info: usize, entityHandle: i32) {
+    unsafe { __s2sdk_ClearTransmitInfoEntity.expect("ClearTransmitInfoEntity function was not found")(info, entityHandle) }
+}
+pub type _ClearTransmitInfoEntity = unsafe extern "C" fn(usize, i32);
+#[allow(dead_code, non_upper_case_globals)]
+#[unsafe(no_mangle)]
+pub static mut __s2sdk_ClearTransmitInfoEntity: Option<_ClearTransmitInfoEntity> = None;
+
+/// Sets a bit in the TransmitNonPlayers bitvec, marking a non-player entity as transmittable.
+///
+/// # Arguments
+/// * `info` - (ptr64): Pointer to the CCheckTransmitInfo structure.
+/// * `entityHandle` - (int32): The index of the non-player entity to mark as transmittable.
+#[track_caller]
+#[allow(dead_code, non_snake_case)]
+pub fn SetTransmitInfoNonPlayer(info: usize, entityHandle: i32) {
+    unsafe { __s2sdk_SetTransmitInfoNonPlayer.expect("SetTransmitInfoNonPlayer function was not found")(info, entityHandle) }
+}
+pub type _SetTransmitInfoNonPlayer = unsafe extern "C" fn(usize, i32);
+#[allow(dead_code, non_upper_case_globals)]
+#[unsafe(no_mangle)]
+pub static mut __s2sdk_SetTransmitInfoNonPlayer: Option<_SetTransmitInfoNonPlayer> = None;
+
+/// Gets the player slot value from the CCheckTransmitInfo.
+///
+/// # Arguments
+/// * `info` - (ptr64): Pointer to the CCheckTransmitInfo structure.
+///
+/// # Returns - (int32):
+/// The player slot value, or -1 if info is null.
+#[track_caller]
+#[allow(dead_code, non_snake_case)]
+pub fn GetTransmitInfoPlayerSlot(info: usize) -> i32 {
+    unsafe { __s2sdk_GetTransmitInfoPlayerSlot.expect("GetTransmitInfoPlayerSlot function was not found")(info) }
+}
+pub type _GetTransmitInfoPlayerSlot = unsafe extern "C" fn(usize) -> i32;
+#[allow(dead_code, non_upper_case_globals)]
+#[unsafe(no_mangle)]
+pub static mut __s2sdk_GetTransmitInfoPlayerSlot: Option<_GetTransmitInfoPlayerSlot> = None;
+
 /// Gets all hidden entity handles for a player.
 ///
 /// # Arguments

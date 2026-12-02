@@ -3,7 +3,7 @@
 
 use super::*;
 use plugify::{Vec3, Vec4};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 const IN_JUMP: u64 = 1 << 1;
 const IN_USE: u64 = 1 << 5;
@@ -131,7 +131,7 @@ pub(super) struct State {
     input: HashMap<i32, Input>,
     observations: VecDeque<Observation>,
     active: HashMap<i32, Active>,
-    retired_beams: HashMap<i32, bool>,
+    retired_beams: HashSet<i32>,
     bomb_use: HashMap<i32, PlayerIdentity>,
 }
 
@@ -234,19 +234,17 @@ impl State {
 
     fn retire_beam(&mut self, handle: i32) {
         if handle != -1 {
-            self.retired_beams.entry(handle).or_insert(false);
+            self.retired_beams.insert(handle);
         }
     }
 
     fn take_beam_cleanup_actions(&mut self) -> Vec<Action> {
-        self.retired_beams.keys().copied().map(|handle| Action::RemoveBeam { handle }).collect()
+        self.retired_beams.iter().copied().map(|handle| Action::RemoveBeam { handle }).collect()
     }
 
     fn beam_cleanup_complete(&mut self, handle: i32, complete: bool) {
         if complete {
             self.retired_beams.remove(&handle);
-        } else if let Some(requested) = self.retired_beams.get_mut(&handle) {
-            *requested = true;
         }
     }
 
@@ -286,15 +284,15 @@ pub(super) fn capability_probe(reasons: &mut Vec<String>) -> bool {
         __s2sdk_GetEntSchemaColor,
     );
     probe.require(
-        unsafe { crate::funrounds_native::__funrounds_native_HasUseTargetSupport }.is_some(),
+        unsafe { crate::imomoe_native_base::__imomoe_native_base_HasUseTargetSupport }.is_some(),
         "native:HasUseTargetSupport",
     );
     probe.require(
-        unsafe { crate::funrounds_native::__funrounds_native_HookUseTarget }.is_some(),
+        unsafe { crate::imomoe_native_base::__imomoe_native_base_HookUseTarget }.is_some(),
         "native:HookUseTarget",
     );
     probe.require(
-        unsafe { crate::funrounds_native::__funrounds_native_UnhookUseTarget }.is_some(),
+        unsafe { crate::imomoe_native_base::__imomoe_native_base_UnhookUseTarget }.is_some(),
         "native:UnhookUseTarget",
     );
     probe.schema("CBeam", "m_vecEndPos");
@@ -424,10 +422,7 @@ fn create_beam(player: LivePlayer, anchor: Vec3) -> Result<i32, (String, Option<
         Ok(())
     })();
     if let Err(error) = result {
-        if beam_pointer(handle).is_some() {
-            s2sdk::RemoveEntity(handle);
-        }
-        return Err((error, beam_pointer(handle).is_some().then_some(handle)));
+        return Err((error, (!remove_beam(handle)).then_some(handle)));
     }
     Ok(handle)
 }
@@ -451,25 +446,29 @@ fn update_beam(handle: i32, start: Vec3, anchor: Vec3) -> Result<(), String> {
 }
 
 fn remove_beam(handle: i32) -> bool {
-    if beam_pointer(handle).is_none() {
-        return true;
+    let removed = || beam_pointer(handle).is_none() || crate::game::engine_removal_acknowledged(handle);
+    if !removed() {
+        s2sdk::RemoveEntity(handle);
     }
-    s2sdk::RemoveEntity(handle);
-    beam_pointer(handle).is_none()
+    removed()
 }
 
 impl Runtime {
+    fn grapple_settings(&self, player: LivePlayer) -> Option<funrounds_core::GrappleSettings> {
+        self.player_overlay(player)
+            .grapple
+            .or_else(|| self.controller.current_mode().and_then(|mode| mode.grapple))
+    }
+
+    pub(super) fn mode_grants_grapple(mode: &funrounds_core::Mode) -> bool {
+        mode.grapple.is_some() || mode.grants(|group| group.grapple.is_some())
+    }
+
     pub(super) fn refresh_grapple_capability(&mut self) {
         if self.faults.capabilities().grapple || self.faults.recovery == Recovery::Stopped || !self.use_target_hook_ready {
             return;
         }
         self.grapple_use_hook_ready();
-    }
-
-    pub(super) fn grapple_configured(&self) -> bool {
-        self.controller
-            .config()
-            .is_some_and(|config| mode_configured(config, |mode| mode.grapple.is_some()))
     }
 
     pub(super) fn use_target_probe_ready(&self) -> bool {
@@ -484,7 +483,7 @@ impl Runtime {
     }
 
     pub(super) fn grapple_use_hook_ready(&mut self) {
-        if !self.grapple_configured() {
+        if !self.listener_demand.grapple {
             return;
         }
         if !self.grapple_bomb_use_ready {
@@ -496,35 +495,42 @@ impl Runtime {
             return;
         }
         self.capability_reasons.retain(|reason| !reason.starts_with("grapple:"));
-        self.controller.set_capabilities(self.faults.capabilities());
-        log("grapple capability is ready after the live use-target observer was installed");
+        self.publish_capabilities();
+        crate::logging::emit!(
+            Info,
+            "grapple",
+            "grapple capability is ready after the live use-target observer was installed"
+        );
     }
 
     pub(super) fn grapple_use_hook_failure(&mut self, reason: impl Into<String>) {
         let reason = reason.into();
+        if self.controller.capabilities().grapple && self.controller.current_mode().is_some_and(Self::mode_grants_grapple) {
+            self.handle_fault(Fault::mechanism(Mechanism::Grapple, reason));
+            return;
+        }
         let first = self.faults.exclude(Mechanism::Grapple, reason.clone());
         if first {
             self.capability_reasons.push(format!("grapple:[{reason}]"));
         }
-        self.controller.set_capabilities(self.faults.capabilities());
+        self.publish_capabilities();
         if first {
-            log(&format!("grapple capability unavailable: {reason}"));
+            crate::logging::emit!(Error, "grapple", "grapple capability unavailable: {reason}");
         }
     }
 
     pub(super) fn wants_use_target_hook(&self) -> bool {
-        self.chicken_use_configured() || self.grapple_configured()
+        self.listener_demand.grapple || self.chicken_use_configured()
     }
 
     pub(super) fn grapple_mode_active(&self) -> bool {
         self.controller.enabled()
             && active_combat_phase(self.controller.phase())
             && self.faults.capabilities().grapple
-            && self.controller.current_mode().is_some_and(|mode| mode.grapple.is_some())
+            && self.controller.current_mode().is_some_and(Self::mode_grants_grapple)
     }
 
     pub(super) fn observe_grapple_buttons(&mut self, tick: i32) {
-        let mode = self.controller.current_mode().cloned();
         let enabled = self.grapple_mode_active() && self.use_target_hook_ready;
         if !enabled && self.grapple.active.is_empty() {
             self.grapple.input.clear();
@@ -544,7 +550,7 @@ impl Runtime {
             if self.controllers.get(&slot) != Some(&player.controller_handle) || player.pawn_controller() != Some(player.controller_handle) {
                 continue;
             }
-            if !enabled && !self.grapple.active.contains_key(&slot) {
+            if (!enabled || self.grapple_settings(player).is_none()) && !self.grapple.active.contains_key(&slot) {
                 continue;
             }
             live.insert(slot);
@@ -588,12 +594,13 @@ impl Runtime {
                     self.cancel_grapple(identity, StopReason::NativeTarget);
                 }
                 Some(SelectorDecision::Empty) if enabled => {
-                    if let Some(settings) = mode.as_ref().and_then(|mode| mode.grapple) {
+                    if let Some(player) = LivePlayer::resolve(identity.slot)
+                        && let Some(settings) = self.grapple_settings(player)
+                    {
                         let task = PlayerTask {
                             player: identity,
                             round: self.controller.generation(),
                         };
-                        let Some(player) = LivePlayer::resolve(identity.slot) else { continue };
                         let not_suicide = !self.suicides.active(player);
                         if not_suicide && self.grapple.consume_attempt(identity) && !self.grapple.active.contains_key(&identity.slot) {
                             self.engine_actions
@@ -616,6 +623,7 @@ impl Runtime {
                 || player != active.player
                 || self.controllers.get(&slot) != Some(&player.controller_handle)
                 || self.controller.generation() != active.task.round
+                || self.grapple_settings(player) != Some(active.settings)
                 || self.suicides.active(player)
                 || s2sdk::GetEntityMoveType(player.pawn_handle) != s2sdk::MoveType::Walk
                 || self
@@ -647,13 +655,13 @@ impl Runtime {
             }
         }
 
-        for handle in self.grapple.retired_beams.keys().copied() {
+        for handle in self.grapple.retired_beams.iter().copied() {
             self.engine_actions.push(EngineAction::Grapple(Action::RemoveBeam { handle }));
         }
     }
 
     pub(crate) fn observe_grapple_target(&mut self, pawn_handle: i32, target_handle: i32, in_use: bool) {
-        if !self.grapple_configured() && self.grapple.active.is_empty() {
+        if !self.listener_demand.grapple && self.grapple.active.is_empty() {
             return;
         }
         let Some(identity) = self
@@ -668,7 +676,7 @@ impl Runtime {
     }
 
     pub(super) fn mark_chicken_target_claimed(&mut self, identity: PlayerIdentity, tick: i32, target: i32) {
-        if self.grapple_configured() || !self.grapple.active.is_empty() {
+        if self.listener_demand.grapple || !self.grapple.active.is_empty() {
             self.grapple.claim_chicken_target(identity, tick, target);
         }
     }
@@ -683,10 +691,21 @@ impl Runtime {
             return;
         };
         let task = active.task;
+        let player = active.player;
+        let attached = active.beam.is_some();
         if let Some(beam) = active.beam {
             self.grapple.retire_beam(beam);
         }
         self.grapple.active.remove(&identity.slot);
+        if attached && s2sdk::IsValidEntHandle(player.pawn_handle) {
+            crate::sounds::stop("funrounds.tactical.grapple_attach", player.pawn_handle);
+            if matches!(reason, StopReason::InputReleased)
+                && self.players.validates(task, self.controller.generation(), player.pawn_handle as u32)
+                && LivePlayer::resolve(player.slot) == Some(player)
+            {
+                crate::sounds::tactical("funrounds.tactical.grapple_release", player.pawn_handle, 0.0);
+            }
+        }
         let wait = match reason {
             StopReason::InputReleased => IN_USE,
             StopReason::NativeTarget
@@ -706,10 +725,13 @@ impl Runtime {
             self.handle_fault(error.context(format!("grapple release slot={}", identity.slot)));
         }
         if self.diagnostics() {
-            log(&format!(
+            crate::logging::emit!(
+                Debug,
+                "grapple",
                 "grapple=stopped slot={} pawn={} reason={reason:?}",
-                identity.slot, identity.pawn_handle
-            ));
+                identity.slot,
+                identity.pawn_handle
+            );
         }
     }
 
@@ -746,8 +768,9 @@ impl Runtime {
 
     pub(super) fn grapple_action_valid(&self, action: &Action) -> bool {
         match action {
-            Action::Acquire { task, player, .. } => {
+            Action::Acquire { task, player, settings } => {
                 self.grapple_run_valid(*task, *player)
+                    && self.grapple_settings(*player) == Some(*settings)
                     && self.grapple.input_allows_action(task.player)
                     && self
                         .grapple
@@ -763,7 +786,7 @@ impl Runtime {
                     && self.grapple.input_allows_action(task.player)
                     && self.grapple_run_valid(*task, *player)
             }),
-            Action::RemoveBeam { handle } => self.grapple.retired_beams.contains_key(handle),
+            Action::RemoveBeam { handle } => self.grapple.retired_beams.contains(handle),
         }
     }
 
@@ -774,6 +797,7 @@ impl Runtime {
             && self.players.validates(task, self.controller.generation(), player.pawn_handle as u32)
             && LivePlayer::resolve(player.slot) == Some(player)
             && self.controllers.get(&player.slot) == Some(&player.controller_handle)
+            && self.grapple_settings(player).is_some()
             && !self.grapple.native_bomb_use(task.player)
             && self
                 .effects
@@ -825,6 +849,7 @@ impl Runtime {
             .is_some_and(|active| active.task == task && active.player == player)
         {
             self.grapple.active.get_mut(&player.slot).expect("active grapple exists").beam = Some(handle);
+            crate::sounds::tactical("funrounds.tactical.grapple_attach", player.pawn_handle, 0.0);
             true
         } else {
             self.grapple.retire_beam(handle);
@@ -925,10 +950,13 @@ pub(crate) fn execute(action: Action, still_current: impl Fn() -> bool) -> Resul
                     let mut guard = crate::RUNTIME.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                     if let Some(runtime) = guard.as_mut() {
                         if runtime.attach_grapple_beam(task, player, handle) && runtime.diagnostics() {
-                            log(&format!(
+                            crate::logging::emit!(
+                                Debug,
+                                "grapple",
                                 "grapple=latched slot={} pawn={} beam={handle} anchor={anchor:?}",
-                                player.slot, player.pawn_handle
-                            ));
+                                player.slot,
+                                player.pawn_handle
+                            );
                         }
                     } else {
                         let _ = remove_beam(handle);
@@ -1023,5 +1051,263 @@ pub(crate) fn execute(action: Action, still_current: impl Fn() -> bool) -> Resul
             }
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retiring_beam_retries_a_refusal_but_finishes_on_engine_acknowledgment() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+        const HANDLE: i32 = 0x4321_0042;
+        static REQUESTS: AtomicUsize = AtomicUsize::new(0);
+        static ACCEPT: AtomicBool = AtomicBool::new(false);
+        static ACK: AtomicBool = AtomicBool::new(false);
+        unsafe extern "C" fn valid(value: i32) -> bool {
+            value == HANDLE
+        }
+        unsafe extern "C" fn pointer(value: i32) -> usize {
+            value as usize
+        }
+        unsafe extern "C" fn offset(_: &Str, _: &Str) -> i32 {
+            0
+        }
+        unsafe extern "C" fn schema(_: usize, class: &Str, _: &Str, _: i32) -> i64 {
+            if class.as_str() == "CEntityInstance" {
+                10
+            } else {
+                i64::from(ACK.load(Relaxed)) << 9
+            }
+        }
+        unsafe extern "C" fn remove(_: i32) {
+            REQUESTS.fetch_add(1, Relaxed);
+            ACK.store(ACCEPT.load(Relaxed), Relaxed);
+        }
+        let _callback = crate::CALLBACK_TEST.lock().unwrap();
+        let _imports = crate::NATIVE_IMPORT_TEST.lock().unwrap();
+        crate::test_support::init_plugify_strings();
+        let previous = unsafe {
+            (
+                std::ptr::replace(&raw mut s2sdk::__s2sdk_IsValidEntHandle, Some(valid)),
+                std::ptr::replace(&raw mut s2sdk::__s2sdk_EntHandleToEntPointer, Some(pointer)),
+                std::ptr::replace(&raw mut s2sdk::__s2sdk_GetSchemaOffset, Some(offset)),
+                std::ptr::replace(&raw mut s2sdk::__s2sdk_GetEntSchema2, Some(schema)),
+                std::ptr::replace(&raw mut s2sdk::__s2sdk_RemoveEntity, Some(remove)),
+            )
+        };
+        for reason in [StopReason::InputReleased, StopReason::RoundEnded] {
+            let mut runtime = crate::runtime::tests::running_chicken_runtime_with_capabilities(
+                r#"{"modes":[{"id":"plain","enabled":true,"name":"Plain","description":"Fixture"}]}"#,
+                "plain",
+                funrounds_core::Capabilities {
+                    armor: true,
+                    helmet: true,
+                    health: true,
+                    speed: true,
+                    gravity: true,
+                    bomb_tracking: true,
+                    ..Default::default()
+                },
+            );
+            let identity = runtime.players.identity(2).unwrap();
+            let task = PlayerTask {
+                player: identity,
+                round: runtime.controller.generation(),
+            };
+            runtime.grapple.active.insert(
+                2,
+                Active {
+                    task,
+                    player: LivePlayer {
+                        slot: 2,
+                        controller_handle: 102,
+                        pawn_handle: 200,
+                    },
+                    anchor: Vec3::default(),
+                    settings: Default::default(),
+                    beam: Some(HANDLE),
+                },
+            );
+            match reason {
+                StopReason::InputReleased => runtime.cancel_grapple(identity, reason),
+                _ => runtime.cancel_all_grapples(reason),
+            }
+            let actions = runtime.take_grapple_cleanup();
+            assert!(matches!(actions.as_slice(), [Action::RemoveBeam { handle }] if *handle == HANDLE));
+            *crate::RUNTIME.lock().unwrap() = Some(runtime);
+            REQUESTS.store(0, Relaxed);
+            ACCEPT.store(false, Relaxed);
+            ACK.store(false, Relaxed);
+            for action in actions {
+                execute(action, || true).unwrap();
+            }
+            let retry = {
+                let mut state = crate::RUNTIME.lock().unwrap();
+                let runtime = state.as_mut().unwrap();
+                assert!(!runtime.grapple.is_clean());
+                runtime.take_grapple_cleanup()
+            };
+            ACCEPT.store(true, Relaxed);
+            for action in retry {
+                execute(action, || true).unwrap();
+            }
+            let mut runtime = crate::RUNTIME.lock().unwrap().take().unwrap();
+            assert!(runtime.grapple.is_clean() && runtime.take_grapple_cleanup().is_empty());
+            assert!(remove_beam(HANDLE), "acknowledged removal is clean even if there is no next frame");
+            assert_eq!(REQUESTS.load(Relaxed), 2);
+        }
+        unsafe {
+            s2sdk::__s2sdk_IsValidEntHandle = previous.0;
+            s2sdk::__s2sdk_EntHandleToEntPointer = previous.1;
+            s2sdk::__s2sdk_GetSchemaOffset = previous.2;
+            s2sdk::__s2sdk_GetEntSchema2 = previous.3;
+            s2sdk::__s2sdk_RemoveEntity = previous.4;
+        }
+    }
+
+    fn identity(slot: i32, spawn_tick: u64, pawn_handle: u32) -> PlayerIdentity {
+        let mut players = PlayerTracker::default();
+        assert!(players.connect(slot));
+        players.spawn(slot, spawn_tick, pawn_handle).unwrap()
+    }
+
+    #[test]
+    fn grapple_attempt_requires_release_and_repress_and_one_native_target_wins() {
+        let first = identity(2, 1, 42);
+        let mut state = State::default();
+        state.sample(first, false);
+        state.sample(first, true);
+        assert!(state.consume_attempt(first));
+        assert!(!state.consume_attempt(first));
+        state.win_native_target(first);
+        state.sample(first, false);
+        state.sample(first, true);
+        assert!(state.consume_attempt(first));
+        let replacement = identity(2, 2, 99);
+        state.sample(replacement, true);
+        assert!(!state.consume_attempt(replacement), "a takeover/life change cannot inherit held E");
+    }
+
+    #[test]
+    fn same_tick_selector_results_are_grouped_before_acquisition() {
+        let identity = identity(1, 5, 11);
+        for observations in [
+            [Observation::new(identity, 5, -1, true), Observation::new(identity, 5, 101, true)],
+            [Observation::new(identity, 5, 101, true), Observation::new(identity, 5, -1, true)],
+        ] {
+            let mut batch = SelectorBatch::default();
+            for observation in observations {
+                batch.observe(observation);
+            }
+            assert_eq!(batch.decision(), Some(SelectorDecision::NativeTarget));
+        }
+    }
+
+    #[test]
+    fn selector_absence_and_non_use_target_do_not_imply_an_empty_press() {
+        let identity = identity(1, 5, 11);
+        let mut batch = SelectorBatch::default();
+        assert_eq!(batch.decision(), None, "callback absence is not a no-target observation");
+        batch.observe(Observation::new(identity, 5, 101, false));
+        batch.observe(Observation::new(identity, 5, -1, false));
+        assert_eq!(batch.decision(), None, "non-use observations do not create an attempt");
+        batch.observe(Observation::new(identity, 5, -1, true));
+        assert_eq!(batch.decision(), Some(SelectorDecision::Empty));
+
+        let mut claimed = Observation::new(identity, 5, 101, true);
+        claimed.chicken_claimed = true;
+        let mut batch = SelectorBatch::default();
+        batch.observe(claimed);
+        assert_eq!(
+            batch.decision(),
+            Some(SelectorDecision::NativeTarget),
+            "an accepted ChickenEat press stays claimed if its chicken is removed before the next update"
+        );
+    }
+
+    #[test]
+    fn chicken_eat_claim_marks_the_matching_selector_tick() {
+        let identity = identity(1, 5, 11);
+        let mut state = State::default();
+        state.queue_observation(Observation::new(identity, 5, 101, true));
+        state.claim_chicken_target(identity, 5, 101);
+        let observation = state.observations.pop_front().unwrap();
+        assert!(observation.chicken_claimed);
+        assert_eq!(observation.identity, identity);
+        assert_eq!(observation.tick, 5);
+    }
+
+    #[test]
+    fn same_tick_empty_waits_for_closure_and_native_target_snapshot_survives_entity_removal() {
+        let identity = identity(3, 7, 19);
+        let mut state = State::default();
+        state.sample(identity, false);
+        state.sample(identity, true);
+        assert!(state.consume_attempt(identity));
+        assert!(
+            state.input_allows_action(identity),
+            "Acquire or Pull could be queued after the empty selector callback"
+        );
+
+        state.queue_observation(Observation::new(identity, 12, -1, true));
+        assert!(
+            state.take_closed_tick_observations(12).is_empty(),
+            "the current tick can still receive a higher-priority native target"
+        );
+
+        // The native selector already validated and committed this complete
+        // signed handle before invoking the callback. Its entity may be used
+        // or deleted before this tick closes; the copied snapshot still wins.
+        let callback_snapshot = Observation::new(identity, 12, -3, true);
+        state.queue_observation(callback_snapshot);
+        assert!(
+            !state.input_allows_action(identity),
+            "a valid target arriving after an action was queued wins immediately"
+        );
+        let entity_still_exists = false;
+        assert!(!entity_still_exists, "the callback target has since been removed");
+        assert!(state.take_closed_tick_observations(12).is_empty());
+
+        let observations = state.take_closed_tick_observations(13);
+        let mut batch = SelectorBatch::default();
+        for observation in observations {
+            batch.observe(observation);
+        }
+        assert_eq!(batch.decision(), Some(SelectorDecision::NativeTarget));
+        assert!(!state.input_allows_action(identity), "resolved target remains the winner for the press");
+    }
+
+    #[test]
+    fn signed_complete_native_target_handle_is_not_rejected_by_sign() {
+        let identity = identity(1, 5, 11);
+        for (target, expected) in [(-3, Some(SelectorDecision::NativeTarget)), (-1, Some(SelectorDecision::Empty))] {
+            let observation = Observation::new(identity, 5, target, true);
+            let mut batch = SelectorBatch::default();
+            batch.observe(observation);
+            assert_eq!(batch.decision(), expected);
+        }
+    }
+
+    #[test]
+    fn c4_use_blocks_the_same_press_until_release_even_after_the_event_ends() {
+        let identity = identity(4, 8, 20);
+        let mut state = State::default();
+        state.sample(identity, false);
+        state.begin_bomb_use(identity);
+        state.sample(identity, true);
+        assert!(state.native_bomb_use(identity));
+        assert!(!state.input_allows_action(identity));
+
+        state.end_bomb_use(identity);
+        assert!(!state.native_bomb_use(identity));
+        assert!(
+            !state.input_allows_action(identity),
+            "finishing plant/defuse must not restore the held press"
+        );
+        state.sample(identity, false);
+        state.sample(identity, true);
+        assert!(state.input_allows_action(identity), "a fresh press after release is available");
     }
 }

@@ -2,8 +2,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 use crate::s2sdk;
+use funrounds_core::Headshots;
 
-pub type DamagePreCallback = crate::funrounds_native::DamagePreCallback;
+pub type DamagePreCallback = crate::imomoe_native_base::DamagePreCallback;
 pub const DMG_BULLET: u32 = 1 << 1;
 pub const DMG_FALL: u32 = 1 << 5;
 pub const DMG_BURN: u32 = 1 << 3;
@@ -12,8 +13,16 @@ pub const DMG_BLAST: u32 = 1 << 6;
 pub const DMG_HEADSHOT: u32 = 1 << 25;
 const DELAYED_DAMAGE_SECONDS: f32 = 3.0;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InternalDamageKind {
+    Replay,
+    ParryReturn,
+    Chicken(ChickenDamage),
+}
+
 #[derive(Clone)]
 struct InternalDamage {
+    kind: InternalDamageKind,
     victim: i32,
     attacker: i32,
     inflictor: i32,
@@ -25,12 +34,14 @@ struct InternalDamage {
     suppress_lifesteal: bool,
     random_heal: Option<crate::runtime::RandomHealReceipt>,
     frame_token: Option<u64>,
+    delayed_recipe: Option<(crate::runtime::recipe_hurt::Receipt, i32)>,
     death_weapon: Option<String>,
 }
 
 impl InternalDamage {
-    fn new(context: InternalDamageContext) -> Self {
+    fn new(context: InternalDamageContext, kind: InternalDamageKind) -> Self {
         Self {
+            kind,
             victim: context.victim,
             attacker: context.attacker,
             inflictor: context.inflictor,
@@ -42,6 +53,7 @@ impl InternalDamage {
             suppress_lifesteal: context.suppress_lifesteal,
             random_heal: context.random_heal,
             frame_token: None,
+            delayed_recipe: None,
             death_weapon: context.death_weapon,
         }
     }
@@ -63,6 +75,41 @@ pub(crate) struct InternalDamageContext {
     pub death_weapon: Option<String>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ChickenDamageKind {
+    Eating,
+    RiskFinish,
+    Retaliation,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ChickenDamage {
+    pub task: funrounds_core::PlayerTask,
+    pub source: i32,
+    pub kind: ChickenDamageKind,
+}
+
+pub(crate) fn with_chicken_damage<R>(context: InternalDamageContext, chicken: ChickenDamage, action: impl FnOnce() -> R) -> R {
+    let _scope = InternalDamageGuard::enter(InternalDamage::new(context, InternalDamageKind::Chicken(chicken)));
+    action()
+}
+
+pub(crate) fn take_chicken_death(victim: i32, attacker: i32) -> Option<ChickenDamage> {
+    let frame = current_damage_frame_token().filter(|frame| *frame != 0)?;
+    INTERNAL_DAMAGE.with(|active| {
+        let mut active = active.borrow_mut();
+        let expected = active.as_mut()?;
+        let InternalDamageKind::Chicken(source) = expected.kind else {
+            return None;
+        };
+        if expected.frame_token != Some(frame) || expected.victim_slot != victim || expected.attacker_slot != attacker {
+            return None;
+        }
+        expected.kind = InternalDamageKind::Replay;
+        Some(source)
+    })
+}
+
 std::thread_local! {
     static INTERNAL_DAMAGE: std::cell::RefCell<Option<InternalDamage>> = const { std::cell::RefCell::new(None) };
 }
@@ -76,7 +123,12 @@ impl InternalDamageGuard {
 }
 
 pub(crate) fn with_internal_damage_context<R>(context: InternalDamageContext, action: impl FnOnce() -> R) -> R {
-    let _scope = InternalDamageGuard::enter(InternalDamage::new(context));
+    let _scope = InternalDamageGuard::enter(InternalDamage::new(context, InternalDamageKind::Replay));
+    action()
+}
+
+pub(crate) fn with_parry_return<R>(context: InternalDamageContext, action: impl FnOnce() -> R) -> R {
+    let _scope = InternalDamageGuard::enter(InternalDamage::new(context, InternalDamageKind::ParryReturn));
     action()
 }
 
@@ -96,7 +148,12 @@ fn internal_damage(damage: &Damage) -> Option<(bool, bool)> {
                 && damage.attacker == expected.attacker
                 && damage.inflictor == expected.inflictor
                 && damage.weapon == expected.weapon;
-            if matches && (expected.suppress_lifesteal || expected.death_weapon.is_some() || expected.random_heal.is_some()) {
+            if matches
+                && (expected.suppress_lifesteal
+                    || expected.death_weapon.is_some()
+                    || expected.random_heal.is_some()
+                    || expected.delayed_recipe.is_some())
+            {
                 expected.frame_token = current_damage_frame_token();
             }
             matches.then_some((expected.headshot, expected.check_protection))
@@ -129,6 +186,18 @@ pub fn internal_random_heal_hurt(victim: i32, attacker: i32) -> Option<crate::ru
                 receipt.frame_token = token;
                 receipt
             })
+        } else {
+            None
+        }
+    })
+}
+
+pub(crate) fn take_delayed_recipe_receipt(frame: u64, victim: i32, attacker: i32) -> Option<(crate::runtime::recipe_hurt::Receipt, i32)> {
+    INTERNAL_DAMAGE.with(|active| {
+        let mut active = active.borrow_mut();
+        let expected = active.as_mut()?;
+        if expected.frame_token == Some(frame) && expected.victim_slot == victim && expected.attacker_slot == attacker {
+            expected.delayed_recipe.take()
         } else {
             None
         }
@@ -184,12 +253,48 @@ pub fn internal_damage_death_weapon(victim: i32, attacker: i32) -> Option<String
     })
 }
 
+pub(crate) fn parry_return_frame(victim: i32, attacker: i32) -> bool {
+    INTERNAL_DAMAGE.with(|active| {
+        active.borrow().as_ref().is_some_and(|expected| {
+            expected.kind == InternalDamageKind::ParryReturn
+                && expected.victim_slot == victim
+                && expected.attacker_slot == attacker
+                && expected
+                    .frame_token
+                    .is_some_and(|token| token != 0 && current_damage_frame_token() == Some(token))
+        })
+    })
+}
+
 pub fn current_damage_frame_token() -> Option<u64> {
-    unsafe { crate::funrounds_native::__funrounds_native_GetCurrentDamageFrameToken }.map(|query| unsafe { query() })
+    #[cfg(test)]
+    if let Some(token) = TEST_DAMAGE_FRAME_TOKEN.with(std::cell::Cell::get) {
+        return Some(token);
+    }
+    unsafe { crate::imomoe_native_base::__imomoe_native_base_GetCurrentDamageFrameToken }.map(|query| unsafe { query() })
 }
 
 pub fn damage_frame_token_available() -> bool {
-    unsafe { crate::funrounds_native::__funrounds_native_GetCurrentDamageFrameToken }.is_some()
+    unsafe { crate::imomoe_native_base::__imomoe_native_base_GetCurrentDamageFrameToken }.is_some()
+}
+
+pub(crate) fn inside_internal_damage() -> bool {
+    INTERNAL_DAMAGE.with(|active| active.borrow().is_some())
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_DAMAGE_FRAME_TOKEN: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_test_damage_frame_token<R>(token: u64, action: impl FnOnce() -> R) -> R {
+    TEST_DAMAGE_FRAME_TOKEN.with(|active| {
+        let previous = active.replace(Some(token));
+        let result = action();
+        active.set(previous);
+        result
+    })
 }
 
 // Internal native replays synchronously re-enter the damage hook; exact handles keep unrelated damage in scope.
@@ -217,20 +322,36 @@ pub struct Damage {
 }
 
 impl Damage {
-    pub fn is_head_hit(&self, player_attributed: bool) -> bool {
-        player_attributed && matches!(headshot_rule(true, self.weapon_kind, self.hit_group, self.traced_head), (0, _, true))
+    pub(crate) fn is_native_firearm(&self) -> bool {
+        // Native classifies all six firearm types and resolves DMG_BULLET | DMG_BUCKSHOT from the engine schema.
+        self.weapon_kind == 1 && !self.skip_plugin_rules
     }
-    pub fn headshot_rule(&self, player_attributed: bool, classic: bool) -> (i32, f32, bool) {
-        if classic && self.damage_type & DMG_FALL != 0 {
-            return (0, 1.0, false);
+
+    fn is_head_hit(&self, player_attributed: bool) -> bool {
+        player_attributed
+            && self.damage_type & (DMG_FALL | DMG_BURN | DMG_BLAST) == 0
+            && (self.hit_group == 1 || (self.hit_group <= 0 && matches!(self.weapon_kind, 2 | 3) && self.traced_head))
+    }
+
+    pub(crate) fn has_head_contact(&self) -> bool {
+        // The provider can report group 1 from DMG_HEADSHOT even without a head
+        // hit. Only use that group on its own when it could not come from the flag.
+        !self.skip_plugin_rules
+            && self.damage_type & (DMG_FALL | DMG_BURN | DMG_BLAST) == 0
+            && (self.hit_group <= 1 && self.traced_head || self.hit_group == 1 && self.damage_type & DMG_HEADSHOT == 0)
+    }
+
+    pub fn headshot_policy(&self, policy: Headshots, player_attributed: bool, classic: bool) -> (i32, f32, bool) {
+        let head = self.is_head_hit(player_attributed);
+        match policy {
+            Headshots::Normal => (0, 1.0, head),
+            Headshots::Disabled => (i32::from(head), 1.0, false),
+            // Inferno and owned afterburn are blocked even without an attacker.
+            Headshots::Only if self.damage_type & DMG_BURN != 0 => (1, 1.0, false),
+            Headshots::Only if !player_attributed || (classic && self.damage_type & DMG_FALL != 0) => (0, 1.0, false),
+            Headshots::Only if head => (0, if matches!(self.weapon_kind, 2 | 3) { 1.5 } else { 1.0 }, true),
+            Headshots::Only => (1, 1.0, false),
         }
-        // Engine inferno hits and owned entityflame afterburn ticks are not
-        // headshots. Their attacker may be unattributed, which otherwise falls
-        // through the generic world-damage exception below.
-        if self.damage_type & DMG_BURN != 0 {
-            return (1, 1.0, false);
-        }
-        headshot_rule(player_attributed, self.weapon_kind, self.hit_group, self.traced_head)
     }
 }
 
@@ -283,60 +404,60 @@ pub struct Bridge {
 
 impl Bridge {
     pub fn subscribe(callback: DamagePreCallback) -> Option<Self> {
-        if !crate::funrounds_native::HasPlayerTakeDamagePre() {
+        if !crate::imomoe_native_base::HasPlayerTakeDamagePre() {
             return None;
         }
-        crate::funrounds_native::HookPlayerTakeDamagePre(callback).then_some(Self { callback })
+        crate::imomoe_native_base::HookPlayerTakeDamagePre(callback).then_some(Self { callback })
     }
 
     pub fn unsubscribe(&self) -> bool {
-        crate::funrounds_native::UnhookPlayerTakeDamagePre(self.callback)
+        crate::imomoe_native_base::UnhookPlayerTakeDamagePre(self.callback)
     }
 }
 
 pub struct EntityBridge {
-    callback: crate::funrounds_native::EntityDamagePreCallback,
+    callback: crate::imomoe_native_base::EntityDamagePreCallback,
 }
 
 impl EntityBridge {
-    pub fn subscribe(callback: crate::funrounds_native::EntityDamagePreCallback) -> (Option<Self>, bool) {
-        // These three imports were added after the original native ABI.
+    pub fn subscribe(callback: crate::imomoe_native_base::EntityDamagePreCallback) -> (Option<Self>, bool) {
+        // These three imports were added after the supported 0.6.0 native ABI.
         // They are optional for existing installations, so check the whole new
         // surface before calling any generated wrapper (which expects imports).
         let imports_available = unsafe {
-            std::ptr::addr_of!(crate::funrounds_native::__funrounds_native_HasEntityTakeDamagePre)
+            std::ptr::addr_of!(crate::imomoe_native_base::__imomoe_native_base_HasEntityTakeDamagePre)
                 .read()
                 .is_some()
-                && std::ptr::addr_of!(crate::funrounds_native::__funrounds_native_HookEntityTakeDamagePre)
+                && std::ptr::addr_of!(crate::imomoe_native_base::__imomoe_native_base_HookEntityTakeDamagePre)
                     .read()
                     .is_some()
-                && std::ptr::addr_of!(crate::funrounds_native::__funrounds_native_UnhookEntityTakeDamagePre)
+                && std::ptr::addr_of!(crate::imomoe_native_base::__imomoe_native_base_UnhookEntityTakeDamagePre)
                     .read()
                     .is_some()
         };
         if !imports_available {
             return (None, false);
         }
-        if !crate::funrounds_native::HasEntityTakeDamagePre() {
+        if !crate::imomoe_native_base::HasEntityTakeDamagePre() {
             return (None, false);
         }
-        if crate::funrounds_native::HookEntityTakeDamagePre(callback) {
+        if crate::imomoe_native_base::HookEntityTakeDamagePre(callback) {
             (Some(Self { callback }), true)
         } else {
             // Registration may have left a partial shared detour; only a confirmed detach
             // permits a later start attempt.
-            let detached = crate::funrounds_native::UnhookEntityTakeDamagePre(callback);
+            let detached = crate::imomoe_native_base::UnhookEntityTakeDamagePre(callback);
             ((!detached).then_some(Self { callback }), false)
         }
     }
 
     pub fn unsubscribe(&self) -> bool {
-        crate::funrounds_native::UnhookEntityTakeDamagePre(self.callback)
+        crate::imomoe_native_base::UnhookEntityTakeDamagePre(self.callback)
     }
 }
 
 pub fn reflection_available() -> bool {
-    unsafe { crate::funrounds_native::__funrounds_native_TakeEntityDamageWithWeapon }.is_some()
+    unsafe { crate::imomoe_native_base::__imomoe_native_base_TakeEntityDamageWithWeapon }.is_some()
 }
 
 pub(crate) struct NativeDamageCall<'a> {
@@ -358,7 +479,7 @@ pub fn apply_native_damage(call: NativeDamageCall<'_>, mechanism: crate::fault::
             format!("{failure}: native damage API unavailable"),
         ));
     }
-    let result = crate::funrounds_native::TakeEntityDamageWithWeapon(
+    let result = crate::imomoe_native_base::TakeEntityDamageWithWeapon(
         call.victim,
         call.inflictor,
         call.attacker,
@@ -433,6 +554,7 @@ pub struct DelayedDamage {
     pub damage_type: u32,
     pub headshot: bool,
     pub random_heal: i32,
+    pub(crate) recipe_receipt: Option<crate::runtime::recipe_hurt::Receipt>,
     due_at: f32,
 }
 
@@ -476,6 +598,7 @@ impl DelayedDamage {
             damage_type: damage.damage_type,
             headshot: outcome.headshot,
             random_heal: 0,
+            recipe_receipt: None,
             due_at: now + DELAYED_DAMAGE_SECONDS,
         }
     }
@@ -511,7 +634,7 @@ impl DelayedDamage {
                 "delayed damage has no valid native inflictor after identity validation",
             ));
         };
-        let result = with_internal_damage_context(
+        let mut replay = InternalDamage::new(
             InternalDamageContext {
                 victim: self.target_live.pawn_handle,
                 attacker: self.source_live.pawn_handle,
@@ -532,24 +655,29 @@ impl DelayedDamage {
                 }),
                 death_weapon: event_weapon(self.weapon_class.as_deref()),
             },
-            || {
-                apply_native_damage(
-                    NativeDamageCall {
-                        victim: self.target_live.pawn_handle,
-                        inflictor,
-                        attacker: self.source_live.pawn_handle,
-                        force: &plugify::Vec3 { x: 0.0, y: 0.0, z: 0.0 },
-                        position: &plugify::Vec3 { x: 0.0, y: 0.0, z: 0.0 },
-                        amount: self.amount,
-                        damage_type: self.damage_type,
-                        weapon,
-                        skip_plugin_rules: true,
-                    },
-                    crate::fault::Mechanism::DelayedDamage,
-                    "native delayed damage rejected after identity validation",
-                )
-            },
+            InternalDamageKind::Replay,
         );
+        replay.delayed_recipe = self
+            .recipe_receipt
+            .map(|receipt| (receipt, s2sdk::GetClientHealth(self.target.player.slot)));
+        let _guard = InternalDamageGuard::enter(replay);
+        let result = {
+            apply_native_damage(
+                NativeDamageCall {
+                    victim: self.target_live.pawn_handle,
+                    inflictor,
+                    attacker: self.source_live.pawn_handle,
+                    force: &plugify::Vec3 { x: 0.0, y: 0.0, z: 0.0 },
+                    position: &plugify::Vec3 { x: 0.0, y: 0.0, z: 0.0 },
+                    amount: self.amount,
+                    damage_type: self.damage_type,
+                    weapon,
+                    skip_plugin_rules: true,
+                },
+                crate::fault::Mechanism::DelayedDamage,
+                "native delayed damage rejected after identity validation",
+            )
+        };
         result
             .map(|_| ())
             .map_err(|fault| fault.context(format!("target slot={} source slot={}", self.target.player.slot, self.source.player.slot)))
@@ -618,24 +746,929 @@ impl Reflection {
     }
 }
 
-pub fn headshot_rule(player_attributed: bool, weapon_kind: i32, hit_group: i32, traced_head: bool) -> (i32, f32, bool) {
-    if !player_attributed {
-        return (0, 1.0, false);
-    }
-    match weapon_kind {
-        1 if hit_group == 1 => (0, 1.0, true),
-        2 | 3 if traced_head => (0, 1.5, true),
-        _ => (1, 1.0, false),
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn native_damage_result_treats_zero_as_success_and_negative_values_as_failure() {
+        assert_eq!(
+            super::native_damage_result(0, crate::fault::Mechanism::NativeSelfDamage, "damage failed"),
+            Ok(0),
+        );
+        assert_eq!(
+            super::native_damage_result(17, crate::fault::Mechanism::NativeSelfDamage, "damage failed"),
+            Ok(17),
+        );
+        assert_eq!(
+            super::native_damage_result(-1, crate::fault::Mechanism::NativeSelfDamage, "damage failed")
+                .unwrap_err()
+                .scope,
+            crate::fault::Scope::Mechanism(crate::fault::Mechanism::NativeSelfDamage),
+        );
+    }
+
     use super::*;
-    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
 
     #[test]
-    fn anti_headshot_blocks_only_firearm_heads_and_special_knife_zeus_heads() {
+    fn suicide_blast_blocks_before_native_damage_but_forced_finish_bypasses_protection() {
+        let _imports = crate::NATIVE_IMPORT_TEST.lock().unwrap();
+        static PROTECTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+        static HEALTH: AtomicI32 = AtomicI32::new(100);
+        static ARMOR: AtomicI32 = AtomicI32::new(50);
+        static CHECKS: AtomicU32 = AtomicU32::new(0);
+        unsafe extern "C" fn take(
+            victim: i32,
+            inflictor: i32,
+            attacker: i32,
+            _: &plugify::Vec3,
+            _: &plugify::Vec3,
+            amount: f32,
+            kind: i32,
+            weapon: i32,
+            skip: bool,
+        ) -> i32 {
+            let replay = Damage {
+                victim,
+                attacker,
+                inflictor,
+                weapon,
+                weapon_kind: 0,
+                hit_group: -1,
+                traced_head: false,
+                amount,
+                damage_type: kind as u32,
+                weapon_class: None,
+                skip_plugin_rules: skip,
+            };
+            with_test_damage_frame_token(601, || {
+                let decision = apply_internal_damage(&replay, &mut false, || {
+                    CHECKS.fetch_add(1, Ordering::Relaxed);
+                    PROTECTED.load(Ordering::Relaxed)
+                });
+                if decision == Some(1) {
+                    return 0;
+                }
+                assert_eq!(decision, Some(0));
+                HEALTH.store((HEALTH.load(Ordering::Relaxed) - amount as i32).max(0), Ordering::Relaxed);
+                ARMOR.store(0, Ordering::Relaxed);
+                assert_eq!(
+                    internal_damage_death_weapon(if victim == attacker { 0 } else { 1 }, 0).as_deref(),
+                    Some("c4")
+                );
+                amount as i32
+            })
+        }
+        unsafe {
+            crate::imomoe_native_base::__imomoe_native_base_TakeEntityDamageWithWeapon = Some(take);
+        }
+        let source = crate::game::LivePlayer {
+            slot: 0,
+            controller_handle: 100,
+            pawn_handle: 42,
+        };
+        let target = crate::game::LivePlayer {
+            slot: 1,
+            controller_handle: 101,
+            pawn_handle: 43,
+        };
+        HEALTH.store(100, Ordering::Relaxed);
+        ARMOR.store(50, Ordering::Relaxed);
+        CHECKS.store(0, Ordering::Relaxed);
+        PROTECTED.store(true, Ordering::Relaxed);
+        crate::suicide::hit(source, target, 1000.0, false).unwrap();
+        assert_eq!((HEALTH.load(Ordering::Relaxed), ARMOR.load(Ordering::Relaxed)), (100, 50));
+        assert_eq!(CHECKS.load(Ordering::Relaxed), 1);
+        crate::suicide::hit(source, source, 1000.0, true).unwrap();
+        assert_eq!(HEALTH.load(Ordering::Relaxed), 0);
+        assert_eq!(CHECKS.load(Ordering::Relaxed), 1);
+        HEALTH.store(100, Ordering::Relaxed);
+        PROTECTED.store(false, Ordering::Relaxed);
+        crate::suicide::hit(source, target, 25.0, false).unwrap();
+        assert_eq!(HEALTH.load(Ordering::Relaxed), 75);
+        assert_eq!(CHECKS.load(Ordering::Relaxed), 2);
+        unsafe {
+            crate::imomoe_native_base::__imomoe_native_base_TakeEntityDamageWithWeapon = None;
+        }
+    }
+
+    fn damage_input(inflictor: i32, weapon: i32, damage_type: u32, amount: f32) -> Damage {
+        Damage {
+            victim: 43,
+            attacker: 42,
+            inflictor,
+            weapon_kind: 0,
+            hit_group: -1,
+            traced_head: false,
+            amount,
+            damage_type,
+            weapon,
+            weapon_class: None,
+            skip_plugin_rules: false,
+        }
+    }
+
+    unsafe extern "C" fn valid_handle(handle: i32) -> bool {
+        handle != -1
+    }
+
+    #[test]
+    fn suicide_and_random_heal_events_require_the_exact_native_frame_and_consume_healing_once() {
+        let mut players = funrounds_core::PlayerTracker::default();
+        let round = funrounds_core::RoundController::new(None, funrounds_core::Capabilities::default())
+            .unwrap()
+            .generation();
+        players.connect(0);
+        players.connect(1);
+        let source = funrounds_core::PlayerTask {
+            round,
+            player: players.spawn(0, 1, 42).unwrap(),
+        };
+        let target = funrounds_core::PlayerTask {
+            round,
+            player: players.spawn(1, 1, 43).unwrap(),
+        };
+        let live = |slot, pawn_handle| crate::game::LivePlayer {
+            slot,
+            controller_handle: slot + 100,
+            pawn_handle,
+        };
+        let _scope = InternalDamageGuard::enter(InternalDamage {
+            kind: InternalDamageKind::Replay,
+            victim: 43,
+            attacker: 42,
+            inflictor: 77,
+            weapon: 98,
+            victim_slot: 1,
+            attacker_slot: 0,
+            headshot: false,
+            check_protection: false,
+            suppress_lifesteal: false,
+            random_heal: Some(crate::runtime::RandomHealReceipt {
+                target,
+                source,
+                target_live: live(1, 43),
+                source_live: live(0, 42),
+                frame_token: 0,
+                amount: 17,
+            }),
+            frame_token: None,
+            delayed_recipe: None,
+            death_weapon: Some("c4".into()),
+        });
+        let mut input = damage_input(77, 98, DMG_BLAST, 20.0);
+        input.skip_plugin_rules = true;
+        with_test_damage_frame_token(101, || {
+            assert_eq!(apply_internal_damage(&input, &mut false, || false), Some(0));
+            assert!(internal_suicide_hurt(1, 0));
+            assert!(!internal_suicide_hurt(2, 0));
+            with_test_damage_frame_token(102, || {
+                assert!(!internal_suicide_hurt(1, 0));
+                assert!(internal_random_heal_hurt(1, 0).is_none());
+            });
+            assert!(players.death(0));
+            let respawned_source = players.spawn(0, 2, 42).unwrap();
+            let receipt = internal_random_heal_hurt(1, 0).unwrap();
+            assert_eq!(receipt.amount, 17);
+            assert_eq!(receipt.frame_token, 101);
+            assert_eq!(receipt.source, source);
+            assert_ne!(receipt.source.player, respawned_source);
+            assert!(!players.validates(receipt.source, round, receipt.source_live.pawn_handle as u32));
+            assert!(players.validates_damage_source(receipt.target, round, receipt.target_live.pawn_handle as u32));
+            assert!(players.death(1));
+            players.spawn(1, 2, 43).unwrap();
+            assert!(!players.validates_damage_source(receipt.target, round, receipt.target_live.pawn_handle as u32));
+            assert!(internal_random_heal_hurt(1, 0).is_none());
+            assert!(!internal_damage_hurt(1, 0).unwrap());
+            assert_eq!(internal_damage_death_weapon(1, 0).as_deref(), Some("c4"));
+        });
+    }
+
+    #[test]
+    fn internal_damage_hook_matches_exact_handles_and_applies_the_saved_headshot() {
+        let context = InternalDamage {
+            kind: InternalDamageKind::Replay,
+            victim: 43,
+            attacker: 42,
+            inflictor: 77,
+            weapon: 98,
+            victim_slot: 1,
+            attacker_slot: 0,
+            headshot: true,
+            check_protection: false,
+            suppress_lifesteal: true,
+            random_heal: None,
+            frame_token: None,
+            delayed_recipe: None,
+            death_weapon: Some("taser".into()),
+        };
+        let _guard = InternalDamageGuard::enter(context);
+        let mut skipped = damage_input(77, 99, 4, 17.2);
+        skipped.skip_plugin_rules = true;
+        let mut mark_headshot = false;
+
+        assert_eq!(apply_internal_damage(&skipped, &mut mark_headshot, || false), None);
+        assert!(!mark_headshot);
+
+        skipped.weapon = 98;
+        with_test_damage_frame_token(50, || {
+            assert_eq!(apply_internal_damage(&skipped, &mut mark_headshot, || false), Some(0));
+            assert!(mark_headshot);
+            assert!(internal_damage_hurt(1, 0).unwrap());
+
+            skipped.skip_plugin_rules = false;
+            assert_eq!(apply_internal_damage(&skipped, &mut mark_headshot, || false), None);
+            assert!(!internal_damage_hurt(2, 0).unwrap());
+        });
+
+        drop(_guard);
+        skipped.skip_plugin_rules = true;
+        assert_eq!(apply_internal_damage(&skipped, &mut mark_headshot, || false), None);
+        assert!(!internal_damage_hurt(1, 0).unwrap());
+    }
+
+    #[test]
+    fn internal_damage_observer_lookup_requires_the_exact_scoped_handles() {
+        let expected = InternalDamage {
+            kind: InternalDamageKind::Replay,
+            victim: 43,
+            attacker: 42,
+            inflictor: 77,
+            weapon: 98,
+            victim_slot: 1,
+            attacker_slot: 6,
+            headshot: false,
+            check_protection: false,
+            suppress_lifesteal: false,
+            random_heal: None,
+            frame_token: None,
+            delayed_recipe: None,
+            death_weapon: None,
+        };
+        let _guard = InternalDamageGuard::enter(expected);
+        let mut replay = damage_input(77, 98, 0, 20.0);
+        replay.skip_plugin_rules = true;
+        assert_eq!(internal_damage_attacker_slot(&replay), Some(6));
+
+        replay.weapon = 99;
+        assert_eq!(internal_damage_attacker_slot(&replay), None);
+        replay.weapon = 98;
+        replay.skip_plugin_rules = false;
+        assert_eq!(internal_damage_attacker_slot(&replay), None);
+    }
+
+    #[test]
+    fn internal_damage_context_restores_outer_marker_after_nested_scope() {
+        let outer = InternalDamage {
+            kind: InternalDamageKind::Replay,
+            victim: 43,
+            attacker: 42,
+            inflictor: 77,
+            weapon: 98,
+            victim_slot: 1,
+            attacker_slot: 0,
+            headshot: false,
+            check_protection: false,
+            suppress_lifesteal: true,
+            random_heal: None,
+            frame_token: None,
+            delayed_recipe: None,
+            death_weapon: Some("taser".into()),
+        };
+        let inner = InternalDamage {
+            weapon: 99,
+            headshot: true,
+            check_protection: false,
+            suppress_lifesteal: false,
+            random_heal: None,
+            frame_token: None,
+            delayed_recipe: None,
+            death_weapon: None,
+            ..outer.clone()
+        };
+        let _outer_guard = InternalDamageGuard::enter(outer);
+        with_test_damage_frame_token(101, || {
+            {
+                let _inner_guard = InternalDamageGuard::enter(inner);
+                let mut skipped = damage_input(77, 99, 4, 17.2);
+                skipped.skip_plugin_rules = true;
+                let mut mark_headshot = false;
+                with_test_damage_frame_token(202, || {
+                    assert_eq!(apply_internal_damage(&skipped, &mut mark_headshot, || false), Some(0));
+                    assert!(mark_headshot);
+                    assert!(!internal_damage_hurt(1, 0).unwrap());
+                });
+            }
+
+            let mut skipped = damage_input(77, 98, 4, 17.2);
+            skipped.skip_plugin_rules = true;
+            let mut mark_headshot = true;
+            assert_eq!(apply_internal_damage(&skipped, &mut mark_headshot, || false), Some(0));
+            assert!(!mark_headshot);
+            assert!(internal_damage_hurt(1, 0).unwrap());
+        });
+    }
+
+    #[test]
+    fn same_triple_nested_hurt_is_not_suppressed_on_a_different_damage_frame() {
+        let context = InternalDamage {
+            kind: InternalDamageKind::Replay,
+            victim: 43,
+            attacker: 42,
+            inflictor: 77,
+            weapon: 98,
+            victim_slot: 1,
+            attacker_slot: 0,
+            headshot: false,
+            check_protection: false,
+            suppress_lifesteal: true,
+            random_heal: None,
+            frame_token: None,
+            delayed_recipe: None,
+            death_weapon: Some("taser".into()),
+        };
+        let _guard = InternalDamageGuard::enter(context);
+        let mut replay = damage_input(77, 98, 4, 17.2);
+        replay.skip_plugin_rules = true;
+        with_test_damage_frame_token(301, || {
+            let mut mark_headshot = false;
+            assert_eq!(apply_internal_damage(&replay, &mut mark_headshot, || false), Some(0));
+            assert!(!mark_headshot);
+            assert!(internal_damage_hurt(1, 0).unwrap());
+            with_test_damage_frame_token(302, || {
+                // Same victim, attacker, and weapon; the nested ordinary hit has its own native frame.
+                assert!(!internal_damage_hurt(1, 0).unwrap());
+            });
+            assert!(internal_damage_hurt(1, 0).unwrap());
+        });
+    }
+
+    #[test]
+    fn reflection_hurt_without_an_exact_native_frame_fails_closed() {
+        let context = InternalDamage {
+            kind: InternalDamageKind::Replay,
+            victim: 43,
+            attacker: 42,
+            inflictor: 77,
+            weapon: 98,
+            victim_slot: 1,
+            attacker_slot: 0,
+            headshot: false,
+            check_protection: false,
+            suppress_lifesteal: true,
+            random_heal: None,
+            frame_token: None,
+            delayed_recipe: None,
+            death_weapon: Some("taser".into()),
+        };
+        let _guard = InternalDamageGuard::enter(context);
+        let error = internal_damage_hurt(1, 0).unwrap_err();
+        assert_eq!(
+            error.scope,
+            crate::fault::Scope::Mechanism(crate::fault::Mechanism::ReflectionLifestealFrame)
+        );
+    }
+
+    #[test]
+    fn delayed_replay_restores_native_weapon_name_for_death_events() {
+        let context = InternalDamage {
+            kind: InternalDamageKind::Replay,
+            victim: 43,
+            attacker: 42,
+            inflictor: 77,
+            weapon: -1,
+            victim_slot: 1,
+            attacker_slot: 0,
+            headshot: true,
+            check_protection: false,
+            suppress_lifesteal: false,
+            random_heal: None,
+            frame_token: None,
+            delayed_recipe: None,
+            death_weapon: Some("knife".into()),
+        };
+        let _guard = InternalDamageGuard::enter(context);
+        let mut damage = damage_input(77, -1, 4, 17.2);
+        damage.skip_plugin_rules = true;
+        with_test_damage_frame_token(401, || {
+            let mut headshot = false;
+            assert_eq!(apply_internal_damage(&damage, &mut headshot, || false), Some(0));
+            assert!(headshot);
+            assert_eq!(internal_damage_death_weapon(1, 0).as_deref(), Some("knife"));
+            assert_eq!(internal_damage_death_weapon(2, 0), None);
+            with_test_damage_frame_token(402, || assert_eq!(internal_damage_death_weapon(1, 0), None));
+        });
+    }
+
+    #[test]
+    fn saved_weapon_class_maps_to_native_event_weapon_names() {
+        assert_eq!(event_weapon(Some("weapon_knife_projectile")).as_deref(), Some("knife"));
+        assert_eq!(event_weapon(Some("weapon_knife_t")).as_deref(), Some("knife"));
+        assert_eq!(event_weapon(Some("weapon_taser")).as_deref(), Some("taser"));
+        assert_eq!(event_weapon(Some("weapon_ak47")).as_deref(), Some("ak47"));
+        assert_eq!(event_weapon(None), None);
+    }
+
+    #[test]
+    fn parry_return_uses_only_its_exact_frame_for_hurt_and_death() {
+        let context = InternalDamageContext {
+            victim: 43,
+            attacker: 42,
+            inflictor: 42,
+            weapon: -1,
+            victim_slot: 1,
+            attacker_slot: 0,
+            headshot: false,
+            check_protection: true,
+            suppress_lifesteal: true,
+            random_heal: None,
+            death_weapon: Some("nova".into()),
+        };
+        let mut input = damage_input(42, -1, 1, 17.2);
+        with_parry_return(context, || {
+            with_test_damage_frame_token(501, || {
+                assert_eq!(apply_internal_damage(&input, &mut false, || false), None);
+                input.skip_plugin_rules = true;
+                let mut headshot = true;
+                assert_eq!(apply_internal_damage(&input, &mut headshot, || false), Some(0));
+                assert!(!headshot);
+                assert!(parry_return_frame(1, 0));
+                assert!(!parry_return_frame(2, 0));
+                assert!(internal_damage_hurt(1, 0).unwrap());
+                assert_eq!(internal_damage_death_weapon(1, 0).as_deref(), Some("nova"));
+                assert!(internal_random_heal_hurt(1, 0).is_none());
+                with_test_damage_frame_token(502, || assert!(!parry_return_frame(1, 0)));
+                assert_eq!(apply_internal_damage(&input, &mut false, || true), Some(1));
+            });
+        });
+    }
+
+    #[test]
+    fn skip_rules_without_an_exact_internal_scope_continue_plugin_rules() {
+        let mut damage = damage_input(77, 98, 4, 17.2);
+        let mut mark_headshot = false;
+
+        assert_eq!(apply_internal_damage(&damage, &mut mark_headshot, || false), None);
+        assert!(!mark_headshot);
+
+        damage.skip_plugin_rules = true;
+        assert_eq!(apply_internal_damage(&damage, &mut mark_headshot, || false), None);
+        assert!(!mark_headshot);
+    }
+
+    #[test]
+    fn delayed_damage_stores_the_final_headshot_decision() {
+        let mut players = funrounds_core::PlayerTracker::default();
+        let round = funrounds_core::RoundController::new(None, funrounds_core::Capabilities::default())
+            .unwrap()
+            .generation();
+        players.connect(0);
+        players.connect(1);
+        let source = funrounds_core::PlayerTask {
+            round,
+            player: players.spawn(0, 1, 42).unwrap(),
+        };
+        let target = funrounds_core::PlayerTask {
+            round,
+            player: players.spawn(1, 1, 43).unwrap(),
+        };
+        let live = |slot, pawn_handle| crate::game::LivePlayer {
+            slot,
+            controller_handle: slot + 100,
+            pawn_handle,
+        };
+        let mut damage = damage_input(77, 98, 4, 17.2);
+        damage.weapon_kind = 1;
+        damage.hit_group = 1;
+
+        let head = DelayedDamage::new(
+            target,
+            source,
+            live(1, 43),
+            live(0, 42),
+            &damage,
+            DamageOutcome {
+                amount: 17.2,
+                headshot: true,
+            },
+            10.0,
+        );
+        assert!(head.headshot);
+
+        damage.hit_group = 2;
+        let body = DelayedDamage::new(
+            target,
+            source,
+            live(1, 43),
+            live(0, 42),
+            &damage,
+            DamageOutcome {
+                amount: 17.2,
+                headshot: false,
+            },
+            10.0,
+        );
+        assert!(!body.headshot);
+
+        damage.weapon_kind = 2;
+        damage.traced_head = true;
+        let traced_head = DelayedDamage::new(
+            target,
+            source,
+            live(1, 43),
+            live(0, 42),
+            &damage,
+            DamageOutcome {
+                amount: 17.2,
+                headshot: true,
+            },
+            10.0,
+        );
+        assert!(traced_head.headshot);
+    }
+
+    #[test]
+    fn secondary_damage_preserves_all_sources_and_skips_only_its_own_rule_pass() {
+        let _imports = crate::NATIVE_IMPORT_TEST.lock().unwrap();
+        type Call = (i32, i32, i32, f32, i32, i32, bool, bool);
+        static CALLS: std::sync::Mutex<Vec<Call>> = std::sync::Mutex::new(Vec::new());
+        static RESULT: AtomicI32 = AtomicI32::new(1);
+        static HEALS: std::sync::Mutex<Vec<(funrounds_core::PlayerTask, funrounds_core::PlayerTask, i32)>> = std::sync::Mutex::new(Vec::new());
+        unsafe extern "C" fn take(
+            victim: i32,
+            inflictor: i32,
+            attacker: i32,
+            _: &plugify::Vec3,
+            _: &plugify::Vec3,
+            amount: f32,
+            kind: i32,
+            weapon: i32,
+            skip: bool,
+        ) -> i32 {
+            let replay = Damage {
+                victim,
+                attacker,
+                inflictor,
+                weapon_kind: 0,
+                hit_group: -1,
+                traced_head: false,
+                amount,
+                damage_type: kind as u32,
+                weapon,
+                weapon_class: None,
+                skip_plugin_rules: skip,
+            };
+            let mut mark_headshot = false;
+            with_test_damage_frame_token(501, || {
+                apply_internal_damage(&replay, &mut mark_headshot, || false);
+                if let Some(receipt) = internal_random_heal_hurt(1, 0) {
+                    HEALS.lock().unwrap().push((receipt.source, receipt.target, receipt.amount));
+                }
+                assert!(internal_random_heal_hurt(1, 0).is_none());
+            });
+            CALLS
+                .lock()
+                .unwrap()
+                .push((victim, inflictor, attacker, amount, kind, weapon, skip, mark_headshot));
+            RESULT.load(Ordering::Relaxed)
+        }
+        let mut players = funrounds_core::PlayerTracker::default();
+        let round = funrounds_core::RoundController::new(None, funrounds_core::Capabilities::default())
+            .unwrap()
+            .generation();
+        players.connect(0);
+        players.connect(1);
+        let source = funrounds_core::PlayerTask {
+            round,
+            player: players.spawn(0, 1, 42).unwrap(),
+        };
+        let target = funrounds_core::PlayerTask {
+            round,
+            player: players.spawn(1, 1, 43).unwrap(),
+        };
+        let reflection = Reflection {
+            source,
+            target,
+            source_live: crate::game::LivePlayer {
+                slot: 0,
+                controller_handle: 100,
+                pawn_handle: 42,
+            },
+            target_live: crate::game::LivePlayer {
+                slot: 1,
+                controller_handle: 101,
+                pawn_handle: 43,
+            },
+            inflictor: 88,
+            weapon: 99,
+            weapon_class: Some("weapon_taser".into()),
+            amount: 81.7,
+            damage_type: 2 | 0x0200_0000,
+            tick: 5,
+            suppress_lifesteal: true,
+        };
+        let mut damage = damage_input(77, 98, 4, 17.2);
+        damage.weapon_kind = 1;
+        damage.hit_group = 1;
+        let mut delayed = DelayedDamage::new(
+            target,
+            source,
+            reflection.target_live,
+            reflection.source_live,
+            &damage,
+            DamageOutcome {
+                amount: 17.2,
+                headshot: true,
+            },
+            10.0,
+        );
+        assert_eq!(delayed.native_handles(|handle| handle == 42), Some((42, -1)));
+        assert_eq!(reflection.native_handles(|handle| handle == 42), Some((42, -1)));
+        unsafe {
+            s2sdk::__s2sdk_IsValidEntHandle = Some(valid_handle);
+            crate::imomoe_native_base::__imomoe_native_base_TakeEntityDamageWithWeapon = Some(take);
+        }
+        reflection.clone().execute(|handle| handle != -1).unwrap();
+        reflection.clone().execute(|handle| handle == 42).unwrap();
+        delayed.set_random_heal(17);
+        delayed.execute(|handle| handle != -1).unwrap();
+        assert_eq!(*HEALS.lock().unwrap(), [(source, target, 17)]);
+        damage.hit_group = 2;
+        DelayedDamage::new(
+            target,
+            source,
+            reflection.target_live,
+            reflection.source_live,
+            &damage,
+            DamageOutcome {
+                amount: 18.0,
+                headshot: false,
+            },
+            10.0,
+        )
+        .execute(|handle| handle != -1)
+        .unwrap();
+        assert_eq!(finish_self_damage(43), Ok(1));
+        DelayedDamage::new(
+            target,
+            source,
+            reflection.target_live,
+            reflection.source_live,
+            &damage,
+            DamageOutcome {
+                amount: 17.2,
+                headshot: false,
+            },
+            10.0,
+        )
+        .execute(|handle| handle == 42)
+        .unwrap();
+        unsafe {
+            s2sdk::__s2sdk_IsValidEntHandle = None;
+            crate::imomoe_native_base::__imomoe_native_base_TakeEntityDamageWithWeapon = None;
+        }
+        assert_eq!(
+            *CALLS.lock().unwrap(),
+            [
+                (43, 88, 42, 81.7, 2 | 0x0200_0000, 99, true, false),
+                (43, 42, 42, 81.7, 2 | 0x0200_0000, -1, true, false),
+                (43, 77, 42, 17.2, 4, 98, true, true),
+                (43, 77, 42, 18.0, 4, 98, true, false),
+                (43, 43, 43, 1.0, 0x0200_0000, -1, true, false),
+                (43, 42, 42, 17.2, 4, -1, true, false)
+            ]
+        );
+        RESULT.store(-1, Ordering::Relaxed);
+        unsafe {
+            crate::imomoe_native_base::__imomoe_native_base_TakeEntityDamageWithWeapon = Some(take);
+        }
+        let fault = finish_self_damage(43).unwrap_err();
+        assert_eq!(fault.scope, crate::fault::Scope::Mechanism(crate::fault::Mechanism::NativeSelfDamage));
+        let fault = DelayedDamage::new(
+            target,
+            source,
+            reflection.target_live,
+            reflection.source_live,
+            &damage,
+            DamageOutcome {
+                amount: 17.2,
+                headshot: false,
+            },
+            10.0,
+        )
+        .execute(|handle| handle != -1)
+        .unwrap_err();
+        assert_eq!(fault.scope, crate::fault::Scope::Mechanism(crate::fault::Mechanism::DelayedDamage));
+        RESULT.store(1, Ordering::Relaxed);
+        unsafe {
+            crate::imomoe_native_base::__imomoe_native_base_TakeEntityDamageWithWeapon = None;
+        }
+    }
+
+    #[test]
+    fn delayed_damage_deadlines_are_independent_game_time_deadlines() {
+        let mut players = funrounds_core::PlayerTracker::default();
+        let round = funrounds_core::RoundController::new(None, funrounds_core::Capabilities::default())
+            .unwrap()
+            .generation();
+        players.connect(0);
+        players.connect(1);
+        let source = funrounds_core::PlayerTask {
+            round,
+            player: players.spawn(0, 1, 42).unwrap(),
+        };
+        let target = funrounds_core::PlayerTask {
+            round,
+            player: players.spawn(1, 1, 43).unwrap(),
+        };
+        let live = |slot, pawn_handle| crate::game::LivePlayer {
+            slot,
+            controller_handle: slot + 100,
+            pawn_handle,
+        };
+        let context = damage_input(90, 91, 2, 25.0);
+        let first = DelayedDamage::new(
+            target,
+            source,
+            live(1, 43),
+            live(0, 42),
+            &context,
+            DamageOutcome {
+                amount: 25.0,
+                headshot: false,
+            },
+            0.0,
+        );
+        let second = DelayedDamage::new(
+            target,
+            source,
+            live(1, 43),
+            live(0, 42),
+            &context,
+            DamageOutcome {
+                amount: 30.0,
+                headshot: false,
+            },
+            0.5,
+        );
+
+        assert!(!first.is_due(2.999));
+        assert!(first.is_due(3.0));
+        assert!(!second.is_due(3.0));
+        assert!(second.is_due(3.5));
+        assert_eq!((first.amount, second.amount), (25.0, 30.0));
+    }
+
+    #[test]
+    fn delayed_damage_retains_a_dead_source_but_rejects_changed_lives_and_rounds() {
+        let mut players = funrounds_core::PlayerTracker::default();
+        let round = funrounds_core::RoundController::new(None, funrounds_core::Capabilities::default())
+            .unwrap()
+            .generation();
+        players.connect(0);
+        players.connect(1);
+        let source = funrounds_core::PlayerTask {
+            round,
+            player: players.spawn(0, 1, 42).unwrap(),
+        };
+        let target = funrounds_core::PlayerTask {
+            round,
+            player: players.spawn(1, 1, 43).unwrap(),
+        };
+        let live = |slot, pawn_handle| crate::game::LivePlayer {
+            slot,
+            controller_handle: slot + 100,
+            pawn_handle,
+        };
+        let target_live = live(1, 43);
+        let source_live = live(0, 42);
+        let context = damage_input(90, 91, 2, 25.0);
+        let delayed = DelayedDamage::new(
+            target,
+            source,
+            target_live,
+            source_live,
+            &context,
+            DamageOutcome {
+                amount: 25.0,
+                headshot: false,
+            },
+            0.0,
+        );
+
+        assert!(delayed.validates_players(round, &players, Some(target_live), Some(source_live)));
+        assert!(players.death(0));
+        assert!(delayed.validates_players(round, &players, Some(target_live), Some(source_live)));
+        let dead_source = DelayedDamage::new(
+            target,
+            players.damage_source_task(0, round, source_live.pawn_handle as u32).unwrap(),
+            target_live,
+            source_live,
+            &context,
+            DamageOutcome {
+                amount: 25.0,
+                headshot: false,
+            },
+            0.0,
+        );
+        assert!(dead_source.validates_players(round, &players, Some(target_live), Some(source_live)));
+        players.spawn(0, 2, 44);
+        assert!(!delayed.validates_players(round, &players, Some(target_live), Some(source_live)));
+        assert!(!dead_source.validates_players(round, &players, Some(target_live), Some(source_live)));
+        assert!(!delayed.validates_players(round, &players, Some(target_live), Some(live(0, 44))));
+    }
+
+    #[test]
+    fn delayed_damage_cancels_when_target_dies_or_respawns() {
+        let mut players = funrounds_core::PlayerTracker::default();
+        let round = funrounds_core::RoundController::new(None, funrounds_core::Capabilities::default())
+            .unwrap()
+            .generation();
+        players.connect(0);
+        players.connect(1);
+        let source = funrounds_core::PlayerTask {
+            round,
+            player: players.spawn(0, 1, 42).unwrap(),
+        };
+        let target = funrounds_core::PlayerTask {
+            round,
+            player: players.spawn(1, 1, 43).unwrap(),
+        };
+        let live = |slot, pawn_handle| crate::game::LivePlayer {
+            slot,
+            controller_handle: slot + 100,
+            pawn_handle,
+        };
+        let target_live = live(1, 43);
+        let source_live = live(0, 42);
+        let context = damage_input(90, 91, 2, 25.0);
+        let delayed = DelayedDamage::new(
+            target,
+            source,
+            target_live,
+            source_live,
+            &context,
+            DamageOutcome {
+                amount: 25.0,
+                headshot: false,
+            },
+            0.0,
+        );
+
+        assert!(delayed.validates_players(round, &players, Some(target_live), Some(source_live)));
+        assert!(players.death(1));
+        assert!(!delayed.validates_players(round, &players, Some(target_live), Some(source_live)));
+        players.spawn(1, 2, 45);
+        assert!(!delayed.validates_players(round, &players, Some(live(1, 45)), Some(source_live)));
+    }
+
+    #[test]
+    fn delayed_damage_cancels_on_round_change() {
+        let mut players = funrounds_core::PlayerTracker::default();
+        let mut rounds = funrounds_core::RoundController::new(None, funrounds_core::Capabilities::default()).unwrap();
+        let round = rounds.generation();
+        players.connect(0);
+        players.connect(1);
+        let source = funrounds_core::PlayerTask {
+            round,
+            player: players.spawn(0, 1, 42).unwrap(),
+        };
+        let target = funrounds_core::PlayerTask {
+            round,
+            player: players.spawn(1, 1, 43).unwrap(),
+        };
+        let live = |slot, pawn_handle| crate::game::LivePlayer {
+            slot,
+            controller_handle: slot + 100,
+            pawn_handle,
+        };
+        let context = damage_input(90, 91, 2, 25.0);
+        let delayed = DelayedDamage::new(
+            target,
+            source,
+            live(1, 43),
+            live(0, 42),
+            &context,
+            DamageOutcome {
+                amount: 25.0,
+                headshot: false,
+            },
+            0.0,
+        );
+        rounds.reset();
+        assert!(!delayed.validates_players(rounds.generation(), &players, Some(live(1, 43)), Some(live(0, 42))));
+    }
+
+    #[test]
+    fn delayed_damage_excludes_self_fall_non_finite_and_zero_damage() {
+        assert!(delayed_damage_eligible(1, 2, 2, 4.0));
+        assert!(!delayed_damage_eligible(1, 1, 2, 4.0));
+        assert!(!delayed_damage_eligible(1, 2, 32, 4.0));
+        assert!(!delayed_damage_eligible(1, 2, 2, 0.0));
+        assert!(!delayed_damage_eligible(1, 2, 2, f32::INFINITY));
+    }
+
+    #[test]
+    fn headshot_rules_prefer_reported_head_and_body_groups_over_the_view_trace() {
         let mut damage = Damage {
             victim: 42,
             attacker: 43,
@@ -656,19 +1689,23 @@ mod tests {
         for kind in [2, 3] {
             damage.weapon_kind = kind;
             damage.hit_group = 1;
-            assert!(!damage.is_head_hit(true));
+            assert!(damage.is_head_hit(true));
             damage.traced_head = true;
+            damage.hit_group = 2;
+            assert!(!damage.is_head_hit(true));
+            damage.hit_group = -1;
             assert!(damage.is_head_hit(true));
             damage.traced_head = false;
         }
         damage.weapon_kind = 0;
         damage.hit_group = 1;
-        damage.traced_head = true;
+        assert!(damage.is_head_hit(true));
+        damage.hit_group = -1;
         assert!(!damage.is_head_hit(true));
     }
 
     #[test]
-    fn fall_damage_keeps_its_standard_scaling_and_headshot_rules() {
+    fn classic_headshot_modes_allow_native_self_attributed_fall_without_scaling() {
         let mut damage = Damage {
             victim: 42,
             attacker: 42,
@@ -682,27 +1719,27 @@ mod tests {
             weapon_class: None,
             skip_plugin_rules: false,
         };
-        let (action, special, mark) = damage.headshot_rule(true, true);
+        let (action, special, mark) = damage.headshot_policy(Headshots::Only, true, true);
         assert_eq!((action, special, mark), (0, 1.0, false));
-        assert_eq!(
-            funrounds_core::HealthCurve::default()
-                .damage_scale(Some((450, 100)), true, true, false)
-                .map(|common| common * special),
-            Some(1.0)
-        );
-        assert_eq!(damage.headshot_rule(true, false).0, 1);
+        assert_eq!(special, 1.0);
+        assert_eq!(damage.headshot_policy(Headshots::Only, true, false).0, 1);
         damage.damage_type = 2;
         damage.weapon_kind = 1;
         damage.hit_group = 2;
-        assert_eq!(damage.headshot_rule(true, true).0, 1);
+        assert_eq!(damage.headshot_policy(Headshots::Only, true, true).0, 1);
         damage.hit_group = 1;
-        assert_eq!(damage.headshot_rule(true, true), (0, 1.0, true));
+        assert_eq!(damage.headshot_policy(Headshots::Only, true, true), (0, 1.0, true));
     }
 
+    static HAS_HOOK: AtomicU32 = AtomicU32::new(1);
+    static HOOK_RESULT: AtomicU32 = AtomicU32::new(1);
     static HOOK_CALLS: AtomicU32 = AtomicU32::new(0);
     static UNHOOK_CALLS: AtomicU32 = AtomicU32::new(0);
+    static ENTITY_HAS_CALLS: AtomicU32 = AtomicU32::new(0);
+    static ENTITY_HOOK_CALLS: AtomicU32 = AtomicU32::new(0);
+    static ENTITY_UNHOOK_CALLS: AtomicU32 = AtomicU32::new(0);
 
-    unsafe extern "C" fn callback(
+    unsafe extern "C" fn damage_callback(
         _: i32,
         _: i32,
         _: i32,
@@ -718,72 +1755,198 @@ mod tests {
     ) -> i32 {
         0
     }
-    unsafe extern "C" fn native_available() -> bool {
-        true
+    unsafe extern "C" fn has_damage_hook() -> bool {
+        HAS_HOOK.load(Ordering::Relaxed) != 0
     }
-    unsafe extern "C" fn native_unavailable() -> bool {
-        false
-    }
-    unsafe extern "C" fn hook(_: DamagePreCallback) -> bool {
+    unsafe extern "C" fn hook_damage(_: DamagePreCallback) -> bool {
         HOOK_CALLS.fetch_add(1, Ordering::Relaxed);
-        true
+        HOOK_RESULT.load(Ordering::Relaxed) != 0
     }
-    unsafe extern "C" fn reject(_: DamagePreCallback) -> bool {
-        HOOK_CALLS.fetch_add(1, Ordering::Relaxed);
-        false
-    }
-    unsafe extern "C" fn unhook(_: DamagePreCallback) -> bool {
+    unsafe extern "C" fn unhook_damage(_: DamagePreCallback) -> bool {
         UNHOOK_CALLS.fetch_add(1, Ordering::Relaxed);
+        true
+    }
+    unsafe extern "C" fn has_entity_damage_hook() -> bool {
+        ENTITY_HAS_CALLS.fetch_add(1, Ordering::Relaxed);
+        true
+    }
+    unsafe extern "C" fn hook_entity_damage(_: crate::imomoe_native_base::EntityDamagePreCallback) -> bool {
+        ENTITY_HOOK_CALLS.fetch_add(1, Ordering::Relaxed);
+        true
+    }
+    unsafe extern "C" fn unhook_entity_damage(_: crate::imomoe_native_base::EntityDamagePreCallback) -> bool {
+        ENTITY_UNHOOK_CALLS.fetch_add(1, Ordering::Relaxed);
         true
     }
 
     #[test]
-    fn bridge_requires_native_prerequisites_and_releases_its_callback() {
-        use crate::funrounds_native as native;
+    fn entity_bridge_treats_missing_post_060_imports_as_optional() {
+        let _imports = crate::NATIVE_IMPORT_TEST.lock().unwrap();
+        ENTITY_HAS_CALLS.store(0, Ordering::Relaxed);
+        ENTITY_HOOK_CALLS.store(0, Ordering::Relaxed);
+        ENTITY_UNHOOK_CALLS.store(0, Ordering::Relaxed);
+
+        unsafe {
+            crate::imomoe_native_base::__imomoe_native_base_HasEntityTakeDamagePre = Some(has_entity_damage_hook);
+            crate::imomoe_native_base::__imomoe_native_base_HookEntityTakeDamagePre = Some(hook_entity_damage);
+            crate::imomoe_native_base::__imomoe_native_base_UnhookEntityTakeDamagePre = Some(unhook_entity_damage);
+        }
+
+        // Native 0.6.0 providers predating this optional bridge expose none of
+        // these three imports. Startup still subscribes this bridge when no
+        // chicken capability is configured, so absence must be a clean no-op.
+        unsafe {
+            crate::imomoe_native_base::__imomoe_native_base_HasEntityTakeDamagePre = None;
+            crate::imomoe_native_base::__imomoe_native_base_HookEntityTakeDamagePre = None;
+            crate::imomoe_native_base::__imomoe_native_base_UnhookEntityTakeDamagePre = None;
+        }
+        assert!(EntityBridge::subscribe(entity_damage_callback).0.is_none());
+        assert_eq!(ENTITY_HAS_CALLS.load(Ordering::Relaxed), 0);
+        assert_eq!(ENTITY_HOOK_CALLS.load(Ordering::Relaxed), 0);
+        assert_eq!(ENTITY_UNHOOK_CALLS.load(Ordering::Relaxed), 0);
+
+        // Partial compatibility is unsafe too: never call Has/Hook/Unhook
+        // unless the complete optional surface is imported.
+        for missing in 0..3 {
+            unsafe {
+                crate::imomoe_native_base::__imomoe_native_base_HasEntityTakeDamagePre = Some(has_entity_damage_hook);
+                crate::imomoe_native_base::__imomoe_native_base_HookEntityTakeDamagePre = Some(hook_entity_damage);
+                crate::imomoe_native_base::__imomoe_native_base_UnhookEntityTakeDamagePre = Some(unhook_entity_damage);
+                match missing {
+                    0 => crate::imomoe_native_base::__imomoe_native_base_HasEntityTakeDamagePre = None,
+                    1 => crate::imomoe_native_base::__imomoe_native_base_HookEntityTakeDamagePre = None,
+                    _ => crate::imomoe_native_base::__imomoe_native_base_UnhookEntityTakeDamagePre = None,
+                }
+            }
+            assert!(EntityBridge::subscribe(entity_damage_callback).0.is_none());
+        }
+        assert_eq!(ENTITY_HAS_CALLS.load(Ordering::Relaxed), 0);
+        assert_eq!(ENTITY_HOOK_CALLS.load(Ordering::Relaxed), 0);
+        assert_eq!(ENTITY_UNHOOK_CALLS.load(Ordering::Relaxed), 0);
+
+        unsafe {
+            crate::imomoe_native_base::__imomoe_native_base_HasEntityTakeDamagePre = None;
+            crate::imomoe_native_base::__imomoe_native_base_HookEntityTakeDamagePre = None;
+            crate::imomoe_native_base::__imomoe_native_base_UnhookEntityTakeDamagePre = None;
+        }
+    }
+
+    unsafe extern "C" fn entity_damage_callback(_: i32, _: i32, _: i32, _: i32, _: f32, _: u32, _: bool) -> i32 {
+        0
+    }
+
+    #[test]
+    fn bridge_requires_native_capability_and_owns_successful_subscription() {
+        let _imports = crate::NATIVE_IMPORT_TEST.lock().unwrap();
         HOOK_CALLS.store(0, Ordering::Relaxed);
         UNHOOK_CALLS.store(0, Ordering::Relaxed);
         unsafe {
-            native::__funrounds_native_HasPlayerTakeDamagePre = Some(native_available);
-            native::__funrounds_native_HookPlayerTakeDamagePre = Some(hook);
-            native::__funrounds_native_UnhookPlayerTakeDamagePre = Some(unhook);
+            crate::imomoe_native_base::__imomoe_native_base_HasPlayerTakeDamagePre = Some(has_damage_hook);
+            crate::imomoe_native_base::__imomoe_native_base_HookPlayerTakeDamagePre = Some(hook_damage);
+            crate::imomoe_native_base::__imomoe_native_base_UnhookPlayerTakeDamagePre = Some(unhook_damage);
         }
-        let bridge = Bridge::subscribe(callback).unwrap();
+
+        HAS_HOOK.store(0, Ordering::Relaxed);
+        assert!(Bridge::subscribe(damage_callback).is_none());
+        assert_eq!(HOOK_CALLS.load(Ordering::Relaxed), 0);
+
+        HAS_HOOK.store(1, Ordering::Relaxed);
+        HOOK_RESULT.store(0, Ordering::Relaxed);
+        assert!(Bridge::subscribe(damage_callback).is_none());
         assert_eq!(HOOK_CALLS.load(Ordering::Relaxed), 1);
+        assert_eq!(UNHOOK_CALLS.load(Ordering::Relaxed), 0);
+
+        HOOK_RESULT.store(1, Ordering::Relaxed);
+        let bridge = Bridge::subscribe(damage_callback).unwrap();
+        assert_eq!(HOOK_CALLS.load(Ordering::Relaxed), 2);
         assert!(bridge.unsubscribe());
         assert_eq!(UNHOOK_CALLS.load(Ordering::Relaxed), 1);
 
         unsafe {
-            native::__funrounds_native_HasPlayerTakeDamagePre = Some(native_unavailable);
-        }
-        assert!(Bridge::subscribe(callback).is_none());
-        unsafe {
-            native::__funrounds_native_HasPlayerTakeDamagePre = Some(native_available);
-            native::__funrounds_native_HookPlayerTakeDamagePre = Some(reject);
-        }
-        assert!(Bridge::subscribe(callback).is_none());
-        assert_eq!(HOOK_CALLS.load(Ordering::Relaxed), 2);
-        unsafe {
-            native::__funrounds_native_HasPlayerTakeDamagePre = None;
-            native::__funrounds_native_HookPlayerTakeDamagePre = None;
-            native::__funrounds_native_UnhookPlayerTakeDamagePre = None;
+            crate::imomoe_native_base::__imomoe_native_base_HasPlayerTakeDamagePre = None;
+            crate::imomoe_native_base::__imomoe_native_base_HookPlayerTakeDamagePre = None;
+            crate::imomoe_native_base::__imomoe_native_base_UnhookPlayerTakeDamagePre = None;
         }
     }
 
     #[test]
-    fn complete_special_headshot_rules_keep_world_damage_and_block_attributed_non_heads() {
-        use super::headshot_rule;
-        assert_eq!(headshot_rule(false, 0, 0, false), (0, 1.0, false));
-        assert_eq!(headshot_rule(true, 1, 1, false), (0, 1.0, true));
-        for kind in [2, 3] {
-            assert_eq!(headshot_rule(true, kind, 0, true), (0, 1.5, true));
-            assert_eq!(headshot_rule(true, kind, 1, false), (1, 1.0, false));
+    fn real_head_contacts_are_marked_in_normal_without_the_only_multiplier() {
+        for (weapon_kind, hit_group, traced_head, damage_type, only_scale) in [
+            (1, 1, false, DMG_BULLET, 1.0),
+            (2, 0, true, DMG_SLASH, 1.5),
+            (3, 1, false, 0, 1.5),
+            (0, 1, false, 0, 1.0), // Standard grenade contact confirmed at the head hitbox.
+        ] {
+            let mut hit = Damage {
+                victim: 42,
+                attacker: 43,
+                inflictor: 43,
+                weapon_kind,
+                hit_group,
+                traced_head,
+                amount: 50.0,
+                damage_type,
+                weapon: -1,
+                weapon_class: None,
+                skip_plugin_rules: false,
+            };
+            assert!(hit.has_head_contact());
+            assert_eq!(hit.headshot_policy(Headshots::Normal, true, true), (0, 1.0, true));
+            assert_eq!(hit.headshot_policy(Headshots::Only, true, true), (0, only_scale, true));
+            assert_eq!(hit.headshot_policy(Headshots::Disabled, true, true), (1, 1.0, false));
+            assert_eq!(hit.headshot_policy(Headshots::Only, false, true), (0, 1.0, false));
+            hit.hit_group = 2;
+            assert!(!hit.has_head_contact());
+            assert_eq!(hit.headshot_policy(Headshots::Normal, true, true), (0, 1.0, false));
+            assert_eq!(hit.headshot_policy(Headshots::Only, true, true), (1, 1.0, false));
+            assert_eq!(hit.headshot_policy(Headshots::Disabled, true, true), (0, 1.0, false));
         }
-        for kind in [0, 1, 4] {
-            assert_eq!(headshot_rule(true, kind, 2, false), (1, 1.0, false));
+    }
+
+    #[test]
+    fn presentation_headshot_flag_does_not_establish_head_contact() {
+        let mut hit = Damage {
+            victim: 42,
+            attacker: 43,
+            inflictor: 43,
+            weapon_kind: 1,
+            hit_group: 1,
+            traced_head: false,
+            amount: 50.0,
+            damage_type: DMG_BULLET | DMG_HEADSHOT,
+            weapon: -1,
+            weapon_class: None,
+            skip_plugin_rules: false,
+        };
+        assert!(!hit.has_head_contact());
+        hit.traced_head = true;
+        assert!(hit.has_head_contact());
+        hit.skip_plugin_rules = true;
+        assert!(!hit.has_head_contact());
+    }
+
+    #[test]
+    fn headshot_only_blocks_native_and_afterburn_fire_but_keeps_unattributed_blasts() {
+        let damage = |damage_type| Damage {
+            victim: 10,
+            attacker: -1,
+            inflictor: 20,
+            weapon_kind: 0,
+            hit_group: 1,
+            traced_head: true,
+            amount: 8.0,
+            damage_type,
+            weapon: -1,
+            weapon_class: None,
+            skip_plugin_rules: false,
+        };
+        // Both the native inferno and a product-owned entityflame arrive through
+        // this headshot-only decision with DMG_BURN; neither needs an attacker.
+        assert_eq!(damage(DMG_BURN).headshot_policy(Headshots::Only, false, true), (1, 1.0, false));
+        assert_eq!(damage(DMG_BURN).headshot_policy(Headshots::Only, true, true), (1, 1.0, false));
+        assert_eq!(damage(DMG_BLAST).headshot_policy(Headshots::Only, false, true), (0, 1.0, false));
+        for indirect in [DMG_BURN, DMG_BLAST, DMG_FALL] {
+            assert_eq!(damage(indirect).headshot_policy(Headshots::Normal, true, true), (0, 1.0, false));
         }
-        assert_eq!(headshot_rule(true, 0, 1, true), (1, 1.0, false));
-        // Each damage context supplies a fresh multiplier, never the preceding attack's output.
-        assert_eq!(headshot_rule(true, 2, 0, true).1, 1.5);
-        assert_eq!(headshot_rule(true, 1, 1, false).1, 1.0);
     }
 }

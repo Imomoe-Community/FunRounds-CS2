@@ -6,6 +6,7 @@ use rand::{Rng, RngExt};
 use serde::Deserialize;
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ChickenHealthBasis {
     Current,
@@ -13,6 +14,7 @@ pub enum ChickenHealthBasis {
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct ChickenPercentRange {
     pub min: f32,
@@ -178,6 +180,86 @@ pub struct ChickenDamageChainConfig {
     pub allow_chicken_explosion: bool,
 }
 
+/// An opt-in population of invulnerable, decorative-C4 revenge chickens.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(default, deny_unknown_fields)]
+pub struct ChickenRevengeC4 {
+    pub max_alive: u8,
+    pub radius: f32,
+    pub grudge: u32,
+    pub damage: f32,
+}
+
+impl Default for ChickenRevengeC4 {
+    fn default() -> Self {
+        Self {
+            max_alive: 1,
+            radius: 1200.0,
+            grudge: 3,
+            damage: 200.0,
+        }
+    }
+}
+
+impl ChickenRevengeC4 {
+    fn validate(self) -> Result<(), String> {
+        if !(1..=8).contains(&self.max_alive) || self.grudge == 0 {
+            return Err("chicken.revenge.c4 requires max_alive in 1..=8 and positive grudge".into());
+        }
+        if !self.radius.is_finite() || !(0.0 < self.radius && self.radius <= 32768.0) || !self.damage.is_finite() || self.damage <= 0.0 {
+            return Err("chicken.revenge.c4 requires radius in (0, 32768] and positive finite damage".into());
+        }
+        Ok(())
+    }
+
+    pub fn reaches(self, grudge: u32, distance_squared: f32) -> bool {
+        grudge >= self.grudge && distance_squared <= self.radius * self.radius
+    }
+}
+
+/// Optional shared chicken grudge. Existing chicken settings retain their old behavior
+/// unless the server enables this separately from spawning or eating.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ChickenRevengeConfig {
+    pub enabled: bool,
+    pub eating_risk_per_grudge: u32,
+    pub kill_chance_per_grudge: u32,
+    pub c4: Option<ChickenRevengeC4>,
+}
+
+impl Default for ChickenRevengeConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            eating_risk_per_grudge: 5,
+            kill_chance_per_grudge: 5,
+            c4: None,
+        }
+    }
+}
+
+impl ChickenRevengeConfig {
+    fn validate(self) -> Result<(), String> {
+        if self.kill_chance_per_grudge > 100 {
+            return Err("chicken.revenge.kill_chance_per_grudge must be at most 100".into());
+        }
+        if let Some(c4) = self.c4 {
+            if !self.enabled {
+                return Err("chicken.revenge.c4 requires chicken.revenge.enabled".into());
+            }
+            c4.validate()?;
+        }
+        Ok(())
+    }
+
+    /// The prior grudge affects the next kill; the newly killed chicken is
+    /// counted only after that chicken's death has been observed.
+    pub fn kill_retaliates(self, prior_grudge: u32, roll: u32) -> bool {
+        self.enabled && roll < self.kill_chance_per_grudge.saturating_mul(prior_grudge).min(100)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct ChickenConfig {
     pub spawn: ChickenSpawnConfig,
@@ -185,6 +267,7 @@ pub struct ChickenConfig {
     pub kill_blast: ChickenBlastConfig,
     pub risk_blast: ChickenBlastConfig,
     pub damage_chain: ChickenDamageChainConfig,
+    pub revenge: ChickenRevengeConfig,
 }
 
 impl ChickenConfig {
@@ -192,11 +275,13 @@ impl ChickenConfig {
         self.eating.validate()?;
         self.kill_blast.validate("chicken.kill_blast")?;
         self.risk_blast.validate("chicken.risk_blast")?;
+        self.revenge.validate()?;
         Ok(())
     }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(default, deny_unknown_fields)]
 pub struct HealthshotConfig {
     pub heal_base_fraction: f32,
@@ -238,7 +323,8 @@ pub fn use_healthshot(config: HealthshotConfig, current_health: i32, base_health
     }
     // Engine health is integer-valued; retain the project's floor rounding for healing amounts.
     let amount = (f64::from(base_health) * f64::from(config.heal_base_fraction)).floor() as i64;
-    let health = i64::from(current_health).saturating_add(amount).min(cap).min(i64::from(i32::MAX)) as i32;
+    let cap = cap.min(i64::from(crate::MAX_SETTLED_HEALTH)) as i32;
+    let health = crate::capped_growth(current_health, i64::from(current_health).saturating_add(amount), cap);
     if health > current_health {
         HealthshotOutcome::Applied {
             health,
@@ -366,6 +452,21 @@ impl ChickenEatingState {
         config: ChickenConfig,
         rng: &mut impl Rng,
     ) -> Result<ChickenEatOutcome, ChickenEatError> {
+        self.consume_with_grudge(task, (current_health, base_health), now, config, 0, rng)
+    }
+
+    /// Uses the grudge before this meal. Digestion and revenge are independent:
+    /// a player with an empty stomach can still face accumulated chicken anger.
+    pub fn consume_with_grudge(
+        &mut self,
+        task: PlayerTask,
+        health: (i32, i32),
+        now: f64,
+        config: ChickenConfig,
+        prior_grudge: u32,
+        rng: &mut impl Rng,
+    ) -> Result<ChickenEatOutcome, ChickenEatError> {
+        let (current_health, base_health) = health;
         if task != self.task {
             return Err(ChickenEatError::StaleTask);
         }
@@ -383,7 +484,8 @@ impl ChickenEatingState {
         }
         self.digest_due(task, now, config.eating.digestion_seconds)?;
 
-        let risk = if self.undigested == 0 {
+        let grudge = if config.revenge.enabled { prior_grudge } else { 0 };
+        let risk = if self.undigested == 0 && grudge == 0 {
             ChickenRisk::Heal
         } else {
             classify_chicken_risk(
@@ -391,6 +493,8 @@ impl ChickenEatingState {
                 self.undigested,
                 config.eating.risk_per_undigested,
                 config.eating.risk_offset,
+                grudge,
+                config.revenge.eating_risk_per_grudge,
             )
         };
         Ok(self.finish_consumption(risk, current_health, base_health, now, config, rng))
@@ -417,14 +521,12 @@ impl ChickenEatingState {
                     ChickenHealthBasis::Base => base_health,
                 };
                 let percent = config.eating.heal.percent.sample(rng);
-                let bonus = (basis as f32 * percent / eaten_count as f32).floor() as i32;
-                let mut health = current_health.saturating_add(bonus);
-                if current_health < base_health && health < base_health {
-                    health = base_health;
-                }
-                if current_health < config.eating.heal.minimum_health && health < config.eating.heal.minimum_health {
-                    health = config.eating.heal.minimum_health;
-                }
+                let bonus = (f64::from(basis) * f64::from(percent) / f64::from(eaten_count)).floor() as i64;
+                let next = i64::from(current_health)
+                    .saturating_add(bonus)
+                    .max(i64::from(base_health))
+                    .max(i64::from(config.eating.heal.minimum_health));
+                let health = crate::capped_growth(current_health, next, crate::MAX_SETTLED_HEALTH);
                 ChickenEatOutcome::Heal {
                     health,
                     healed: health.saturating_sub(current_health),
@@ -461,10 +563,11 @@ enum ChickenRisk {
     Blast,
 }
 
-fn classify_chicken_risk(roll: u32, undigested: u32, per_undigested: u32, offset: i32) -> ChickenRisk {
+fn classify_chicken_risk(roll: u32, undigested: u32, per_undigested: u32, offset: i32, grudge: u32, per_grudge: u32) -> ChickenRisk {
     let risk = i64::from(roll)
         .saturating_add(i64::from(undigested).saturating_mul(i64::from(per_undigested)))
         .saturating_add(i64::from(offset));
+    let risk = risk.saturating_add(i64::from(grudge).saturating_mul(i64::from(per_grudge)));
     match risk {
         ..=50 => ChickenRisk::Heal,
         51..=85 => ChickenRisk::Damage,
@@ -474,13 +577,27 @@ fn classify_chicken_risk(roll: u32, undigested: u32, per_undigested: u32, offset
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct ChickenInput {
+    #[serde(default, deserialize_with = "crate::config::present")]
+    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
     spawn: Option<ChickenSpawnInput>,
+    #[serde(default, deserialize_with = "crate::config::present")]
+    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
     eating: Option<ChickenEatingInput>,
+    #[serde(default, deserialize_with = "crate::config::present")]
+    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
     kill_blast: Option<ChickenBlastInput>,
+    #[serde(default, deserialize_with = "crate::config::present")]
+    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
     risk_blast: Option<ChickenBlastInput>,
+    #[serde(default, deserialize_with = "crate::config::present")]
+    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
     damage_chain: Option<ChickenDamageChainInput>,
+    #[serde(default, deserialize_with = "crate::config::present")]
+    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
+    revenge: Option<ChickenRevengeInput>,
 }
 
 impl ChickenInput {
@@ -494,6 +611,7 @@ impl ChickenInput {
             damage_chain: self
                 .damage_chain
                 .map_or(defaults.damage_chain, |input| input.resolve(defaults.damage_chain)),
+            revenge: self.revenge.map_or(defaults.revenge, |input| input.resolve(defaults.revenge)),
         };
         config.validate()?;
         Ok(config)
@@ -501,10 +619,46 @@ impl ChickenInput {
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(default, deny_unknown_fields)]
+struct ChickenRevengeInput {
+    #[serde(default, deserialize_with = "crate::config::present")]
+    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
+    enabled: Option<bool>,
+    #[serde(default, deserialize_with = "crate::config::present")]
+    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
+    eating_risk_per_grudge: Option<u32>,
+    #[serde(default, deserialize_with = "crate::config::present")]
+    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
+    kill_chance_per_grudge: Option<u32>,
+    #[serde(default, deserialize_with = "crate::config::present")]
+    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
+    c4: Option<ChickenRevengeC4>,
+}
+
+impl ChickenRevengeInput {
+    fn resolve(self, defaults: ChickenRevengeConfig) -> ChickenRevengeConfig {
+        ChickenRevengeConfig {
+            enabled: self.enabled.unwrap_or(defaults.enabled),
+            eating_risk_per_grudge: self.eating_risk_per_grudge.unwrap_or(defaults.eating_risk_per_grudge),
+            kill_chance_per_grudge: self.kill_chance_per_grudge.unwrap_or(defaults.kill_chance_per_grudge),
+            c4: self.c4,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(default, deny_unknown_fields)]
 struct ChickenDamageChainInput {
+    #[serde(default, deserialize_with = "crate::config::present")]
+    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
     allow_fire: Option<bool>,
+    #[serde(default, deserialize_with = "crate::config::present")]
+    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
     allow_explosion: Option<bool>,
+    #[serde(default, deserialize_with = "crate::config::present")]
+    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
     allow_chicken_explosion: Option<bool>,
 }
 
@@ -519,9 +673,14 @@ impl ChickenDamageChainInput {
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(default, deny_unknown_fields)]
 struct ChickenSpawnInput {
+    #[serde(default, deserialize_with = "crate::config::present")]
+    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
     per_player: Option<u32>,
+    #[serde(default, deserialize_with = "crate::config::present")]
+    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
     minimum: Option<u32>,
 }
 
@@ -535,13 +694,26 @@ impl ChickenSpawnInput {
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(default, deny_unknown_fields)]
 struct ChickenEatingInput {
+    #[serde(default, deserialize_with = "crate::config::present")]
+    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
     enabled: Option<bool>,
+    #[serde(default, deserialize_with = "crate::config::present")]
+    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
     digestion_seconds: Option<f32>,
+    #[serde(default, deserialize_with = "crate::config::present")]
+    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
     risk_offset: Option<i32>,
+    #[serde(default, deserialize_with = "crate::config::present")]
+    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
     risk_per_undigested: Option<u32>,
+    #[serde(default, deserialize_with = "crate::config::present")]
+    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
     heal: Option<ChickenHealInput>,
+    #[serde(default, deserialize_with = "crate::config::present")]
+    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
     damage: Option<ChickenDamageInput>,
 }
 
@@ -561,11 +733,20 @@ impl ChickenEatingInput {
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(default, deny_unknown_fields)]
 struct ChickenHealInput {
+    #[serde(default, deserialize_with = "crate::config::present")]
+    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
     basis: Option<ChickenHealthBasis>,
+    #[serde(default, deserialize_with = "crate::config::present")]
+    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
     min: Option<f32>,
+    #[serde(default, deserialize_with = "crate::config::present")]
+    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
     max: Option<f32>,
+    #[serde(default, deserialize_with = "crate::config::present")]
+    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
     minimum_health: Option<i32>,
 }
 
@@ -583,6 +764,7 @@ impl ChickenHealInput {
 }
 
 #[derive(Clone, Debug, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum ChickenDamageInput {
     Percent {
@@ -624,9 +806,14 @@ impl ChickenDamageInput {
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(default, deny_unknown_fields)]
 struct ChickenBlastInput {
+    #[serde(default, deserialize_with = "crate::config::present")]
+    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
     damage: Option<f32>,
+    #[serde(default, deserialize_with = "crate::config::present")]
+    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
     radius: Option<f32>,
 }
 
@@ -640,9 +827,14 @@ impl ChickenBlastInput {
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct HealthshotInput {
+    #[serde(default, deserialize_with = "crate::config::present")]
+    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
     heal_base_fraction: Option<f32>,
+    #[serde(default, deserialize_with = "crate::config::present")]
+    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
     cap_base_multiple: Option<u32>,
 }
 
@@ -655,5 +847,382 @@ impl HealthshotInput {
         };
         config.validate()?;
         Ok(config)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Capabilities, Config, PlayerTracker, RoundController};
+    use rand::{SeedableRng, rngs::StdRng};
+
+    fn task() -> PlayerTask {
+        let config = Config::parse(include_str!("../../../tests/fixtures/configs/minimal.jsonc")).unwrap();
+        let mut rounds = RoundController::new(Some(config), Capabilities::default()).unwrap();
+        let mut rng = StdRng::seed_from_u64(17);
+        assert!(rounds.start_round(rounds.round_key(1), false, &mut rng));
+        let mut players = PlayerTracker::default();
+        assert!(players.connect(2));
+        let player = players.spawn(2, 1, 50).unwrap();
+        PlayerTask {
+            round: rounds.generation(),
+            player,
+        }
+    }
+
+    #[test]
+    fn defaults_preserve_legacy_chicken_count_and_keep_blasts_independent() {
+        let config = ChickenConfig::default();
+        assert_eq!(config.spawn.target_count(0), 10);
+        assert_eq!(config.spawn.target_count(4), 10);
+        assert_eq!(config.spawn.target_count(6), 12);
+        assert_eq!(config.spawn.refill_threshold(10), 15);
+        assert_eq!(config.spawn.refill_threshold(11), 17);
+        assert_eq!(config.spawn.refill_threshold(12), 18);
+        assert_eq!(config.spawn.refill_threshold(2_000_000_000), 3_000_000_000);
+        assert_eq!(config.spawn.refill_threshold(u32::MAX), u32::MAX);
+        assert_eq!(config.spawn.maximum_population(11), 33);
+        assert_eq!(
+            config.kill_blast,
+            ChickenBlastConfig {
+                damage: 2000.0,
+                radius: 1000.0
+            }
+        );
+        assert_eq!(
+            config.risk_blast,
+            ChickenBlastConfig {
+                damage: 2000.0,
+                radius: 1000.0
+            }
+        );
+        assert_eq!(config.damage_chain, ChickenDamageChainConfig::default());
+        assert!(config.eating.enabled_for_mode(None));
+        assert!(!config.eating.enabled_for_mode(Some(false)));
+        assert!(
+            !ChickenEatingConfig {
+                enabled: false,
+                ..config.eating
+            }
+            .enabled_for_mode(Some(true))
+        );
+    }
+
+    #[test]
+    fn risk_roll_adds_seven_per_undigested_chicken_and_uses_inclusive_four_result_bands() {
+        assert_eq!(classify_chicken_risk(50, 0, 7, 0, 0, 5), ChickenRisk::Heal);
+        assert_eq!(classify_chicken_risk(51, 0, 7, 0, 0, 5), ChickenRisk::Damage);
+        assert_eq!(classify_chicken_risk(85, 0, 7, 0, 0, 5), ChickenRisk::Damage);
+        assert_eq!(classify_chicken_risk(86, 0, 7, 0, 0, 5), ChickenRisk::Death);
+        assert_eq!(classify_chicken_risk(94, 0, 7, 0, 0, 5), ChickenRisk::Death);
+        assert_eq!(classify_chicken_risk(95, 0, 7, 0, 0, 5), ChickenRisk::Blast);
+        assert_eq!(classify_chicken_risk(44, 1, 7, 0, 0, 5), ChickenRisk::Damage);
+        assert_eq!(classify_chicken_risk(37, 1, 7, 7, 0, 5), ChickenRisk::Damage);
+        assert_eq!(classify_chicken_risk(1, u32::MAX, u32::MAX, i32::MAX, 0, 5), ChickenRisk::Blast);
+    }
+
+    #[test]
+    fn accumulated_grudge_changes_risk_even_after_the_stomach_is_empty() {
+        let task = task();
+        let mut config = ChickenConfig::default();
+        config.revenge.enabled = true;
+        config.revenge.eating_risk_per_grudge = 100;
+        let mut rng = StdRng::seed_from_u64(71);
+        let mut state = ChickenEatingState::new(task);
+        assert!(matches!(
+            state.consume(task, 100, 100, 0.0, config, &mut rng),
+            Ok(ChickenEatOutcome::Heal { .. })
+        ));
+        assert_eq!(state.digest_due(task, 20.0, 20.0), Ok(1));
+        assert_eq!(state.undigested(), 0);
+        let mut no_grudge = state.clone();
+        assert!(matches!(
+            no_grudge.consume_with_grudge(task, (100, 100), 20.0, config, 0, &mut rng),
+            Ok(ChickenEatOutcome::Heal { .. })
+        ));
+        assert_eq!(
+            state.consume_with_grudge(task, (100, 100), 20.0, config, 1, &mut rng),
+            Ok(ChickenEatOutcome::RiskBlast(config.risk_blast))
+        );
+
+        let mut disabled = no_grudge;
+        disabled.reset();
+        config.revenge.enabled = false;
+        assert!(matches!(
+            disabled.consume_with_grudge(task, (100, 100), 21.0, config, 1, &mut rng),
+            Ok(ChickenEatOutcome::Heal { .. })
+        ));
+    }
+
+    #[test]
+    fn kill_retaliation_uses_prior_grudge_and_probability_caps_at_one_hundred_percent() {
+        let mut config = ChickenConfig::default().revenge;
+        assert!(!config.kill_retaliates(30, 0));
+        config.enabled = true;
+        assert!(!config.kill_retaliates(0, 0));
+        assert!(config.kill_retaliates(2, 9));
+        assert!(!config.kill_retaliates(2, 10));
+        assert!(config.kill_retaliates(u32::MAX, 99));
+    }
+
+    #[test]
+    fn c4_revenge_is_separately_opt_in_and_uses_bounded_settings() {
+        use crate::config::tests::setting;
+        use serde_json::json;
+        let base = include_str!("../../../tests/fixtures/configs/minimal.jsonc");
+        let with = |revenge| Config::parse(&setting(base, "/chicken/revenge", revenge));
+        let config = with(json!({"enabled":true})).unwrap();
+        assert_eq!(config.chicken.unwrap().revenge.c4, None);
+        let config = with(json!({"enabled":true,"c4":{}})).unwrap();
+        assert_eq!(config.chicken.unwrap().revenge.c4, Some(ChickenRevengeC4::default()));
+        for revenge in [
+            json!({"enabled":false,"c4":{}}),
+            json!({"enabled":true,"c4":{"max_alive":0}}),
+            json!({"enabled":true,"c4":{"grudge":0}}),
+            json!({"enabled":true,"c4":{"radius":"nan"}}),
+            json!({"enabled":true,"c4":{"damage":-1}}),
+        ] {
+            assert!(with(revenge).is_err());
+        }
+    }
+
+    #[test]
+    fn chicken_revenge_configuration_is_opt_in_and_validates_probability() {
+        use crate::config::tests::setting;
+        use serde_json::json;
+        let base = include_str!("../../../tests/fixtures/configs/minimal.jsonc");
+        let config = Config::parse(&setting(base, "/chicken", json!({}))).unwrap();
+        assert!(!config.chicken.unwrap().revenge.enabled);
+        let config = Config::parse(&setting(
+            base,
+            "/chicken/revenge",
+            json!({"enabled":true,"eating_risk_per_grudge":9,"kill_chance_per_grudge":12}),
+        ))
+        .unwrap();
+        let revenge = config.chicken.unwrap().revenge;
+        assert!(revenge.enabled);
+        assert_eq!((revenge.eating_risk_per_grudge, revenge.kill_chance_per_grudge), (9, 12));
+        assert!(Config::parse(&setting(base, "/chicken/revenge/kill_chance_per_grudge", json!(101))).is_err());
+    }
+
+    #[test]
+    fn disabled_chicken_eating_does_not_consume_or_start_digestion() {
+        let task = task();
+        let mut state = ChickenEatingState::new(task);
+        let mut config = ChickenConfig::default();
+        config.eating.enabled = false;
+        let mut rng = StdRng::seed_from_u64(23);
+        assert_eq!(state.consume(task, 100, 100, 0.0, config, &mut rng), Err(ChickenEatError::Disabled));
+        assert_eq!(state.undigested(), 0);
+        assert_eq!(state.next_digestion_at(), None);
+    }
+
+    #[test]
+    fn first_chicken_is_safe_then_actual_base_and_minimum_health_floors_apply() {
+        let eat_task = task();
+        let mut state = ChickenEatingState::new(eat_task);
+        let mut config = ChickenConfig::default();
+        config.eating.heal.percent = ChickenPercentRange { min: 0.70, max: 0.70 };
+        let mut rng = StdRng::seed_from_u64(31);
+        assert_eq!(
+            state.consume(eat_task, 100, 200, 0.0, config, &mut rng),
+            Ok(ChickenEatOutcome::Heal { health: 200, healed: 100 })
+        );
+        assert_eq!(state.undigested(), 1);
+        assert_eq!(state.next_digestion_at(), Some(20.0));
+
+        let low_health_task = task();
+        let mut low_health_state = ChickenEatingState::new(low_health_task);
+        config.eating.heal.percent = ChickenPercentRange { min: 0.10, max: 0.10 };
+        assert_eq!(
+            low_health_state.consume(low_health_task, 10, 10, 0.0, config, &mut rng),
+            Ok(ChickenEatOutcome::Heal { health: 25, healed: 15 })
+        );
+    }
+
+    #[test]
+    fn heal_and_damage_independently_use_current_or_spawn_health_and_fixed_damage_is_absolute() {
+        let current_task = task();
+        let mut rng = StdRng::seed_from_u64(31);
+        let mut current_state = ChickenEatingState::new(current_task);
+        let mut config = ChickenConfig::default();
+        config.eating.heal.percent = ChickenPercentRange { min: 1.0, max: 1.0 };
+        assert_eq!(
+            current_state.consume(current_task, 300, 200, 0.0, config, &mut rng),
+            Ok(ChickenEatOutcome::Heal { health: 600, healed: 300 })
+        );
+
+        let base_task = task();
+        let mut base_state = ChickenEatingState::new(base_task);
+        config.eating.heal.basis = ChickenHealthBasis::Base;
+        assert_eq!(
+            base_state.consume(base_task, 300, 200, 0.0, config, &mut rng),
+            Ok(ChickenEatOutcome::Heal { health: 500, healed: 200 })
+        );
+
+        config.eating.damage = ChickenDamageRule::Percent {
+            basis: ChickenHealthBasis::Base,
+            percent: ChickenPercentRange { min: 0.10, max: 0.10 },
+        };
+        assert_eq!(
+            base_state.finish_consumption(ChickenRisk::Damage, 300, 200, 10.0, config, &mut rng),
+            ChickenEatOutcome::Damage { amount: 40 }
+        );
+
+        config.eating.damage = ChickenDamageRule::Percent {
+            basis: ChickenHealthBasis::Current,
+            percent: ChickenPercentRange { min: 0.10, max: 0.10 },
+        };
+        assert_eq!(
+            current_state.finish_consumption(ChickenRisk::Damage, 300, 200, 10.0, config, &mut rng),
+            ChickenEatOutcome::Damage { amount: 60 }
+        );
+
+        config.eating.damage = ChickenDamageRule::Fixed { amount: 17 };
+        assert_eq!(
+            base_state.finish_consumption(ChickenRisk::Damage, 300, 200, 11.0, config, &mut rng),
+            ChickenEatOutcome::Damage { amount: 17 }
+        );
+        assert_eq!(base_state.undigested(), 3);
+        assert_eq!(base_state.next_digestion_at(), Some(20.0));
+    }
+
+    #[test]
+    fn digestion_advances_on_the_original_cadence_and_stale_life_is_rejected() {
+        let task = task();
+        let mut state = ChickenEatingState::new(task);
+        let config = ChickenConfig::default();
+        let mut rng = StdRng::seed_from_u64(71);
+        state.consume(task, 100, 100, 5.0, config, &mut rng).unwrap();
+        state.consume(task, 100, 100, 15.0, config, &mut rng).unwrap();
+        assert_eq!(state.next_digestion_at(), Some(25.0));
+        assert_eq!(state.digest_due(task, 24.99, 20.0), Ok(0));
+        assert_eq!(state.digest_due(task, 25.0, 20.0), Ok(1));
+        assert_eq!(state.undigested(), 1);
+        assert_eq!(state.next_digestion_at(), Some(45.0));
+        assert_eq!(state.digest_due(task, 66.0, 20.0), Ok(1));
+        assert_eq!(state.undigested(), 0);
+        assert_eq!(state.next_digestion_at(), None);
+
+        let mut players = PlayerTracker::default();
+        assert!(players.connect(2));
+        let old = players.spawn(2, 1, 50).unwrap();
+        let new = players.spawn(2, 2, 51).unwrap();
+        let stale = PlayerTask {
+            round: task.round,
+            player: old,
+        };
+        let current = PlayerTask {
+            round: task.round,
+            player: new,
+        };
+        let mut stale_state = ChickenEatingState::new(stale);
+        assert_eq!(stale_state.digest_due(current, 20.0, 20.0), Err(ChickenEatError::StaleTask));
+        assert_eq!(
+            stale_state.consume(current, 100, 100, 20.0, config, &mut rng),
+            Err(ChickenEatError::StaleTask)
+        );
+    }
+
+    #[test]
+    fn confirmed_same_pawn_takeover_rebinds_eating_state_without_resetting_risk_or_cadence() {
+        let mut rounds = RoundController::new(None, Capabilities::default()).unwrap();
+        let round = rounds.generation();
+        let mut players = PlayerTracker::default();
+        assert!(players.connect(2));
+        assert!(players.connect(5));
+        assert!(players.connect(7));
+        let bot = players.spawn(5, 10, 0x5001).unwrap();
+        let other = players.spawn(7, 11, 0x7001).unwrap();
+        let old_task = PlayerTask { round, player: bot };
+        let other_pawn_task = PlayerTask { round, player: other };
+
+        let mut state = ChickenEatingState::new(old_task);
+        let mut config = ChickenConfig::default();
+        config.eating.heal.percent = ChickenPercentRange { min: 0.0, max: 0.0 };
+        config.eating.risk_offset = 100;
+        let mut rng = StdRng::seed_from_u64(101);
+        assert_eq!(
+            state.consume(old_task, 300, 200, 5.0, config, &mut rng),
+            Ok(ChickenEatOutcome::Heal { health: 300, healed: 0 })
+        );
+        assert_eq!(state.undigested(), 1);
+        assert_eq!(state.next_digestion_at(), Some(25.0));
+
+        let takeover_controller = players.connection_identity(2).unwrap();
+        let adopted = players.takeover(takeover_controller, bot.pawn_handle).unwrap();
+        let new_task = PlayerTask { round, player: adopted };
+        assert_ne!(new_task.player.slot, old_task.player.slot);
+        assert_eq!(new_task.player.pawn_handle, old_task.player.pawn_handle);
+        assert!(players.validates(new_task, round, bot.pawn_handle));
+
+        let mut wrong_pawn_state = state.clone();
+        assert!(!wrong_pawn_state.rebind_takeover(other_pawn_task));
+        assert_eq!(wrong_pawn_state.undigested(), 1);
+        assert_eq!(wrong_pawn_state.next_digestion_at(), Some(25.0));
+
+        rounds.reset();
+        let wrong_round_task = PlayerTask {
+            round: rounds.generation(),
+            player: adopted,
+        };
+        assert_ne!(wrong_round_task.round, old_task.round);
+        let mut wrong_round_state = state.clone();
+        assert!(!wrong_round_state.rebind_takeover(wrong_round_task));
+
+        assert!(state.rebind_takeover(new_task));
+        assert_eq!(state.undigested(), 1);
+        assert_eq!(state.next_digestion_at(), Some(25.0));
+        assert_eq!(state.consume(old_task, 300, 200, 10.0, config, &mut rng), Err(ChickenEatError::StaleTask));
+        assert_eq!(
+            state.digest_due(old_task, 24.0, config.eating.digestion_seconds),
+            Err(ChickenEatError::StaleTask)
+        );
+        assert_eq!(
+            state.consume(new_task, 300, 200, 10.0, config, &mut rng),
+            Ok(ChickenEatOutcome::RiskBlast(config.risk_blast))
+        );
+        assert_eq!(state.undigested(), 2);
+        assert_eq!(state.next_digestion_at(), Some(25.0));
+        assert_eq!(state.digest_due(new_task, 24.99, config.eating.digestion_seconds), Ok(0));
+        assert_eq!(state.digest_due(new_task, 25.0, config.eating.digestion_seconds), Ok(1));
+        assert_eq!(state.next_digestion_at(), Some(45.0));
+    }
+
+    #[test]
+    fn chicken_and_healthshot_policy_validation_filters_and_caps_are_explicit() {
+        assert!(ChickenConfig::default().validate().is_ok());
+        let blocked_by_default = ChickenDamageChainConfig::default();
+        assert!(filters_chicken_damage_chain(blocked_by_default, ChickenDamageCause::Fire));
+        assert!(filters_chicken_damage_chain(blocked_by_default, ChickenDamageCause::Explosion));
+        assert!(filters_chicken_damage_chain(blocked_by_default, ChickenDamageCause::ChickenExplosion));
+        assert!(!filters_chicken_damage_chain(blocked_by_default, ChickenDamageCause::Other));
+
+        let allow_fire = ChickenDamageChainConfig {
+            allow_fire: true,
+            ..blocked_by_default
+        };
+        assert!(!filters_chicken_damage_chain(allow_fire, ChickenDamageCause::Fire));
+        assert!(filters_chicken_damage_chain(allow_fire, ChickenDamageCause::Explosion));
+        assert!(filters_chicken_damage_chain(allow_fire, ChickenDamageCause::ChickenExplosion));
+
+        assert_eq!(
+            use_healthshot(HealthshotConfig::default(), 250, 100),
+            HealthshotOutcome::Applied { health: 300, healed: 50 }
+        );
+        assert_eq!(use_healthshot(HealthshotConfig::default(), 300, 100), HealthshotOutcome::NotConsumed);
+        assert_eq!(use_healthshot(HealthshotConfig::default(), 350, 100), HealthshotOutcome::NotConsumed);
+        assert_eq!(
+            use_healthshot(HealthshotConfig::default(), 90, 101),
+            HealthshotOutcome::Applied { health: 140, healed: 50 }
+        );
+        assert!(
+            HealthshotConfig {
+                heal_base_fraction: f32::NAN,
+                ..HealthshotConfig::default()
+            }
+            .validate()
+            .is_err()
+        );
     }
 }

@@ -18,9 +18,10 @@ pub fn dodgeball_damage(current_health: i32) -> f32 {
 }
 
 pub fn lifesteal_recovery(health: i32, armor: i32, health_damage: i32, armor_damage: i32) -> (i32, i32) {
+    let (health, armor) = (health.max(0), armor.max(0));
     (
-        health.max(0).saturating_add(health_damage.max(0)).min(LIFESTEAL_MAX_HEALTH),
-        armor.max(0).saturating_add(armor_damage.max(0)),
+        crate::capped_growth(health, i64::from(health) + i64::from(health_damage.max(0)), crate::MAX_SETTLED_HEALTH),
+        crate::capped_growth(armor, i64::from(armor) + i64::from(armor_damage.max(0)), crate::MAX_NATIVE_ARMOR),
     )
 }
 
@@ -46,7 +47,7 @@ pub fn shockwave_impulse(origin: [f32; 3], center: [f32; 3], impulse: f32) -> Op
     result.into_iter().all(f32::is_finite).then_some(result)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct MovementScale {
     pub speed: Option<f32>,
     pub gravity: Option<f32>,
@@ -239,13 +240,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn lifesteal_saturates_without_exceeding_the_health_cap() {
+    fn lifesteal_caps_new_healing_without_reducing_existing_high_values() {
         assert_eq!(lifesteal_recovery(100, 20, 12, 7), (112, 27));
-        assert_eq!(lifesteal_recovery(LIFESTEAL_MAX_HEALTH - 2, 254, 10, 1), (LIFESTEAL_MAX_HEALTH, 255));
-        assert_eq!(
-            lifesteal_recovery(i32::MAX, i32::MAX, i32::MAX, i32::MAX),
-            (LIFESTEAL_MAX_HEALTH, i32::MAX)
-        );
+        let (hp, ap) = (crate::MAX_SETTLED_HEALTH, crate::MAX_NATIVE_ARMOR);
+        assert_eq!(lifesteal_recovery(hp - 2, ap - 1, 10, 4), (hp, ap));
+        assert_eq!(lifesteal_recovery(i32::MAX, i32::MAX, i32::MAX, i32::MAX), (i32::MAX, i32::MAX));
         assert_eq!(lifesteal_recovery(100, 20, -1, -1), (100, 20));
     }
 
@@ -257,7 +256,7 @@ mod tests {
     }
 
     #[test]
-    fn throwing_knife_values_match_the_capability_contract() {
+    fn throwing_knife_values_match_the_legacy_mode() {
         assert_eq!(THROWING_KNIFE_BODY_DAMAGE, 80.0);
         assert_eq!(THROWING_KNIFE_HEAD_DAMAGE, 250.0);
         assert_eq!(THROWING_KNIFE_SPEED, 3500.0);
@@ -268,10 +267,129 @@ mod tests {
     }
 
     #[test]
-    fn low_health_finish_matches_the_one_health_cleanup_threshold() {
+    fn low_health_finish_matches_the_legacy_one_health_cleanup_threshold() {
         assert!(low_health_finish(1));
         assert!(low_health_finish(0));
         assert!(!low_health_finish(2));
+    }
+
+    #[test]
+    fn shockwave_impulse_is_a_finite_normalized_additive_velocity() {
+        assert_eq!(shockwave_impulse([0.0; 3], [0.0, 3.0, 4.0], 10.0), Some([0.0, 6.0, 8.0]));
+        assert_eq!(shockwave_impulse([2.0, -1.0, 4.0], [2.0, -1.0, 5.0], 0.0), Some([0.0, 0.0, 0.0]));
+        assert_eq!(shockwave_impulse([1.0; 3], [1.0; 3], 10.0), None);
+        assert_eq!(shockwave_impulse([f32::NAN, 0.0, 0.0], [1.0; 3], 10.0), None);
+        assert_eq!(shockwave_impulse([0.0; 3], [f32::INFINITY, 0.0, 0.0], 10.0), None);
+        for invalid in [-1.0, f32::NAN, f32::INFINITY] {
+            assert_eq!(shockwave_impulse([0.0; 3], [1.0, 0.0, 0.0], invalid), None);
+        }
+    }
+
+    #[test]
+    fn legacy_periodic_movement_keeps_the_shared_ten_second_draw() {
+        use rand::{SeedableRng, rngs::StdRng};
+
+        let legacy = || PeriodicSetting {
+            interval_seconds: 10.0,
+            distribution: PeriodicDistribution::Legacy,
+        };
+        let mut rng = StdRng::seed_from_u64(4);
+        let mut movement = PeriodicMovement::start(5.0, Some(legacy()), Some(legacy())).unwrap();
+        assert_eq!(movement.update(14.99, &mut rng), None);
+        let first = movement.update(15.0, &mut rng).unwrap();
+        let speed = first.speed.unwrap();
+        let gravity = first.gravity.unwrap();
+        assert!(speed == 0.3 || speed == 0.7 || (1.0..=10.0).contains(&speed));
+        assert!((0.001..=4.0).contains(&gravity));
+        assert_eq!(movement.update(24.99, &mut rng), None);
+        assert!(movement.update(25.0, &mut rng).is_some());
+        assert!(PeriodicMovement::start(f32::NAN, Some(legacy()), None).is_err());
+        assert!(PeriodicMovement::start(f32::INFINITY, Some(legacy()), None).is_err());
+
+        let mut low_speed = false;
+        let mut very_low_speed = false;
+        let mut integer_speed = false;
+        for seed in 0..128 {
+            let mut rng = StdRng::seed_from_u64(seed);
+            let mut movement = PeriodicMovement::start(0.0, Some(legacy()), None).unwrap();
+            let sample = movement.update(10.0, &mut rng).unwrap().speed.unwrap();
+            low_speed |= sample == 0.3;
+            very_low_speed |= sample == 0.7;
+            integer_speed |= (1.0..=10.0).contains(&sample);
+        }
+        assert!(low_speed && very_low_speed && integer_speed);
+    }
+
+    #[test]
+    fn periodic_speed_and_gravity_draw_on_independent_intervals() {
+        use rand::{SeedableRng, rngs::StdRng};
+
+        let speed = PeriodicSetting {
+            interval_seconds: 2.0,
+            distribution: PeriodicDistribution::Tiers(vec![0.5, 2.0]),
+        };
+        let gravity = PeriodicSetting {
+            interval_seconds: 5.0,
+            distribution: PeriodicDistribution::Range { min: 0.5, max: 1.5 },
+        };
+        let mut movement = PeriodicMovement::start(3.0, Some(speed), Some(gravity)).unwrap();
+        let mut rng = StdRng::seed_from_u64(9);
+        assert_eq!(movement.current(), None);
+        assert_eq!(movement.update(4.99, &mut rng), None);
+        let speed_only = movement.update(5.0, &mut rng).unwrap();
+        assert!(matches!(speed_only.speed, Some(0.5 | 2.0)));
+        assert_eq!(speed_only.gravity, None);
+        let speed_snapshot = movement.current().unwrap();
+        assert_eq!(speed_snapshot.speed, speed_only.speed);
+        assert_eq!(speed_snapshot.gravity, None);
+        assert_eq!(movement.update(6.99, &mut rng), None);
+        assert_eq!(
+            movement.current(),
+            Some(speed_snapshot),
+            "a life eligible between draws gets the latest speed"
+        );
+        let both = movement.update(8.0, &mut rng).unwrap();
+        assert!(matches!(both.speed, Some(0.5 | 2.0)));
+        assert!(both.gravity.is_some_and(|value| (0.5..=1.5).contains(&value)));
+        assert_eq!(movement.current(), Some(both), "newly due channels merge with the prior snapshot");
+        assert_eq!(movement.update(9.99, &mut rng), None);
+        let speed_again = movement.update(10.0, &mut rng).unwrap();
+        assert!(speed_again.speed.is_some());
+        assert_eq!(speed_again.gravity, None);
+        let speed_between = movement.update(12.5, &mut rng).unwrap();
+        assert!(speed_between.speed.is_some());
+        assert_eq!(speed_between.gravity, None);
+        let gravity_again = movement.update(13.0, &mut rng).unwrap();
+        assert_eq!(gravity_again.speed, None);
+        assert!(gravity_again.gravity.is_some());
+    }
+
+    #[test]
+    fn periodic_setting_rejects_invalid_intervals_and_distributions() {
+        assert!(
+            PeriodicSetting {
+                interval_seconds: 0.0,
+                distribution: PeriodicDistribution::Tiers(vec![1.0]),
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            PeriodicSetting {
+                interval_seconds: 1.0,
+                distribution: PeriodicDistribution::Tiers(Vec::new()),
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            PeriodicSetting {
+                interval_seconds: 1.0,
+                distribution: PeriodicDistribution::Range { min: 2.0, max: 1.0 },
+            }
+            .validate()
+            .is_err()
+        );
     }
 
     #[test]

@@ -14,6 +14,16 @@ pub struct PlayerIdentity {
     pub pawn_handle: u32,
 }
 
+impl PlayerIdentity {
+    pub fn connection_generation(self) -> u64 {
+        self.connection
+    }
+
+    pub fn same_connection(self, other: Self) -> bool {
+        self.slot == other.slot && self.connection == other.connection
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PlayerTask {
     pub round: RoundGeneration,
@@ -70,10 +80,14 @@ impl PlayerTracker {
         true
     }
 
-    // Spawn keys are stable, increasing engine event identities within this connection.
+    // A team change or death can retire a life before another spawn in the same tick.
     pub fn spawn(&mut self, slot: i32, spawn_key: u64, pawn_handle: u32) -> Option<PlayerIdentity> {
         let player = self.players.get_mut(&slot)?;
-        if player.last_spawn.is_some_and(|previous| spawn_key <= previous) {
+        let life_is_active = player.pending_pawn || player.pawn_handle != u32::MAX;
+        if player
+            .last_spawn
+            .is_some_and(|previous| spawn_key < previous || (spawn_key == previous && life_is_active))
+        {
             return None;
         }
         player.life = player.life.checked_add(1).expect("life generation exhausted");
@@ -236,8 +250,74 @@ impl PlayerTracker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn teamkill_counter_deduplicates_lives_and_resets_after_each_threshold() {
+        let mut players = PlayerTracker::default();
+        for slot in 1..=4 {
+            players.connect(slot);
+        }
+        let victims: Vec<_> = (1..=4).map(|slot| players.spawn(slot, 1, 0x1000 + slot as u32).unwrap()).collect();
+        let mut counter = TeamkillCounter::default();
+
+        assert!(!counter.record(victims[0], 2));
+        assert!(!counter.record(victims[0], 2), "duplicate death events do not count twice");
+        assert!(counter.record(victims[1], 2));
+        assert!(!counter.record(victims[0], 2), "threshold reset does not forget already-counted victims");
+        assert!(!counter.record(victims[2], 2));
+        assert!(counter.record(victims[3], 2));
+        assert!(!counter.record(victims[0], 1));
+        assert!(!counter.record(victims[2], 0));
+    }
     use crate::{Capabilities, Config, RoundController};
     use rand::{SeedableRng, rngs::StdRng};
+
+    #[test]
+    fn reflected_damage_source_can_die_but_cannot_respawn_reconnect_or_change_round() {
+        let mut players = PlayerTracker::default();
+        let mut rounds = RoundController::new(None, Capabilities::default()).unwrap();
+        let round = rounds.generation();
+        players.connect(0);
+        let task = PlayerTask {
+            round,
+            player: players.spawn(0, 1, 0x4001).unwrap(),
+        };
+        assert!(players.validates_damage_source(task, round, 0x4001));
+        players.death(0);
+        assert!(!players.validates(task, round, 0x4001));
+        assert!(players.validates_damage_source(task, round, 0x4001));
+        assert!(!players.validates_damage_source(task, round, 0x8001));
+        let dead_task = players.damage_source_task(0, round, 0x4001).unwrap();
+        assert_eq!(dead_task, task);
+        rounds.reset();
+        assert!(!players.validates_damage_source(task, rounds.generation(), 0x4001));
+        players.spawn(0, 2, 0x4001);
+        assert!(!players.validates_damage_source(task, round, 0x4001));
+        let respawned_task = players.damage_source_task(0, round, 0x4001).unwrap();
+        assert_ne!(respawned_task, task);
+        players.death(0);
+        assert!(!players.validates_damage_source(task, round, 0x4001));
+        players.disconnect(0);
+        players.connect(0);
+        assert!(players.damage_source_task(0, round, 0x4001).is_none());
+        players.spawn(0, 1, 0x4001);
+        assert!(!players.validates_damage_source(task, round, 0x4001));
+    }
+
+    #[test]
+    fn delayed_source_task_requires_a_spawned_current_or_dead_life() {
+        let mut players = PlayerTracker::default();
+        let round = RoundController::new(None, Capabilities::default()).unwrap().generation();
+        players.connect(0);
+        assert!(players.damage_source_task(0, round, 0x4001).is_none());
+        let alive = players.spawn(0, 1, 0x4001).unwrap();
+        assert_eq!(players.damage_source_task(0, round, 0x4001), Some(PlayerTask { round, player: alive }));
+        assert!(players.damage_source_task(0, round, 0x8001).is_none());
+        players.death(0);
+        assert_eq!(players.damage_source_task(0, round, 0x4001), Some(PlayerTask { round, player: alive }));
+        players.spawn(0, 2, u32::MAX);
+        assert!(players.damage_source_task(0, round, 0x4001).is_none());
+    }
 
     #[test]
     fn connection_tasks_survive_lives_but_not_disconnect_or_slot_reuse() {
@@ -299,18 +379,18 @@ mod tests {
 
     #[test]
     fn round_end_disable_and_map_change_invalidate_player_tasks() {
-        let config = Config::parse(include_str!("../../../config/funrounds.example.toml")).unwrap();
+        let config = Config::parse(include_str!("../../../tests/fixtures/configs/minimal.jsonc")).unwrap();
         let capabilities = Capabilities {
+            bomb_tracking: true,
             equipment: true,
+            clear_weapons: true,
+            give_weapons: true,
+            give_knife: true,
             health: true,
             armor: true,
             gravity: true,
             speed: true,
             helmet: true,
-            clear_weapons: true,
-            give_weapons: true,
-            give_knife: true,
-            ct_bomb_no_defuse: true,
             ..Capabilities::default()
         };
         let mut controller = RoundController::new(Some(config), capabilities).unwrap();
@@ -384,15 +464,67 @@ mod tests {
     }
 
     #[test]
+    fn a_retired_life_does_not_block_a_new_spawn_in_the_same_tick() {
+        let mut players = PlayerTracker::default();
+        players.connect(0);
+        players.spawn(0, 10, u32::MAX);
+        let warmup = players.pending_identity(0).unwrap();
+        assert!(players.spawn(0, 10, 0x4001).is_none());
+        assert_eq!(players.pending_identity(0), Some(warmup));
+
+        assert!(players.death(0));
+        assert!(players.spawn(0, 9, 0x4001).is_none());
+        let live = players.spawn(0, 10, 0x8001).unwrap();
+        assert_ne!(warmup.life, live.life);
+        assert!(players.bind_spawn(warmup, 0x4001).is_none());
+        assert!(players.spawn(0, 10, 0x4001).is_none());
+        assert_eq!(players.identity(0), Some(live));
+    }
+
+    #[test]
+    fn bot_takeover_binds_the_current_pawn_without_reviving_stale_tasks() {
+        let mut players = PlayerTracker::default();
+        let round = RoundController::new(None, Capabilities::default()).unwrap().generation();
+        players.connect(2);
+        players.connect(5);
+        players.connect(7);
+        let bot = players.spawn(5, 10, 0x5001).unwrap();
+        let other_bot = players.spawn(7, 11, 0x5001).unwrap();
+        let old_human = players.spawn(2, 20, 0x2001).unwrap();
+        let bot_task = PlayerTask { round, player: bot };
+        let other_bot_task = PlayerTask { round, player: other_bot };
+        let old_human_task = PlayerTask { round, player: old_human };
+        let takeover_event = players.connection_identity(2).unwrap();
+
+        let mut owners = players.pawn_owners(bot.pawn_handle);
+        owners.sort_unstable();
+        assert_eq!(owners, vec![5, 7]);
+        let adopted = players.takeover(takeover_event, bot.pawn_handle).unwrap();
+        let adopted_task = PlayerTask { round, player: adopted };
+        assert_ne!(adopted, old_human);
+        assert_eq!(adopted.pawn_handle, bot.pawn_handle);
+        assert!(players.validates(adopted_task, round, bot.pawn_handle));
+        assert!(!players.validates(old_human_task, round, old_human.pawn_handle));
+        assert!(!players.validates(bot_task, round, bot.pawn_handle));
+        assert!(!players.validates(other_bot_task, round, other_bot.pawn_handle));
+        assert_eq!(players.pawn_owners(bot.pawn_handle), vec![2]);
+
+        assert!(players.takeover(takeover_event, 0x6001).is_none());
+        assert!(players.takeover(adopted, 0x6001).is_some());
+        assert!(!players.validates(adopted_task, round, bot.pawn_handle));
+        assert!(players.takeover(takeover_event, 0x5001).is_none());
+    }
+
+    #[test]
     fn delayed_respawn_tasks_expire_after_respawn_disconnect_or_round_change() {
         let mut players = PlayerTracker::default();
         let mut rounds = RoundController::new(None, Capabilities::default()).unwrap();
         let round = rounds.generation();
         assert!(players.connect(0));
-        let joined = players.respawn_task(0, round).unwrap();
-        assert!(players.validates_respawn(joined, round));
+        let connected = players.respawn_task(0, round).unwrap();
+        assert_eq!(connected.player.last_spawn, None);
+        assert!(players.validates_respawn(connected, round));
         assert!(players.spawn(0, 1, 0x4001).is_some());
-        assert!(!players.validates_respawn(joined, round));
         assert!(players.death(0));
         let task = players.respawn_task(0, round).unwrap();
         assert!(players.validates_respawn(task, round));
@@ -426,5 +558,22 @@ mod tests {
             player: players.pending_identity(0).unwrap(),
         };
         assert!(!players.validates_respawn(pending, round));
+    }
+
+    #[test]
+    fn joined_but_never_spawned_dead_player_can_be_respawned() {
+        let mut players = PlayerTracker::default();
+        let round = RoundController::new(None, Capabilities::default()).unwrap().generation();
+        players.connect(0);
+
+        let task = players.respawn_task(0, round).unwrap();
+        assert_eq!(task.player.last_spawn, None);
+        assert_eq!(task.player.pawn_handle, u32::MAX);
+        assert!(players.validates_respawn(task, round));
+
+        let pending = players.spawn(0, 1, u32::MAX);
+        assert!(pending.is_none());
+        assert!(players.respawn_task(0, round).is_none());
+        assert!(!players.validates_respawn(task, round));
     }
 }

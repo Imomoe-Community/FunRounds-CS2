@@ -1,7 +1,7 @@
 // Copyright (C) 2026 Mai Ooizumi
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-use funrounds_core::Capabilities;
+use funrounds_core::{Capabilities, GrenadeKind, GrenadeSet, PlayerIdentity};
 use std::fmt;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -9,13 +9,14 @@ pub enum Mechanism {
     Ammo,
     TaserCharge,
     Bunnyhop,
+    PlayerBunnyhop,
     Autostrafe,
     Friction,
     TimeScale,
     GroundAcceleration,
     GroundReverse,
+    PlayerGroundAsWorld,
     NoSpread,
-    NoRecoil,
     BuyTime,
     BuyLimit,
     BuyAccess,
@@ -23,6 +24,7 @@ pub enum Mechanism {
     Money,
     FriendlyFireScale,
     TeammatesAsEnemies,
+    RandomSpawnConVar,
     RandomSpawn,
     HideRadar,
     HidePlayerIdentification,
@@ -30,22 +32,33 @@ pub enum Mechanism {
     DropGrenades,
     ShootDroppedGrenades,
     FallDamageScale,
+    Bounce,
     RecoilView,
-    Color,
-    SingleShot,
+    RecoilImpulse,
+    TeamFlash,
     FastSwitch,
-    GrenadeRefill,
-    KillLoadout,
     SelfDamage,
     NativeSelfDamage,
-    EnergyShield,
     Translucent,
     GhostVisibility,
     GhostBreath,
     DelayedDamage,
     Reflection,
     ReflectionLifestealFrame,
+    ParryReturn,
     TeamDeathmatch,
+    Football,
+    Chrono,
+    ZeusAttack,
+    TemporalStasis,
+    TargetMovementHold,
+    TargetAttackHold,
+    WeaponCharge,
+    TemporalRewind,
+    SpatialTransfer,
+    ViewTurn,
+    RecipeInspect,
+    VisualInvisibility,
     BombTiming,
     ChickenBomb,
     CarryBomb,
@@ -53,29 +66,28 @@ pub enum Mechanism {
     ProjectileDamage,
     Dodgeball,
     ThrowingKnives,
-    Lifesteal,
     ViewPunchDecay,
-    NoScope,
     Fov,
     ThirdPerson,
-    Crosshair,
+    ChickenPose,
     PeriodicMovement,
     NoC4,
-    Classic,
     HealthSpeed,
-    HealthDecay,
-    Regeneration,
     MedicalSmoke,
-    Trampoline,
-    ChickenAura,
     PeriodicSpeed,
     PeriodicGravity,
     WinCondition,
-    CtBombNoDefuse,
+    BossBattle,
+    RespawnWave,
+    C4DefuseAccess,
+    C4PlantBlock,
     C4Assignment,
     RandomDamage,
     Suicide,
     DeathExplosion,
+    PotatoMine,
+    GrenadeLauncher,
+    GrenadeLauncherIce,
     Healthshot,
     ChickenFollowBlocking,
     ChickenEating,
@@ -85,12 +97,15 @@ pub enum Mechanism {
     BigHead,
     InfernoDamage,
     TeamkillPunishment,
-    HideAllHud,
     HeGrenadeImpulse,
-    LongFlash,
     WallHang,
     Grapple,
-    HeGuidance,
+    GrenadeGuidance,
+    RandomGrenadeFuse,
+    GroundKnives,
+    GrenadeRain,
+    ReloadSync,
+    FullMagazineReload,
     ExplosiveBullets,
     FriendlyFireHeal,
     ProximityFuse(funrounds_core::GrenadeKind),
@@ -105,6 +120,7 @@ impl Mechanism {
             }
             Self::TaserCharge => capabilities.taser_charge = false,
             Self::Bunnyhop => capabilities.bunnyhop = false,
+            Self::PlayerBunnyhop => capabilities.player_bunnyhop = false,
             Self::Autostrafe => capabilities.autostrafe = false,
             Self::Friction => capabilities.friction = false,
             Self::TimeScale => capabilities.time_scale = false,
@@ -113,8 +129,8 @@ impl Mechanism {
                 capabilities.ground_reverse = false;
             }
             Self::GroundReverse => capabilities.ground_reverse = false,
+            Self::PlayerGroundAsWorld => capabilities.player_ground_as_world = false,
             Self::NoSpread => capabilities.no_spread = false,
-            Self::NoRecoil => capabilities.no_recoil = false,
             Self::BuyTime => capabilities.buy_time = false,
             Self::BuyLimit => capabilities.buy_limit = false,
             Self::BuyAccess => capabilities.buy_access = false,
@@ -122,6 +138,7 @@ impl Mechanism {
             Self::Money => capabilities.money = false,
             Self::FriendlyFireScale => capabilities.friendly_fire_scale = false,
             Self::TeammatesAsEnemies => capabilities.teammates_as_enemies = false,
+            Self::RandomSpawnConVar => capabilities.random_spawn_convar = false,
             Self::RandomSpawn => capabilities.random_spawn = false,
             Self::HideRadar => capabilities.hide_radar = false,
             Self::HidePlayerIdentification => capabilities.hide_player_identification = false,
@@ -129,25 +146,40 @@ impl Mechanism {
             Self::DropGrenades => capabilities.drop_grenades = false,
             Self::ShootDroppedGrenades => capabilities.shoot_dropped_grenades = false,
             Self::FallDamageScale => capabilities.fall_damage_scale = false,
+            Self::Bounce => capabilities.bounce = false,
             Self::RecoilView => capabilities.recoil_view = false,
-            Self::Color => capabilities.color = false,
-            Self::SingleShot => capabilities.single_shot = false,
+            Self::RecoilImpulse => capabilities.recoil_impulse = false,
+            Self::TeamFlash => capabilities.team_flash = false,
             Self::FastSwitch => capabilities.fast_switch = false,
-            Self::GrenadeRefill => {
-                capabilities.grenade_replenishment = false;
-            }
-            Self::KillLoadout => capabilities.kill_loadout = false,
             Self::SelfDamage => capabilities.self_damage = false,
             Self::NativeSelfDamage => capabilities.native_self_damage = false,
-            Self::EnergyShield => capabilities.energy_shield = false,
             Self::Translucent => capabilities.translucent = false,
             Self::GhostVisibility => capabilities.ghost_visibility = false,
             Self::GhostBreath => capabilities.ghost_breath = false,
             Self::DelayedDamage => capabilities.delayed_damage = false,
             Self::Reflection => capabilities.reflect_damage = false,
             Self::ReflectionLifestealFrame => capabilities.reflection_lifesteal_frame = false,
+            Self::ParryReturn => capabilities.knife_parry_deflect = false,
+            Self::Football => capabilities.football = false,
+            Self::Chrono => capabilities.chrono = false,
+            Self::ZeusAttack => {
+                capabilities.chrono = false;
+                capabilities.temporal_stasis = false;
+            }
+            Self::TemporalStasis => capabilities.temporal_stasis = false,
+            Self::TargetMovementHold => capabilities.target_movement_hold = false,
+            Self::TargetAttackHold => capabilities.target_attack_hold = false,
+            Self::WeaponCharge => capabilities.weapon_charge = false,
+            Self::TemporalRewind => capabilities.temporal_rewind = false,
+            Self::SpatialTransfer => capabilities.spatial_transfer = false,
+            Self::ViewTurn => capabilities.view_turn = false,
+            Self::RecipeInspect => capabilities.recipe_inspect = false,
+            Self::VisualInvisibility => capabilities.translucent = false,
             Self::TeamDeathmatch | Self::WinCondition => capabilities.win_condition = false,
-            Self::CtBombNoDefuse => capabilities.ct_bomb_no_defuse = false,
+            Self::BossBattle => capabilities.boss_battle = false,
+            Self::RespawnWave => capabilities.respawn_wave = false,
+            Self::C4DefuseAccess => capabilities.c4_defuse_access = false,
+            Self::C4PlantBlock => capabilities.block_c4_plant = false,
             Self::BombTiming => capabilities.bomb_timing = false,
             Self::ChickenBomb => capabilities.chicken_bomb = false,
             Self::CarryBomb => capabilities.carry_bomb = false,
@@ -158,15 +190,17 @@ impl Mechanism {
             Self::ProjectileDamage => {
                 capabilities.dodgeball = false;
                 capabilities.throwing_knives = false;
+                capabilities.knife_fan = false;
             }
             Self::Dodgeball => capabilities.dodgeball = false,
-            Self::ThrowingKnives => capabilities.throwing_knives = false,
-            Self::Lifesteal => capabilities.lifesteal = false,
+            Self::ThrowingKnives => {
+                capabilities.throwing_knives = false;
+                capabilities.knife_fan = false;
+            }
             Self::ViewPunchDecay => capabilities.view_punch_decay = false,
-            Self::NoScope => capabilities.no_scope = false,
             Self::Fov => capabilities.fov = false,
             Self::ThirdPerson => capabilities.third_person = false,
-            Self::Crosshair => capabilities.hide_crosshair = false,
+            Self::ChickenPose => capabilities.chicken_pose = false,
             Self::PeriodicMovement => {
                 capabilities.periodic_speed = false;
                 capabilities.periodic_gravity = false;
@@ -174,16 +208,14 @@ impl Mechanism {
             Self::PeriodicSpeed => capabilities.periodic_speed = false,
             Self::PeriodicGravity => capabilities.periodic_gravity = false,
             Self::NoC4 | Self::C4Assignment => capabilities.c4_assignment = false,
-            Self::Classic => capabilities.speed = false,
             Self::HealthSpeed => capabilities.health_speed = false,
-            Self::HealthDecay => capabilities.health_decay = false,
-            Self::Regeneration => capabilities.regeneration = false,
             Self::MedicalSmoke => capabilities.medical_smoke = false,
-            Self::Trampoline => capabilities.trampoline = false,
-            Self::ChickenAura => capabilities.chicken_aura = false,
             Self::RandomDamage => capabilities.random_damage = false,
             Self::Suicide => capabilities.suicide = false,
             Self::DeathExplosion => capabilities.death_explosion = false,
+            Self::PotatoMine => capabilities.potato_mine = false,
+            Self::GrenadeLauncher => capabilities.grenade_launcher = false,
+            Self::GrenadeLauncherIce => capabilities.grenade_launcher_flight = false,
             Self::Healthshot => capabilities.healthshot = false,
             Self::ChickenFollowBlocking => capabilities.ordinary_chickens = false,
             Self::ChickenEating => {}
@@ -196,12 +228,21 @@ impl Mechanism {
             Self::BigHead => capabilities.big_head = false,
             Self::InfernoDamage => capabilities.inferno_damage = false,
             Self::TeamkillPunishment => capabilities.teamkill_punishment = false,
-            Self::HideAllHud => capabilities.hide_all_hud = false,
             Self::HeGrenadeImpulse => capabilities.hegrenade_impulse = false,
-            Self::LongFlash => capabilities.long_flash = false,
             Self::WallHang => capabilities.wall_hang = false,
             Self::Grapple => capabilities.grapple = false,
-            Self::HeGuidance => capabilities.he_guidance = false,
+            Self::GrenadeGuidance => capabilities.grenade_guidance = false,
+            Self::RandomGrenadeFuse => {
+                capabilities.random_grenade_fuse = false;
+                capabilities.he_dud_conversion = false;
+            }
+            Self::GroundKnives => capabilities.ground_knives = false,
+            Self::ReloadSync => capabilities.reload_sync = false,
+            Self::FullMagazineReload => capabilities.allow_full_magazine_reload = false,
+            Self::GrenadeRain => {
+                capabilities.grenade_rain = GrenadeSet::default();
+                capabilities.grenade_rain_self_damage = GrenadeSet::default();
+            }
             Self::ExplosiveBullets => capabilities.explosive_bullets = false,
             Self::FriendlyFireHeal => capabilities.friendly_fire_heal = false,
             Self::ProximityFuse(kind) => match kind {
@@ -210,8 +251,57 @@ impl Mechanism {
                 funrounds_core::GrenadeKind::Smoke => capabilities.proximity_smoke = false,
                 funrounds_core::GrenadeKind::Molotov => capabilities.proximity_molotov = false,
                 funrounds_core::GrenadeKind::Incendiary => capabilities.proximity_incendiary = false,
-                funrounds_core::GrenadeKind::Decoy => {}
+                funrounds_core::GrenadeKind::Decoy => capabilities.proximity_decoy = false,
             },
+        }
+    }
+}
+
+/// A player transaction has no authority over a round or a shared capability.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum PlayerFailure {
+    Stale(String),
+    Failed {
+        operation: &'static str,
+        reason: Option<&'static str>,
+        detail: String,
+    },
+}
+
+pub(crate) type PlayerResult<T> = Result<T, PlayerFailure>;
+
+impl PlayerFailure {
+    pub(crate) fn stale(detail: impl Into<String>) -> Self {
+        Self::Stale(detail.into())
+    }
+
+    pub(crate) fn failed(operation: &'static str, detail: impl Into<String>) -> Self {
+        Self::Failed {
+            operation,
+            reason: None,
+            detail: detail.into(),
+        }
+    }
+
+    pub(crate) fn observed(operation: &'static str, reason: &'static str, detail: impl Into<String>) -> Self {
+        Self::Failed {
+            operation,
+            reason: Some(reason),
+            detail: detail.into(),
+        }
+    }
+
+    pub(crate) fn into_fault(self, player: PlayerIdentity) -> Fault {
+        let pawn = player.pawn_handle;
+        match self {
+            Self::Stale(detail) => Fault::cancelled(format!("pawn={pawn}: {detail}")).for_player(player),
+            Self::Failed { operation, reason, detail } => {
+                let fault = Fault::operation(operation, format!("pawn={pawn}: {detail}")).for_player(player);
+                match reason {
+                    Some(reason) => fault.with_reason(reason),
+                    None => fault,
+                }
+            }
         }
     }
 }
@@ -219,6 +309,7 @@ impl Mechanism {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Scope {
     Cancelled,
+    Operation(&'static str),
     Round,
     Mechanism(Mechanism),
     Global,
@@ -227,36 +318,70 @@ pub enum Scope {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Fault {
     pub scope: Scope,
+    pub(crate) slot: Option<i32>,
+    pub(crate) connection_id: Option<u64>,
+    pub(crate) reason: Option<&'static str>,
+    pub(crate) grenade: Option<GrenadeKind>,
     message: String,
 }
 
 impl Fault {
-    pub fn cancelled(message: impl Into<String>) -> Self {
+    pub fn operation(name: &'static str, message: impl Into<String>) -> Self {
+        Self::with_scope(Scope::Operation(name), message)
+    }
+
+    pub(crate) fn operation_for_slot(name: &'static str, slot: i32, message: impl Into<String>) -> Self {
         Self {
-            scope: Scope::Cancelled,
+            slot: Some(slot),
+            ..Self::operation(name, message)
+        }
+    }
+
+    pub(crate) fn with_scope(scope: Scope, message: impl Into<String>) -> Self {
+        Self {
+            scope,
+            slot: None,
+            connection_id: None,
+            reason: None,
+            grenade: None,
             message: message.into(),
         }
+    }
+
+    pub(crate) fn with_reason(mut self, reason: &'static str) -> Self {
+        self.reason = Some(reason);
+        self
+    }
+
+    pub(crate) fn with_grenade(mut self, grenade: GrenadeKind) -> Self {
+        self.grenade = Some(grenade);
+        self
+    }
+
+    pub(crate) fn for_player(mut self, player: PlayerIdentity) -> Self {
+        self.slot = Some(player.slot);
+        self.connection_id = Some(player.connection_generation());
+        self
+    }
+
+    pub(crate) fn requires_recovery(&self) -> bool {
+        matches!(self.scope, Scope::Round | Scope::Mechanism(_) | Scope::Global)
+    }
+
+    pub fn cancelled(message: impl Into<String>) -> Self {
+        Self::with_scope(Scope::Cancelled, message)
     }
 
     pub fn mechanism(mechanism: Mechanism, message: impl Into<String>) -> Self {
-        Self {
-            scope: Scope::Mechanism(mechanism),
-            message: message.into(),
-        }
+        Self::with_scope(Scope::Mechanism(mechanism), message)
     }
 
     pub fn round(message: impl Into<String>) -> Self {
-        Self {
-            scope: Scope::Round,
-            message: message.into(),
-        }
+        Self::with_scope(Scope::Round, message)
     }
 
     pub fn global(message: impl Into<String>) -> Self {
-        Self {
-            scope: Scope::Global,
-            message: message.into(),
-        }
+        Self::with_scope(Scope::Global, message)
     }
 
     pub fn context(mut self, context: impl fmt::Display) -> Self {
@@ -267,6 +392,9 @@ impl Fault {
 
 impl fmt::Display for Fault {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(slot) = self.slot {
+            write!(f, "slot={slot} ")?;
+        }
         self.message.fmt(f)
     }
 }
@@ -278,10 +406,25 @@ pub enum Recovery {
     Stopped,
 }
 
+pub(crate) struct OperationWarning {
+    pub fault: Fault,
+    pub occurrences: usize,
+}
+
+impl OperationWarning {
+    fn matches_player_operation(&self, player: PlayerIdentity, operation: &'static str, grenade: Option<GrenadeKind>) -> bool {
+        self.fault.scope == Scope::Operation(operation)
+            && self.fault.grenade == grenade
+            && self.fault.slot == Some(player.slot)
+            && self.fault.connection_id == Some(player.connection_generation())
+    }
+}
+
 pub struct Faults {
     available: Capabilities,
     pub recovery: Recovery,
     reasons: Vec<(Scope, String)>,
+    operation_warnings: Vec<OperationWarning>,
 }
 
 impl Faults {
@@ -290,12 +433,58 @@ impl Faults {
             available,
             recovery: Recovery::Ready,
             reasons: Vec::new(),
+            operation_warnings: Vec::new(),
         }
+    }
+
+    pub(crate) fn finish_operation_round(&mut self) -> impl Iterator<Item = OperationWarning> + '_ {
+        self.operation_warnings.drain(..).filter(|warning| warning.occurrences > 1)
+    }
+
+    pub(crate) fn finish_player_operation(
+        &mut self,
+        player: PlayerIdentity,
+        operation: &'static str,
+        grenade: Option<GrenadeKind>,
+    ) -> impl Iterator<Item = OperationWarning> + '_ {
+        self.operation_warnings
+            .extract_if(.., move |warning| warning.matches_player_operation(player, operation, grenade))
+            .filter(|warning| warning.occurrences > 1)
+    }
+
+    pub(crate) fn operation_warning_count(&self) -> usize {
+        self.operation_warnings.len()
+    }
+
+    pub(crate) fn record_operation(&mut self, fault: &Fault, connection_id: Option<u64>) -> bool {
+        if let Some(warning) = self.operation_warnings.iter_mut().find(|warning| {
+            warning.fault.scope == fault.scope
+                && warning.fault.slot == fault.slot
+                && warning.fault.grenade == fault.grenade
+                && match (warning.fault.reason, fault.reason) {
+                    (Some(previous), Some(current)) => previous == current,
+                    (None, None) => warning.fault.message == fault.message,
+                    _ => false,
+                }
+                && warning.fault.connection_id == connection_id
+        }) {
+            warning.occurrences += 1;
+            return false;
+        }
+        self.operation_warnings.push(OperationWarning {
+            fault: Fault {
+                connection_id,
+                ..fault.clone()
+            },
+            occurrences: 1,
+        });
+        true
     }
 
     pub fn record(&mut self, fault: &Fault) -> bool {
         match fault.scope {
             Scope::Cancelled => return false,
+            Scope::Operation(_) => return self.record_operation(fault, fault.connection_id),
             Scope::Round => {
                 if self.recovery != Recovery::Stopped {
                     self.recovery = Recovery::Recovering;
@@ -347,10 +536,60 @@ impl Faults {
         changed
     }
 
-    pub fn set_trampoline_available(&mut self, ready: bool) -> bool {
-        let available =
-            ready && self.recovery != Recovery::Stopped && !self.reasons.iter().any(|(scope, _)| *scope == Scope::Mechanism(Mechanism::Trampoline));
-        std::mem::replace(&mut self.available.trampoline, available) != available
+    pub fn enable_chrono(&mut self) -> bool {
+        if self.recovery == Recovery::Stopped
+            || self
+                .reasons
+                .iter()
+                .any(|(scope, _)| matches!(scope, Scope::Mechanism(Mechanism::Chrono | Mechanism::ZeusAttack)))
+        {
+            return false;
+        }
+        let changed = !self.available.chrono;
+        self.available.chrono = true;
+        changed
+    }
+
+    pub fn awaiting_weapon_charge_support(&self) -> bool {
+        self.recovery != Recovery::Stopped
+            && !self.available.weapon_charge
+            && !self.reasons.iter().any(|(scope, _)| *scope == Scope::Mechanism(Mechanism::WeaponCharge))
+    }
+
+    pub fn enable_weapon_charge(&mut self) {
+        self.available.weapon_charge = true;
+    }
+
+    pub fn enable_recipe_capabilities(&mut self, inspect: bool, aim: bool, behind: bool) {
+        self.available.recipe_inspect |= inspect;
+        self.available.recipe_inspect_target |= aim;
+        self.available.spatial_transfer |= behind;
+    }
+
+    pub fn awaiting_target_attack_support(&self) -> bool {
+        !self.available.target_attack_hold
+            && !self
+                .reasons
+                .iter()
+                .any(|(scope, _)| *scope == Scope::Mechanism(Mechanism::TargetAttackHold))
+    }
+
+    pub fn enable_target_attack_hold(&mut self) {
+        self.available.target_attack_hold = true;
+    }
+
+    pub fn enable_temporal_rewind(&mut self) -> bool {
+        if self.recovery == Recovery::Stopped
+            || self
+                .reasons
+                .iter()
+                .any(|(scope, _)| *scope == Scope::Mechanism(Mechanism::TemporalRewind))
+        {
+            return false;
+        }
+        let changed = !self.available.temporal_rewind;
+        self.available.temporal_rewind = true;
+        changed
     }
 
     /// Promotes grapple after its schema-dependent use-target probe and callback are ready.
@@ -364,13 +603,22 @@ impl Faults {
     }
 
     /// Promotes HE guidance only after its spawn observer has been attached.
-    pub fn enable_he_guidance(&mut self) -> bool {
-        if self.recovery == Recovery::Stopped || self.reasons.iter().any(|(scope, _)| *scope == Scope::Mechanism(Mechanism::HeGuidance)) {
+    pub fn enable_grenade_guidance(&mut self) -> bool {
+        if self.recovery == Recovery::Stopped
+            || self
+                .reasons
+                .iter()
+                .any(|(scope, _)| *scope == Scope::Mechanism(Mechanism::GrenadeGuidance))
+        {
             return false;
         }
-        let changed = !self.available.he_guidance;
-        self.available.he_guidance = true;
+        let changed = !self.available.grenade_guidance;
+        self.available.grenade_guidance = true;
         changed
+    }
+
+    pub(crate) fn set_wood_build_available(&mut self, available: bool) {
+        self.available.wood_build = available;
     }
 
     pub fn finish_cleanup(&mut self, complete: bool) -> bool {
@@ -393,54 +641,75 @@ impl Faults {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use funrounds_core::{Config, NextMode, Phase, RoundController, TeamFilter};
+    use funrounds_core::{Config, NextMode, Phase, RoundController};
     use rand::{SeedableRng, rngs::StdRng};
 
     fn available() -> Capabilities {
         Capabilities {
-            ammo: true,
-            single_shot: true,
             equipment: true,
             health: true,
+            lifesteal: true,
             armor: true,
             gravity: true,
             speed: true,
+            health_damage: true,
+            health_speed: true,
+            health_decay: true,
+            self_push: true,
             helmet: true,
             clear_weapons: true,
             give_weapons: true,
             give_knife: true,
+            ammo: true,
+            single_shot: true,
+            no_spread: true,
+            color: true,
+            headshots: true,
+            weapon_damage: true,
+            self_damage: true,
+            native_self_damage: true,
+            reflect_damage: true,
+            reflection_lifesteal_frame: true,
             grenade_replenishment: true,
             bomb_timing: true,
+            bomb_tracking: true,
             chicken_bomb: true,
             carry_bomb: true,
             bomb_bounce: true,
             dodgeball: true,
             throwing_knives: true,
+            ordinary_chickens: true,
             win_condition: true,
-            ct_bomb_no_defuse: true,
+            c4_assignment: true,
+            c4_purchase: true,
+            respawn: true,
+            buy_time: true,
+            buy_limit: true,
+            friendly_fire_scale: true,
+            teammates_as_enemies: true,
+            random_spawn_convar: true,
+            random_spawn: true,
+            drop_weapons: true,
+            drop_grenades: true,
+            fall_damage_scale: true,
+            afterburn: true,
+            hot_floor: true,
+            dont_stop: true,
+            big_head: true,
+            translucent: true,
+            ghost_visibility: true,
+            ghost_breath: true,
+            long_flash: true,
+            regeneration: true,
+            chicken_aura: true,
             ..Capabilities::default()
         }
     }
 
     #[test]
-    fn mechanism_failures_disable_only_their_capabilities() {
+    fn dependency_failures_exclude_shared_aliases_without_disabling_other_capabilities() {
         let original = available();
         for (mechanism, expected) in [
-            (
-                Mechanism::Ammo,
-                Capabilities {
-                    ammo: false,
-                    single_shot: false,
-                    ..original
-                },
-            ),
-            (
-                Mechanism::GrenadeRefill,
-                Capabilities {
-                    grenade_replenishment: false,
-                    ..original
-                },
-            ),
             (
                 Mechanism::BombTiming,
                 Capabilities {
@@ -465,9 +734,60 @@ mod tests {
                 },
             ),
             (
+                Mechanism::Dodgeball,
+                Capabilities {
+                    dodgeball: false,
+                    ..original
+                },
+            ),
+            (
+                Mechanism::ChickenFollowBlocking,
+                Capabilities {
+                    ordinary_chickens: false,
+                    ..original
+                },
+            ),
+            (
                 Mechanism::ThrowingKnives,
                 Capabilities {
                     throwing_knives: false,
+                    ..original
+                },
+            ),
+            (
+                Mechanism::SelfDamage,
+                Capabilities {
+                    self_damage: false,
+                    ..original
+                },
+            ),
+            (
+                Mechanism::NativeSelfDamage,
+                Capabilities {
+                    native_self_damage: false,
+                    ..original
+                },
+            ),
+            (
+                Mechanism::Reflection,
+                Capabilities {
+                    reflect_damage: false,
+                    ..original
+                },
+            ),
+            (
+                Mechanism::ReflectionLifestealFrame,
+                Capabilities {
+                    reflection_lifesteal_frame: false,
+                    ..original
+                },
+            ),
+            (Mechanism::BigHead, Capabilities { big_head: false, ..original }),
+            (
+                Mechanism::Afterburn,
+                Capabilities {
+                    afterburn: false,
+                    hot_floor: false,
                     ..original
                 },
             ),
@@ -487,6 +807,35 @@ mod tests {
     }
 
     #[test]
+    fn c4_assignment_failure_excludes_only_c4_assignment_modes() {
+        let mut faults = Faults::new(available());
+        assert!(faults.record(&Fault::mechanism(Mechanism::C4Assignment, "C4 assignment write failed")));
+        assert!(!faults.capabilities().c4_assignment);
+        assert!(faults.capabilities().win_condition);
+        assert!(faults.capabilities().bomb_timing);
+    }
+
+    #[test]
+    fn ghost_failures_quarantine_only_the_affected_ghost_capability() {
+        let original = available();
+        let mut visibility = Faults::new(original);
+        assert!(visibility.record(&Fault::mechanism(Mechanism::GhostVisibility, "ghost hook publication failed")));
+        let after_visibility = visibility.capabilities();
+        assert!(!after_visibility.ghost_visibility);
+        assert!(after_visibility.ghost_breath);
+        assert!(after_visibility.translucent);
+        assert!(after_visibility.give_weapons);
+
+        let mut breath = Faults::new(original);
+        assert!(breath.record(&Fault::mechanism(Mechanism::GhostBreath, "ghost sound playback failed")));
+        let after_breath = breath.capabilities();
+        assert!(!after_breath.ghost_breath);
+        assert!(after_breath.ghost_visibility);
+        assert!(after_breath.translucent);
+        assert!(after_breath.give_weapons);
+    }
+
+    #[test]
     fn cancellation_does_not_quarantine_or_interrupt_a_healthy_round() {
         let original = available();
         let mut faults = Faults::new(original);
@@ -503,35 +852,162 @@ mod tests {
     }
 
     #[test]
-    fn restore_failure_stays_stopped_after_successful_cleanup_and_later_local_faults() {
+    fn operation_warnings_are_summarized_without_changing_recovery_or_capabilities() {
+        let original = available();
+        let mut faults = Faults::new(original);
+        let fault = Fault::operation_for_slot("money.income", 3, "pawn=12345: player cash service is unavailable");
+        let other_slot = Fault::operation_for_slot("money.income", 4, "pawn=12347: player cash service is unavailable");
+        let other_reason = Fault::operation_for_slot("money.income", 3, "pawn=12345: player identity changed before cash access");
+        assert!(faults.record(&fault));
+        assert!(!faults.record(&fault));
+        assert!(faults.record(&other_slot));
+        assert!(!faults.record(&fault));
+        assert!(faults.record(&other_reason));
+        assert_eq!(faults.operation_warning_count(), 3);
+        assert_eq!(faults.recovery, Recovery::Ready);
+        assert_eq!(faults.capabilities(), original);
+        let warnings: Vec<_> = faults.finish_operation_round().collect();
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings[0].fault, fault);
+        assert_eq!(warnings[0].occurrences, 3);
+        assert_eq!(faults.operation_warning_count(), 0);
+        assert!(faults.record(&fault));
+    }
+
+    #[test]
+    fn repeated_operation_counts_follow_the_connection_not_the_reused_slot() {
+        let mut tracker = funrounds_core::PlayerTracker::default();
+        let mut faults = Faults::new(available());
+        let fault = Fault::operation_for_slot("grenade_refill", 3, "item grant rejected handle=303").with_reason("grant_rejected");
+        assert!(tracker.connect(3));
+        let first = tracker.spawn(3, 1, 303).unwrap();
+        assert!(faults.record_operation(&fault, Some(first.connection_generation())));
+        let next_life = tracker.spawn(3, 2, 304).unwrap();
+        let repeated = Fault::operation_for_slot("grenade_refill", 3, "item grant rejected handle=304").with_reason("grant_rejected");
+        assert!(!faults.record_operation(&repeated, Some(next_life.connection_generation())));
+        assert!(tracker.disconnect(3));
+        assert!(tracker.connect(3));
+        assert!(faults.record_operation(&fault, tracker.connection_identity(3).map(PlayerIdentity::connection_generation)));
+        let warnings: Vec<_> = faults.finish_operation_round().collect();
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings[0].fault.connection_id, Some(first.connection_generation()));
+        assert_eq!(warnings[0].fault.to_string(), "slot=3 item grant rejected handle=303");
+        assert_eq!(warnings[0].occurrences, 2);
+    }
+
+    #[test]
+    fn recovery_finishes_only_the_matching_player_operation_and_target() {
+        let mut tracker = funrounds_core::PlayerTracker::default();
+        tracker.connect(2);
+        tracker.connect(3);
+        let a = tracker.connection_identity(2).unwrap();
+        let b = tracker.connection_identity(3).unwrap();
+        let mut faults = Faults::new(available());
+        let warning = |player: PlayerIdentity, operation, grenade| {
+            let fault = Fault::operation(operation, "write rejected").for_player(player);
+            match grenade {
+                Some(grenade) => fault.with_grenade(grenade),
+                None => fault,
+            }
+        };
+        let a_he = warning(a, "grenade_refill", Some(GrenadeKind::He));
+        let a_flash = warning(a, "grenade_refill", Some(GrenadeKind::Flash));
+        let b_he = warning(b, "grenade_refill", Some(GrenadeKind::He));
+        let a_other = warning(a, "healthshot.use", None);
+        for fault in [&a_he, &a_flash, &b_he, &a_other] {
+            assert!(faults.record(fault));
+            assert!(!faults.record(fault));
+        }
+
+        let summary: Vec<_> = faults.finish_player_operation(a, "grenade_refill", Some(GrenadeKind::He)).collect();
+        assert_eq!(summary.len(), 1);
+        assert_eq!(summary[0].fault, a_he);
+        assert_eq!(summary[0].occurrences, 2);
+        assert!(faults.record(&a_he));
+        for fault in [&a_flash, &b_he, &a_other] {
+            assert!(!faults.record(fault));
+        }
+    }
+
+    #[test]
+    fn unconfirmed_hook_detach_stays_stopped_after_successful_cleanup_and_later_local_faults() {
         let mut faults = Faults::new(available());
         faults.record(&Fault::mechanism(Mechanism::ThrowingKnives, "knife creation"));
-        faults.record(&Fault::global("mp_buytime restoration mismatch"));
+        faults.record(&Fault::global("native hook detach unconfirmed"));
         assert_eq!(faults.capabilities(), Capabilities::default());
         assert!(!faults.finish_cleanup(false));
         assert!(!faults.finish_cleanup(true));
-        faults.record(&Fault::mechanism(Mechanism::Ammo, "ammo mismatch"));
+        faults.record(&Fault::mechanism(Mechanism::NoSpread, "no-spread mismatch"));
+        faults.record(&Fault::round("an active mode lost a required capability"));
+        faults.record(&Fault::operation("loadout", "slot=3 pawn=456: grant failed"));
         assert_eq!(faults.recovery, Recovery::Stopped);
         assert_eq!(faults.capabilities(), Capabilities::default());
-        assert!(faults.reasons().contains("mp_buytime restoration mismatch"));
+        assert!(faults.reasons().contains("native hook detach unconfirmed"));
+    }
+
+    #[test]
+    fn shared_engine_ammo_failure_excludes_all_explicit_ammo_rules() {
+        let original = available();
+        let mut faults = Faults::new(original);
+        faults.record(&Fault::mechanism(Mechanism::Ammo, "sv_infinite_ammo write verification failed"));
+        assert_eq!(
+            faults.capabilities(),
+            Capabilities {
+                ammo: false,
+                single_shot: false,
+                ..original
+            }
+        );
+        assert_eq!(faults.recovery, Recovery::Recovering);
+    }
+
+    #[test]
+    fn round_failure_requires_cleanup_without_excluding_available_capabilities() {
+        let original = available();
+        let mut faults = Faults::new(original);
+        let fault = Fault::round("an active mode lost a required capability");
+        assert!(faults.record(&fault));
+        assert_eq!(faults.capabilities(), original);
+        assert_eq!(faults.recovery, Recovery::Recovering);
+        assert!(!faults.finish_cleanup(false));
+        assert!(faults.finish_cleanup(true));
+        assert_eq!(faults.recovery, Recovery::Ready);
+        assert_eq!(faults.capabilities(), original);
+        // The same failure in a later round still requires cleanup even though
+        // the diagnostic is already recorded.
+        assert!(!faults.record(&fault));
+        assert_eq!(faults.recovery, Recovery::Recovering);
     }
 
     #[test]
     fn pending_recovery_consumes_the_round_key_and_reload_enable_map_reset_keep_quarantine() {
-        let source = include_str!("../../../config/funrounds.example.toml");
-        let mut config = Config::parse(source).unwrap();
-        let mut feature_mode = config.modes[0].clone();
-        config.modes[0].id = "basic".into();
-        config.modes[0].name = "Basic".into();
-        feature_mode.id = "feature".into();
-        feature_mode.name = "Feature".into();
-        feature_mode.throwing_knives = true;
-        feature_mode.give_knife = TeamFilter::All;
-        config.modes.push(feature_mode);
+        let source = r#"{
+    "modes": [
+        {
+            "id": "knife",
+            "enabled": true,
+            "name": "Throwing knife",
+            "description": "Synthetic capability-dependent mode",
+            "abilities": {
+                "throwing_knives": true
+            },
+            "loadout": {
+                "give_knife": "all"
+            }
+        },
+        {
+            "id": "ordinary",
+            "enabled": true,
+            "name": "Ordinary",
+            "description": "Synthetic baseline mode"
+        }
+    ]
+}"#;
+        let config = Config::parse(source).unwrap();
         let mut faults = Faults::new(available());
         let mut controller = RoundController::new(Some(config), faults.capabilities()).unwrap();
         let mut rng = StdRng::seed_from_u64(7);
-        controller.force_next(NextMode::Id("feature".into())).unwrap();
+        controller.force_next(NextMode::Id("knife".into())).unwrap();
         let first = controller.round_key(1);
         assert!(controller.is_new_round(first));
         assert!(controller.start_round(first, false, &mut rng));
@@ -539,6 +1015,8 @@ mod tests {
         let previous_generation = controller.generation();
         faults.record(&Fault::mechanism(Mechanism::ThrowingKnives, "knife Touch unavailable"));
         controller.set_capabilities(faults.capabilities());
+        assert!(!controller.active_mode_supported());
+        controller.clear_active_round();
         assert_ne!(controller.generation(), previous_generation);
         assert_eq!(controller.phase(), Phase::Idle);
         let blocked = controller.round_key(2);
@@ -549,30 +1027,16 @@ mod tests {
         assert!(!controller.start_round(blocked, false, &mut rng));
         assert!(!controller.is_new_round(first));
         assert_eq!(controller.phase(), Phase::Idle);
-        let (header, body) = source.split_once("[[modes]]").unwrap();
-        let base = format!("[[modes]]{body}");
-        let basic_source = base
-            .replace("id = \"example\"", "id = \"basic\"")
-            .replace("name_key = \"mode.example.name\"", "name = \"Basic\"");
-        let feature_source = base
-            .replace("id = \"example\"", "id = \"feature\"")
-            .replace("name_key = \"mode.example.name\"", "name = \"Feature\"")
-            .replace(
-                "weapons = [\"famas\", \"p250\"]",
-                "weapons = [\"famas\", \"p250\"]\ngive_knife = \"all\"\nthrowing_knives = true",
-            );
-        let reloaded_source = format!("{header}\n{basic_source}\n{feature_source}");
-        controller.queue_reload(&reloaded_source).unwrap();
+        controller.queue_reload(source).unwrap();
         controller.set_enabled(false);
         controller.set_enabled(true);
-        assert!(controller.pending_config().unwrap().modes.iter().any(|mode| mode.id == "feature"));
-        assert!(controller.force_next(NextMode::Id("feature".into())).is_err());
+        assert!(controller.force_next(NextMode::Id("knife".into())).is_err());
         controller.reset();
         assert_eq!(controller.capabilities(), faults.capabilities());
-        controller.force_next(NextMode::Id("basic".into())).unwrap();
+        controller.force_next(NextMode::Id("ordinary".into())).unwrap();
         let next = controller.round_key(3);
         assert!(controller.start_round(next, false, &mut rng));
-        assert_eq!(controller.current_mode().unwrap().id, "basic");
+        assert_eq!(controller.current_mode().unwrap().id, "ordinary");
         assert!(controller.freeze_end(next));
         assert_eq!(controller.phase(), Phase::Running);
     }

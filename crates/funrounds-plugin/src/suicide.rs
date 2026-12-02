@@ -3,18 +3,16 @@
 
 use crate::{
     capability::{Probe, imports},
-    game::LivePlayer,
+    fault::Fault,
+    game::{LivePlayer, engine_removal_acknowledged},
     s2sdk,
 };
-use funrounds_core::{PlayerTask, SuicideSequence};
+use funrounds_core::{PlayerTask, RoundGeneration, SuicideSequence};
 use plugify::{Str, Vec3};
 use std::collections::HashMap;
 
 const ZERO: Vec3 = Vec3 { x: 0.0, y: 0.0, z: 0.0 };
 pub(crate) const EXPLOSION_PARTICLE: &str = "particles/explosions_fx/explosion_c4_short.vpcf";
-const EXPLOSION_SOUND: &str = "BaseGrenade.Explode";
-// Use the built-in detonation warning, not the quiet C4 pickup Foley.
-const START_SOUND: &str = "C4.ExplodeWarning";
 pub(crate) const FEEDBACK_LIFETIME: f32 = 2.0;
 
 pub fn c4_probe(purchase: bool) -> Probe {
@@ -65,7 +63,6 @@ pub(crate) fn blast_probe() -> Probe {
     imports!(probe;
         __s2sdk_GetEntityAbsOrigin, __s2sdk_RemoveEntity,
         __s2sdk_CreateEntityByName, __s2sdk_DispatchSpawn2, __s2sdk_AcceptEntityInput, __s2sdk_TeleportEntity,
-        __s2sdk_EmitSoundToClient, __s2sdk_GetMaxClients, __s2sdk_IsClientInGame, __s2sdk_GetClientTeam,
     );
     for name in [
         "mp_friendlyfire",
@@ -116,37 +113,59 @@ pub fn real_c4(player: LivePlayer, weapon: i32) -> bool {
     owned_item(player, weapon) && s2sdk::GetEntityClassname(weapon).as_str() == "weapon_c4"
 }
 
-pub fn grant_c4(player: LivePlayer, current: impl Fn() -> bool) -> Result<i32, String> {
+pub fn grant_c4(player: LivePlayer, map_epoch: u64, current: impl Fn() -> bool) -> Result<i32, Fault> {
+    let LivePlayer { slot, pawn_handle, .. } = player;
+    let cancelled = || Fault::cancelled("C4 recipient is no longer current");
+    let warn = |detail: String| Fault::operation("c4.grant", format!("slot={slot} pawn={pawn_handle}: {detail}"));
     if !current() {
-        return Err("C4 delivery cancelled".into());
+        return Err(cancelled());
     }
-    let inventory_before = s2sdk::GetClientWeapons(player.slot).iter().copied().collect::<Vec<_>>();
-    let handle = s2sdk::GiveNamedItem(player.slot, &Str::from_str("weapon_c4"));
-    let granted = current() && real_c4(player, handle) && !inventory_before.contains(&handle);
+    let inventory_before = s2sdk::GetClientWeapons(slot).iter().copied().collect::<Vec<_>>();
+    let handle = s2sdk::GiveNamedItem(slot, &Str::from_str("weapon_c4"));
+    let granted = current() && !inventory_before.contains(&handle) && real_c4(player, handle);
     if granted {
-        s2sdk::SelectWeapon(player.slot, handle);
+        s2sdk::SelectWeapon(slot, handle);
     }
-    if granted && current() && s2sdk::GetClientActiveWeapon(player.slot) == handle {
+    let still_current = current();
+    let active = (granted && still_current).then(|| s2sdk::GetClientActiveWeapon(slot));
+    if active == Some(handle) {
         return Ok(handle);
     }
-    if !inventory_before.contains(&handle)
-        && s2sdk::IsValidEntHandle(handle)
-        && matches!(s2sdk::GetEntityOwner(handle), owner if owner == -1 || owner == player.pawn_handle)
-    {
-        if LivePlayer::resolve_present(player.slot) == Some(player) && owned_item(player, handle) {
-            s2sdk::RemoveWeapon(player.slot, handle);
+
+    // The SDK can return an allocated weapon before inventory/selection settles.
+    // Own only a new C4 from this call, and never resolve an old-map handle.
+    let owns_new = || {
+        crate::c4_grant_map_current(map_epoch)
+            && !inventory_before.contains(&handle)
+            && s2sdk::IsValidEntHandle(handle)
+            && s2sdk::GetEntityClassname(handle).as_str() == "weapon_c4"
+            && matches!(s2sdk::GetEntityOwner(handle), owner if owner == -1 || owner == pawn_handle)
+    };
+    if owns_new() && !engine_removal_acknowledged(handle) {
+        if LivePlayer::resolve_present(slot) == Some(player) && owned_item(player, handle) {
+            s2sdk::RemoveWeapon(slot, handle);
         }
-        if s2sdk::IsValidEntHandle(handle) {
+        if owns_new() && !engine_removal_acknowledged(handle) {
             s2sdk::RemoveEntity(handle);
+            if owns_new() && !engine_removal_acknowledged(handle) {
+                crate::retain_failed_c4_grant(map_epoch, handle);
+            }
         }
     }
-    Err("C4 delivery failed".into())
+    Err(if still_current {
+        warn(format!(
+            "delivery not confirmed: handle={handle} in_inventory={granted} active={active:?}"
+        ))
+    } else {
+        cancelled()
+    })
 }
 
 // Engine grant/equip can synchronously dispatch events: execute without the runtime lock.
 pub(crate) fn purchase(
     player: LivePlayer,
     price: u32,
+    map_epoch: u64,
     current: impl Fn() -> bool,
     same_buyer: impl Fn() -> bool,
 ) -> Result<i32, crate::cash::PurchaseError> {
@@ -154,10 +173,10 @@ pub(crate) fn purchase(
         return Err(crate::cash::PurchaseError::Rejected("purchase.cancelled"));
     }
     if s2sdk::GetClientTeam(player.slot) as i32 != 2 {
-        return Err(crate::cash::PurchaseError::Rejected("purchase.c4_t_only"));
+        return Err(crate::cash::PurchaseError::Rejected("c4.t_required"));
     }
     crate::cash::purchase(player, price, crate::cash::PurchaseItem::C4, same_buyer, || {
-        grant_c4(player, current).map_err(|_| "C4 delivery failed".to_owned())
+        grant_c4(player, map_epoch, current).map_err(|_| "C4 delivery failed".to_owned())
     })
 }
 
@@ -190,6 +209,7 @@ impl Owned {
     }
 
     pub fn restore(self) -> Result<(), String> {
+        stop_start_sound(self.player);
         if LivePlayer::resolve_present(self.player.slot) != Some(self.player) {
             return Ok(());
         }
@@ -302,8 +322,21 @@ pub struct Suicides {
 }
 
 impl Suicides {
+    pub(crate) fn discard_entry(&mut self, slot: i32) {
+        self.discard_entry_except_warning_on(slot, None);
+    }
+
+    fn discard_entry_except_warning_on(&mut self, slot: i32, retained_pawn: Option<i32>) {
+        if let Some(entry) = self.entries.remove(&slot)
+            && entry.owned.is_some()
+            && Some(entry.player.pawn_handle) != retained_pawn
+        {
+            stop_start_sound(entry.player);
+        }
+    }
+
     pub(crate) fn discard_life(&mut self, slot: i32) {
-        self.entries.remove(&slot);
+        self.discard_entry(slot);
         self.buying.remove(&slot);
         self.pending.retain(|action| action.task().player.slot != slot);
     }
@@ -332,13 +365,14 @@ impl Suicides {
         {
             return;
         }
+        self.discard_entry(player.slot);
         self.entries.insert(
             player.slot,
             Entry {
                 task,
                 player,
                 c4,
-                look_down: crate::funrounds_native::GetLookAtWeaponButtonState(player.pawn_handle) == 1,
+                look_down: crate::imomoe_native_base::GetLookAtWeaponButtonState(player.pawn_handle) == 1,
                 sequence: None,
                 owned: None,
             },
@@ -448,6 +482,11 @@ impl Suicides {
             }
             return Ok(None);
         };
+        let retained_warning = self
+            .entries
+            .get(&source_slot)
+            .and_then(|entry| entry.owned)
+            .map(|owned| owned.player.pawn_handle);
         if source_slot != player.slot && self.entries.contains_key(&player.slot) && !sources.contains(&player.slot) {
             // A target-slot entry that is not backed by a current same-pawn tracker
             // identity is stale, even when its old handle happens to match. Avoid
@@ -457,7 +496,7 @@ impl Suicides {
                 .get(&player.slot)
                 .is_some_and(|entry| entry.player.pawn_handle == player.pawn_handle)
             {
-                self.entries.remove(&player.slot);
+                self.discard_entry_except_warning_on(player.slot, retained_warning);
             } else {
                 self.forget(player.slot)?;
             }
@@ -485,8 +524,9 @@ impl Suicides {
             owned.player = player;
         }
         for slot in slots {
-            if slot != source_slot && slot != player.slot {
-                self.entries.remove(&slot);
+            if slot != source_slot {
+                // Sounds tracks the warning by full pawn handle, not controlling slot.
+                self.discard_entry_except_warning_on(slot, retained_warning);
             }
         }
         self.entries.insert(player.slot, entry);
@@ -512,13 +552,39 @@ impl Suicides {
     pub fn forget(&mut self, slot: i32) -> Result<(), String> {
         self.pending.retain(|action| action.task().player.slot != slot);
         self.buying.remove(&slot);
-        if let Some(entry) = self.entries.get(&slot)
-            && let Some(owned) = entry.owned
-        {
-            owned.restore()?;
+        if let Some(entry) = self.entries.get_mut(&slot) {
+            entry.sequence = None;
+            if let Some(owned) = entry.owned {
+                owned
+                    .restore()
+                    .map_err(|error| format!("slot={slot} pawn={}: {error}", owned.player.pawn_handle))?;
+            }
         }
         self.entries.remove(&slot);
         Ok(())
+    }
+
+    pub(crate) fn retire_takeover(&mut self, slots: &[i32], player: LivePlayer, round: RoundGeneration) -> Vec<String> {
+        let mut failures = Vec::new();
+        for slot in slots
+            .iter()
+            .copied()
+            .filter(|slot| *slot != player.slot)
+            .chain(std::iter::once(player.slot))
+        {
+            if let Some(entry) = self.entries.get_mut(&slot)
+                && entry.task.round == round
+                && let Some(owned) = entry.owned.as_mut()
+                && owned.player.pawn_handle == player.pawn_handle
+            {
+                // The same pawn now resolves through the new controller, even when the sequence cannot be transferred.
+                owned.player = player;
+            }
+            if let Err(error) = self.forget(slot) {
+                failures.push(error);
+            }
+        }
+        failures
     }
 
     pub fn cleanup(&mut self) -> Result<(), String> {
@@ -566,7 +632,18 @@ impl Suicides {
     }
 }
 
-pub fn hit(source: LivePlayer, target: LivePlayer, amount: f32, force: bool) -> Result<(), String> {
+pub fn hit(source: LivePlayer, target: LivePlayer, amount: f32, force: bool) -> Result<i32, String> {
+    blast_hit(source, target, amount, force, "c4", crate::fault::Mechanism::Suicide)
+}
+
+pub(crate) fn blast_hit(
+    source: LivePlayer,
+    target: LivePlayer,
+    amount: f32,
+    force: bool,
+    death_weapon: &str,
+    mechanism: crate::fault::Mechanism,
+) -> Result<i32, String> {
     let result = crate::damage::with_internal_damage_context(
         crate::damage::InternalDamageContext {
             victim: target.pawn_handle,
@@ -579,7 +656,7 @@ pub fn hit(source: LivePlayer, target: LivePlayer, amount: f32, force: bool) -> 
             check_protection: !force,
             suppress_lifesteal: false,
             random_heal: None,
-            death_weapon: Some("c4".into()),
+            death_weapon: Some(death_weapon.into()),
         },
         || {
             crate::damage::apply_native_damage(
@@ -594,32 +671,63 @@ pub fn hit(source: LivePlayer, target: LivePlayer, amount: f32, force: bool) -> 
                     weapon: -1,
                     skip_plugin_rules: true,
                 },
-                crate::fault::Mechanism::Suicide,
-                "原生自爆伤害被拒绝",
+                mechanism,
+                "native player blast was rejected",
             )
         },
     );
-    result.map(|_| ()).map_err(|error| error.to_string())
+    result.map_err(|error| error.to_string())
 }
 
 pub(crate) fn spawn_feedback_at(source: i32, origin: Vec3, particle: &str) -> Result<i32, String> {
+    spawn_feedback_at_with_cleanup(source, origin, particle, remove_feedback)
+}
+
+pub(crate) fn spawn_feedback_at_with_cleanup(source: i32, origin: Vec3, particle: &str, retire: impl FnOnce(i32)) -> Result<i32, String> {
+    spawn_feedback_with_cleanup(
+        source,
+        particle,
+        None,
+        |effect| {
+            s2sdk::TeleportEntity(effect, &origin, &ZERO, &ZERO);
+            s2sdk::IsValidEntHandle(effect) && same_position(s2sdk::GetEntityAbsOrigin(effect), origin)
+        },
+        retire,
+    )
+}
+
+pub(crate) fn spawn_feedback(source: i32, particle: &str, endpoint: Option<Vec3>, place: impl FnOnce(i32) -> bool) -> Result<i32, String> {
+    spawn_feedback_with_cleanup(source, particle, endpoint, place, remove_feedback)
+}
+
+fn spawn_feedback_with_cleanup(
+    source: i32,
+    particle: &str,
+    endpoint: Option<Vec3>,
+    place: impl FnOnce(i32) -> bool,
+    retire: impl FnOnce(i32),
+) -> Result<i32, String> {
     if !s2sdk::IsValidEntHandle(source) {
-        return Err("爆炸反馈来源实体失效".into());
+        return Err("粒子反馈来源实体失效".into());
     }
     let effect = s2sdk::CreateEntityByName(&Str::from_str("info_particle_system"));
     if !s2sdk::IsValidEntHandle(effect) {
-        return Err("爆炸粒子反馈创建失败".into());
+        return Err("粒子反馈创建失败".into());
     }
     let result = (|| {
-        let keys = plugify::Arr::from(vec!["effect_name".to_owned()]);
-        let values = plugify::Arr::from(vec![plugify::Any::from(particle)]);
-        s2sdk::DispatchSpawn2(effect, &keys, &values);
-        if !s2sdk::IsValidEntHandle(effect) {
-            return Err("爆炸粒子实体在生成时消失".into());
+        let mut keys = vec!["effect_name".to_owned()];
+        let mut values = vec![plugify::Any::from(particle)];
+        if let Some(p) = endpoint {
+            // CS2's particle spawn reads cpointN_value as a string of three world coordinates.
+            keys.push("cpoint1_value".to_owned());
+            values.push(plugify::Any::from(format!("{} {} {}", p.x, p.y, p.z).as_str()));
         }
-        s2sdk::TeleportEntity(effect, &origin, &ZERO, &ZERO);
-        if !s2sdk::IsValidEntHandle(effect) || !same_position(s2sdk::GetEntityAbsOrigin(effect), origin) {
-            return Err("爆炸粒子爆点定位失败".into());
+        s2sdk::DispatchSpawn2(effect, &plugify::Arr::from(keys), &plugify::Arr::from(values));
+        if !s2sdk::IsValidEntHandle(effect) {
+            return Err("粒子实体在生成时消失".into());
+        }
+        if !place(effect) {
+            return Err("粒子实体定位失败".into());
         }
         s2sdk::AcceptEntityInput(
             effect,
@@ -631,12 +739,12 @@ pub(crate) fn spawn_feedback_at(source: i32, origin: Vec3, particle: &str) -> Re
             0,
         );
         if !s2sdk::IsValidEntHandle(effect) {
-            return Err("爆炸粒子实体在启动时消失".into());
+            return Err("粒子实体在启动时消失".into());
         }
         Ok(effect)
     })();
     if result.is_err() && s2sdk::IsValidEntHandle(effect) {
-        s2sdk::RemoveEntity(effect);
+        retire(effect);
     }
     result
 }
@@ -647,31 +755,22 @@ pub fn precache_feedback_resource() {
     }
 }
 
-pub fn play_start_sound(player: LivePlayer) -> Result<(), String> {
-    play_sound(player.pawn_handle, START_SOUND)
+pub fn play_start_sound(player: LivePlayer) {
+    crate::sounds::tactical(crate::sounds::SUICIDE_WARNING, player.pawn_handle, 0.0);
 }
 
-pub fn play_explosion_sound(source: i32) -> Result<(), String> {
-    play_sound(source, EXPLOSION_SOUND)
+pub fn stop_start_sound(player: LivePlayer) {
+    crate::sounds::stop(crate::sounds::SUICIDE_WARNING, player.pawn_handle);
+}
+
+pub fn play_explosion_sound(source: i32) {
+    crate::sounds::tactical(crate::sounds::SUICIDE_EXPLOSION, source, 0.0);
 }
 
 pub fn remove_feedback(handle: i32) {
     if s2sdk::IsValidEntHandle(handle) {
         s2sdk::RemoveEntity(handle);
     }
-}
-
-fn play_sound(source: i32, sound: &str) -> Result<(), String> {
-    if !s2sdk::IsValidEntHandle(source) {
-        return Err("自爆声音来源实体失效".into());
-    }
-    let recipients = (0..s2sdk::GetMaxClients())
-        .filter(|slot| s2sdk::IsClientInGame(*slot) && matches!(s2sdk::GetClientTeam(*slot) as i32, 1..=3))
-        .collect::<Vec<_>>();
-    if !recipients.is_empty() {
-        s2sdk::EmitSoundToClient(source, &plugify::Arr::from(recipients), &Str::from_str(sound), 1.0, 100.0);
-    }
-    Ok(())
 }
 
 fn same_position(left: Vec3, right: Vec3) -> bool {
@@ -716,6 +815,10 @@ impl FeedbackEntities {
         self.removals.extend(self.active.drain().map(|(handle, _)| handle));
     }
 
+    pub fn queue_removal(&mut self, handle: i32) {
+        self.removals.push(handle);
+    }
+
     pub fn take_removals(&mut self) -> Vec<i32> {
         std::mem::take(&mut self.removals)
     }
@@ -735,5 +838,468 @@ impl FeedbackEntities {
 
     pub fn has_only_unexpired(&self, now: f32) -> bool {
         now.is_finite() && self.active.values().all(|expires_at| *expires_at > now)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use funrounds_core::{Capabilities, PlayerTracker, RoundController};
+    use std::sync::Mutex;
+
+    static MOCK_CUES: Mutex<Vec<(String, i32, bool)>> = Mutex::new(Vec::new());
+    static MOCK_PRECACHED_RESOURCES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+    unsafe extern "C" fn play(cue: &Str, source: i32, _: f32, tactical: bool) -> bool {
+        MOCK_CUES.lock().unwrap().push((cue.to_string(), source, tactical));
+        true
+    }
+
+    unsafe extern "C" fn stop(cue: &Str, source: i32) -> bool {
+        MOCK_CUES.lock().unwrap().push((cue.to_string(), source, false));
+        true
+    }
+
+    unsafe extern "C" fn mock_precache(resource: &Str) {
+        MOCK_PRECACHED_RESOURCES.lock().unwrap().push(resource.to_string());
+    }
+
+    #[test]
+    fn suicide_feedback_precaches_the_exact_particle_resource() {
+        let _imports = crate::NATIVE_IMPORT_TEST.lock().unwrap();
+        crate::test_support::init_plugify_strings();
+        MOCK_PRECACHED_RESOURCES.lock().unwrap().clear();
+        let previous = unsafe { s2sdk::__s2sdk_Precache };
+        unsafe { s2sdk::__s2sdk_Precache = Some(mock_precache) };
+        precache_feedback_resource();
+        unsafe { s2sdk::__s2sdk_Precache = previous };
+
+        assert_eq!(
+            MOCK_PRECACHED_RESOURCES.lock().unwrap().as_slice(),
+            [EXPLOSION_PARTICLE, crate::chicken_entities::EXPLOSION_PARTICLE]
+        );
+    }
+
+    #[test]
+    fn suicide_uses_distinct_spatial_cues_and_stops_warning_on_the_same_pawn() {
+        let _imports = crate::NATIVE_IMPORT_TEST.lock().unwrap();
+        crate::test_support::init_plugify_strings();
+        MOCK_CUES.lock().unwrap().clear();
+        let (previous_play, previous_stop) = unsafe {
+            let previous = (crate::sounds::__imomoe_sounds_PlaySpatialCue, crate::sounds::__imomoe_sounds_StopCue);
+            crate::sounds::__imomoe_sounds_PlaySpatialCue = Some(play);
+            crate::sounds::__imomoe_sounds_StopCue = Some(stop);
+            previous
+        };
+        let player = LivePlayer {
+            slot: 2,
+            controller_handle: 7,
+            pawn_handle: 99,
+        };
+        play_start_sound(player);
+        stop_start_sound(player);
+        play_explosion_sound(102);
+        unsafe {
+            crate::sounds::__imomoe_sounds_PlaySpatialCue = previous_play;
+            crate::sounds::__imomoe_sounds_StopCue = previous_stop;
+        }
+        assert_eq!(
+            MOCK_CUES.lock().unwrap().as_slice(),
+            [
+                (crate::sounds::SUICIDE_WARNING.into(), 99, true),
+                (crate::sounds::SUICIDE_WARNING.into(), 99, false),
+                (crate::sounds::SUICIDE_EXPLOSION.into(), 102, true),
+            ]
+        );
+    }
+
+    #[test]
+    fn suicide_feedback_entities_expire_independently_and_clear_as_a_group() {
+        let mut feedback = FeedbackEntities::default();
+        assert!(feedback.track(41, 12.0));
+        assert!(feedback.track(42, 14.0));
+        feedback.expire(11.99);
+        assert!(feedback.take_removals().is_empty());
+        feedback.expire(12.0);
+        assert!(!feedback.cleanup_complete(true, 12.0));
+        assert_eq!(feedback.take_removals(), vec![41]);
+        assert!(feedback.cleanup_complete(true, 12.0));
+        assert!(!feedback.cleanup_complete(false, 12.0));
+        feedback.clear();
+        assert_eq!(feedback.take_removals(), vec![42]);
+        assert!(feedback.is_empty());
+        assert!(feedback.track(43, 16.0));
+        feedback.expire(16.0);
+        assert!(feedback.track(44, 18.0));
+        feedback.discard_map_state();
+        assert!(feedback.is_empty());
+        assert!(feedback.take_removals().is_empty());
+        assert!(feedback.cleanup_complete(false, 16.0));
+    }
+
+    #[test]
+    fn suicide_feedback_rejects_invalid_entity_or_expiry() {
+        let mut feedback = FeedbackEntities::default();
+        assert!(!feedback.track(-1, 12.0));
+        assert!(!feedback.track(41, f32::INFINITY));
+        assert!(feedback.is_empty());
+        feedback.expire(f32::NAN);
+        assert!(feedback.take_removals().is_empty());
+        let full_handle = 0x8000_0041_u32 as i32;
+        assert!(feedback.track(full_handle, 12.0));
+        feedback.clear();
+        assert_eq!(feedback.take_removals(), [full_handle]);
+    }
+
+    #[test]
+    fn suicide_feedback_round_transition_retains_only_unexpired_entities() {
+        let mut feedback = FeedbackEntities::default();
+        assert!(feedback.has_only_unexpired(3.0));
+        assert!(feedback.track(41, 4.0));
+        assert!(feedback.has_only_unexpired(3.0));
+        assert!(!feedback.has_only_unexpired(4.0));
+        assert!(!feedback.has_only_unexpired(f32::NAN));
+    }
+
+    #[test]
+    fn cancellation_removes_only_the_exact_players_queued_transactions_and_active_state() {
+        let round = RoundController::new(None, Capabilities::default()).unwrap().generation();
+        let mut tracker = PlayerTracker::default();
+        let mut suicides = Suicides::default();
+        let mut tasks = Vec::new();
+        for slot in 0..2 {
+            tracker.connect(slot);
+            let player = LivePlayer {
+                slot,
+                controller_handle: 100 + slot,
+                pawn_handle: 200 + slot,
+            };
+            let task = PlayerTask {
+                player: tracker.spawn(slot, 1, player.pawn_handle as u32).unwrap(),
+                round,
+            };
+            tasks.push(task);
+            suicides.buying.insert(slot, task);
+            suicides.entries.insert(
+                slot,
+                Entry {
+                    task,
+                    player,
+                    c4: 400 + slot,
+                    look_down: true,
+                    sequence: SuicideSequence::begin(task, 10.0, 5),
+                    owned: None,
+                },
+            );
+            suicides.pending.push(Action::Finish {
+                task,
+                player,
+                amount: 1000.0,
+                tick: 5,
+                after_round_end: false,
+            });
+            suicides.pending.push(Action::Purchase {
+                task,
+                player,
+                start: false,
+                price: 10_000,
+            });
+            assert!(suicides.active(player));
+            assert!(!suicides.active(LivePlayer {
+                pawn_handle: player.pawn_handle + 1000,
+                ..player
+            }));
+        }
+        suicides.forget(0).unwrap();
+        assert!(!suicides.entries.contains_key(&0));
+        assert!(!suicides.buying.contains_key(&0));
+        assert_eq!(suicides.buying.get(&1), Some(&tasks[1]));
+        assert_eq!(suicides.pending.len(), 2);
+        assert!(suicides.pending.iter().all(|action| action.task() == tasks[1]));
+        suicides.cleanup().unwrap();
+        assert!(suicides.entries.is_empty());
+        assert!(suicides.pending.is_empty());
+        assert!(suicides.buying.is_empty());
+    }
+
+    #[test]
+    fn takeover_moves_active_suicide_without_restarting_its_timer_or_owned_snapshot() {
+        let _imports = crate::NATIVE_IMPORT_TEST.lock().unwrap();
+        crate::test_support::init_plugify_strings();
+        MOCK_CUES.lock().unwrap().clear();
+        let round = RoundController::new(None, Capabilities::default()).unwrap().generation();
+        let mut tracker = PlayerTracker::default();
+        tracker.connect(2);
+        tracker.connect(5);
+        tracker.connect(7);
+        let bot_identity = tracker.spawn(5, 10, 0x5001).unwrap();
+        let second_bot_identity = tracker.spawn(7, 11, 0x5001).unwrap();
+        let takeover_connection = tracker.connection_identity(2).unwrap();
+        let new_identity = tracker.takeover_identity(takeover_connection, bot_identity.pawn_handle).unwrap();
+        let original_task = PlayerTask { player: bot_identity, round };
+        let new_task = PlayerTask { player: new_identity, round };
+        let bot = LivePlayer {
+            slot: 5,
+            controller_handle: 105,
+            pawn_handle: 0x5001,
+        };
+        let human = LivePlayer {
+            slot: 2,
+            controller_handle: 102,
+            pawn_handle: 0x5001,
+        };
+        let second_bot = LivePlayer {
+            slot: 7,
+            controller_handle: 107,
+            pawn_handle: 0x5001,
+        };
+        let sequence = SuicideSequence::begin(original_task, 42.0, 90).unwrap();
+        let owned = Owned {
+            player: bot,
+            speed_before: 1.0,
+            speed_written: 1.6,
+            attack_before: 7.0,
+            attack_written: 48.0,
+        };
+        let mut suicides = Suicides::default();
+        suicides.entries.insert(
+            bot.slot,
+            Entry {
+                task: original_task,
+                player: bot,
+                c4: 900,
+                look_down: true,
+                sequence: Some(sequence),
+                owned: Some(owned),
+            },
+        );
+        suicides.entries.insert(
+            second_bot.slot,
+            Entry {
+                task: PlayerTask {
+                    player: second_bot_identity,
+                    round,
+                },
+                player: second_bot,
+                c4: 901,
+                look_down: false,
+                sequence: Some(
+                    SuicideSequence::begin(
+                        PlayerTask {
+                            player: second_bot_identity,
+                            round,
+                        },
+                        50.0,
+                        100,
+                    )
+                    .unwrap(),
+                ),
+                owned: Some(Owned {
+                    player: second_bot,
+                    speed_before: 1.0,
+                    speed_written: 1.6,
+                    attack_before: 7.0,
+                    attack_written: 48.0,
+                }),
+            },
+        );
+        suicides.entries.insert(
+            human.slot,
+            Entry {
+                task: new_task,
+                player: human,
+                c4: 902,
+                look_down: false,
+                sequence: None,
+                owned: None,
+            },
+        );
+        suicides.pending.push(Action::Finish {
+            task: original_task,
+            player: bot,
+            amount: 1000.0,
+            tick: 90,
+            after_round_end: false,
+        });
+        suicides.pending.push(Action::Finish {
+            task: PlayerTask {
+                player: second_bot_identity,
+                round,
+            },
+            player: second_bot,
+            amount: 2000.0,
+            tick: 100,
+            after_round_end: false,
+        });
+        suicides.buying.insert(bot.slot, original_task);
+
+        let saved_stop = unsafe {
+            let saved = crate::sounds::__imomoe_sounds_StopCue;
+            crate::sounds::__imomoe_sounds_StopCue = Some(stop);
+            saved
+        };
+        let takeover = suicides.takeover(&[second_bot.slot, bot.slot], human, new_task);
+        let warning_untouched = MOCK_CUES.lock().unwrap().is_empty();
+        unsafe { crate::sounds::__imomoe_sounds_StopCue = saved_stop };
+        assert_eq!(takeover.unwrap(), Some(bot.slot));
+        assert!(warning_untouched, "discarding a duplicate must not stop the retained pawn's warning");
+        let entry = suicides.entries.get(&human.slot).unwrap();
+        assert!(!suicides.entries.contains_key(&bot.slot));
+        assert!(!suicides.entries.contains_key(&second_bot.slot));
+        assert_eq!(entry.task, new_task);
+        assert_eq!(entry.player, human);
+        let mut retargeted = entry.sequence.unwrap();
+        assert_eq!(retargeted.task(), new_task);
+        assert!(!retargeted.take_due(89, 41.9));
+        assert!(retargeted.take_due(90, 42.0));
+        assert_eq!(entry.owned.unwrap().player, human);
+        assert_eq!(entry.owned.unwrap().speed_before, 1.0);
+        assert_eq!(entry.owned.unwrap().speed_written, 1.6);
+        assert_eq!(entry.owned.unwrap().attack_before, 7.0);
+        assert_eq!(entry.owned.unwrap().attack_written, 48.0);
+        assert!(suicides.buying.is_empty());
+        assert!(
+            matches!(suicides.pending.as_slice(), [Action::Finish { task, player, amount: 1000.0, tick: 90, after_round_end: false }] if *task == new_task && *player == human)
+        );
+    }
+
+    #[test]
+    fn round_end_cleanup_preserves_only_a_tagged_finish_and_new_round_cleanup_cancels_it() {
+        let round = RoundController::new(None, Capabilities::default()).unwrap().generation();
+        let mut tracker = PlayerTracker::default();
+        tracker.connect(0);
+        let player = LivePlayer {
+            slot: 0,
+            controller_handle: 100,
+            pawn_handle: 200,
+        };
+        let task = PlayerTask {
+            player: tracker.spawn(0, 1, player.pawn_handle as u32).unwrap(),
+            round,
+        };
+        let mut suicides = Suicides::default();
+        suicides.pending.push(Action::Finish {
+            task,
+            player,
+            amount: 1000.0,
+            tick: 5,
+            after_round_end: false,
+        });
+        suicides.pending.push(Action::Purchase {
+            task,
+            player,
+            start: false,
+            price: 10_000,
+        });
+        suicides.cleanup_after_round_end().unwrap();
+        assert!(matches!(
+            suicides.pending.as_slice(),
+            [Action::Finish { task: queued, player: queued_player, after_round_end: true, tick: 5, .. }]
+                if *queued == task && *queued_player == player
+        ));
+
+        suicides.cancel_round_end_finishes();
+        assert!(suicides.pending.is_empty());
+
+        suicides.pending.push(Action::Finish {
+            task,
+            player,
+            amount: 1000.0,
+            tick: 5,
+            after_round_end: true,
+        });
+        suicides.cleanup().unwrap();
+        assert!(suicides.pending.is_empty());
+    }
+
+    #[test]
+    fn discarding_a_stale_life_stops_its_pawn_warning() {
+        let _imports = crate::NATIVE_IMPORT_TEST.lock().unwrap();
+        crate::test_support::init_plugify_strings();
+        MOCK_CUES.lock().unwrap().clear();
+        let round = RoundController::new(None, Capabilities::default()).unwrap().generation();
+        let mut players = PlayerTracker::default();
+        players.connect(2);
+        let life = players.spawn(2, 1, 99).unwrap();
+        let player = LivePlayer {
+            slot: 2,
+            controller_handle: 102,
+            pawn_handle: 99,
+        };
+        let task = PlayerTask { player: life, round };
+        let mut suicides = Suicides::default();
+        suicides.entries.insert(
+            2,
+            Entry {
+                task,
+                player,
+                c4: 800,
+                look_down: false,
+                sequence: SuicideSequence::begin(task, 42.0, 90),
+                owned: Some(Owned {
+                    player,
+                    speed_before: 1.0,
+                    speed_written: 1.6,
+                    attack_before: 0.0,
+                    attack_written: 43.0,
+                }),
+            },
+        );
+        let saved_stop = unsafe {
+            let saved = crate::sounds::__imomoe_sounds_StopCue;
+            crate::sounds::__imomoe_sounds_StopCue = Some(stop);
+            saved
+        };
+        suicides.discard_entry(2);
+        unsafe { crate::sounds::__imomoe_sounds_StopCue = saved_stop };
+        assert!(suicides.entries.is_empty());
+        assert_eq!(*MOCK_CUES.lock().unwrap(), [(crate::sounds::SUICIDE_WARNING.into(), 99, false)]);
+    }
+
+    #[test]
+    fn same_life_takeover_retargets_the_round_end_finish() {
+        let round = RoundController::new(None, Capabilities::default()).unwrap().generation();
+        let mut tracker = PlayerTracker::default();
+        tracker.connect(2);
+        tracker.connect(5);
+        let bot_identity = tracker.spawn(5, 10, 0x5001).unwrap();
+        let takeover_connection = tracker.connection_identity(2).unwrap();
+        let new_identity = tracker.takeover_identity(takeover_connection, bot_identity.pawn_handle).unwrap();
+        let old_task = PlayerTask { player: bot_identity, round };
+        let mut next_controller = RoundController::new(None, Capabilities::default()).unwrap();
+        let next_capabilities = Capabilities {
+            speed: true,
+            ..Capabilities::default()
+        };
+        next_controller.set_capabilities(next_capabilities);
+        let new_task = PlayerTask {
+            player: new_identity,
+            round: next_controller.generation(),
+        };
+        let bot = LivePlayer {
+            slot: 5,
+            controller_handle: 105,
+            pawn_handle: 0x5001,
+        };
+        let human = LivePlayer {
+            slot: 2,
+            controller_handle: 102,
+            pawn_handle: 0x5001,
+        };
+        let mut suicides = Suicides::default();
+        suicides.pending.push(Action::Finish {
+            task: old_task,
+            player: bot,
+            amount: 1000.0,
+            tick: 90,
+            after_round_end: true,
+        });
+
+        assert_eq!(suicides.takeover(&[bot.slot], human, new_task).unwrap(), Some(bot.slot));
+        assert!(matches!(
+            suicides.pending.as_slice(),
+            [Action::Finish { task, player, after_round_end: true, .. }]
+                if *task == new_task && *player == human
+        ));
     }
 }

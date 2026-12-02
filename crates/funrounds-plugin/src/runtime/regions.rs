@@ -3,21 +3,17 @@
 
 use super::*;
 use funrounds_core::regions::{
-    MEDICAL_SMOKE_HEAL, MEDICAL_SMOKE_INTERVAL_SECONDS, MEDICAL_SMOKE_RADIUS, Position, TrampolineLatch, TrampolineRegion, fixed_trampoline_region,
-    medical_smoke_team,
+    MEDICAL_SMOKE_HEAL, MEDICAL_SMOKE_INTERVAL_SECONDS, MEDICAL_SMOKE_RADIUS, Position, TrampolineLatch, TrampolineRegion, medical_smoke_team,
 };
 use plugify::{Str, Vec3};
 use std::collections::{HashMap, HashSet};
+
+mod trampoline;
 
 const SMOKE_PROJECTILE: &str = "smokegrenade_projectile";
 const GRENADE_CLASS: &str = "CBaseGrenade";
 const THROWER_FIELD: &str = "m_hThrower";
 const ON_GROUND: i32 = 1;
-
-#[derive(Clone, Copy, Debug, Default)]
-pub(super) struct Prerequisites {
-    trampoline: bool,
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct SmokeThrow {
@@ -70,7 +66,6 @@ struct SmokeCloud {
 
 #[derive(Default)]
 pub(super) struct State {
-    prerequisites: Prerequisites,
     smoke_active: bool,
     pending_throws: Vec<SmokeThrow>,
     smoke_projectiles: Vec<SmokeProjectile>,
@@ -79,12 +74,15 @@ pub(super) struct State {
     observed_smokes: HashSet<i32>,
     smokes: HashMap<i32, SmokeCloud>,
     next_smoke_pulse: Option<f64>,
-    map_name: Option<String>,
-    trampoline_region: Option<TrampolineRegion>,
     trampoline_latches: HashMap<i32, TrampolineLatch>,
+    trampoline_layout: Option<Option<TrampolineRegion>>,
 }
 
 impl State {
+    pub(super) fn reset_trampoline_layout(&mut self) {
+        self.trampoline_layout = None;
+    }
+
     fn begin_smoke_activation(&mut self, existing: impl IntoIterator<Item = i32>) {
         self.smoke_active = true;
         self.pending_throws.clear();
@@ -230,7 +228,7 @@ impl State {
     }
 }
 
-pub(super) fn probe(events: &EventCapabilities, capabilities: &mut funrounds_core::Capabilities, reasons: &mut Vec<String>) -> State {
+pub(super) fn probe(events: &EventCapabilities, capabilities: &mut funrounds_core::Capabilities, reasons: &mut Vec<String>) {
     let mut smoke = crate::capability::Probe::default();
     crate::capability::imports!(smoke;
         __s2sdk_GetGameTime, __s2sdk_GetGameTickCount, __s2sdk_GetFirstActiveEntity, __s2sdk_GetNextActiveEntity,
@@ -253,24 +251,23 @@ pub(super) fn probe(events: &EventCapabilities, capabilities: &mut funrounds_cor
 
     let mut trampoline = crate::capability::Probe::default();
     crate::capability::imports!(trampoline;
-        __s2sdk_GetCurrentMap, __s2sdk_GetGameTickCount, __s2sdk_GetMaxClients,
+        __s2sdk_GetCurrentMap, __s2sdk_GetMaxClients,
         __s2sdk_GetClientAbsOrigin, __s2sdk_GetClientAbsVelocity, __s2sdk_SetClientAbsVelocity,
-        __s2sdk_GetClientFlags,
+        __s2sdk_GetClientFlags, __s2sdk_FindEntityByClassname, __s2sdk_IsValidEntHandle,
+        __s2sdk_EntHandleToEntPointer, __s2sdk_GetEntityAbsOrigin,
+        __s2sdk_GetEntSchema2, __s2sdk_GetEntSchemaVector3D2, __s2sdk_TraceHull,
     );
-    trampoline.require(events.round_prestart, "event:round_prestart");
+    for (class, field) in [
+        ("SpawnPoint", "m_bEnabled"),
+        ("CBaseTrigger", "m_bDisabled"),
+        ("CBaseEntity", "m_pCollision"),
+        ("CCollisionProperty", "m_vecMins"),
+        ("CCollisionProperty", "m_vecMaxs"),
+    ] {
+        trampoline.schema(class, field);
+    }
     trampoline.require(events.combat_events, "events:player_spawn/player_death");
-    let trampoline_ready = trampoline.record("trampoline", reasons);
-    capabilities.trampoline = false;
-    if trampoline_ready {
-        reasons.push("trampoline:[waiting for map readiness]".into());
-    }
-
-    State {
-        prerequisites: Prerequisites {
-            trampoline: trampoline_ready,
-        },
-        ..State::default()
-    }
+    capabilities.trampoline = trampoline.record("trampoline", reasons);
 }
 
 impl Runtime {
@@ -279,10 +276,7 @@ impl Runtime {
             && self.effects_ready
             && active_combat_phase(self.controller.phase())
             && self.faults.capabilities().medical_smoke
-            && self
-                .controller
-                .current_mode()
-                .is_some_and(|mode| mode.medical_smoke && mode.teammates_as_enemies != Some(true))
+            && self.controller.current_mode().is_some_and(funrounds_core::Mode::uses_medical_smoke)
     }
 
     fn trampoline_enabled(&self) -> bool {
@@ -291,7 +285,32 @@ impl Runtime {
             && active_combat_phase(self.controller.phase())
             && self.faults.capabilities().trampoline
             && self.controller.current_mode().is_some_and(|mode| mode.trampoline)
-            && self.regions.trampoline_region.is_some()
+    }
+
+    fn active_trampoline_region(&mut self) -> Option<TrampolineRegion> {
+        if !self.trampoline_enabled() {
+            return None;
+        }
+        if self.regions.trampoline_layout.is_none() {
+            let map = s2sdk::GetCurrentMap();
+            if map.as_str().is_empty() {
+                return None;
+            }
+            let layout = trampoline::discover();
+            match &layout {
+                Some(pad) => crate::logging::emit!(
+                    Debug,
+                    "movement",
+                    "trampoline map={} source={} center={:?}",
+                    map.as_str(),
+                    pad.source,
+                    pad.region.center
+                ),
+                None => crate::logging::emit!(Warn, "movement", "trampoline inactive on {}: no safe placement", map.as_str()),
+            }
+            self.regions.trampoline_layout = Some(layout.map(|pad| pad.region));
+        }
+        self.regions.trampoline_layout.flatten()
     }
 
     fn sync_smoke_tracking(&mut self, enabled: bool) {
@@ -426,7 +445,7 @@ impl Runtime {
             time: now,
         });
         if self.diagnostics() {
-            log(&format!("medical_smoke=detonate tick={tick} handle={handle} matched={matched}"));
+            crate::logging::emit!(Debug, "movement", "medical_smoke=detonate tick={tick} handle={handle} matched={matched}");
         }
     }
 
@@ -474,31 +493,6 @@ impl Runtime {
         }
     }
 
-    /// Called from round prestart/start only when the map-query imports passed the startup probe.
-    pub(super) fn on_region_map_ready(&mut self) {
-        let Some(map_name) = map_name_when_ready(
-            self.regions.prerequisites,
-            || s2sdk::GetGameTickCount(),
-            || s2sdk::GetCurrentMap().to_string(),
-        ) else {
-            return;
-        };
-        let region = fixed_trampoline_region(&map_name);
-        if self.regions.map_name.as_deref() != Some(map_name.as_str()) {
-            self.clear_regions_round();
-        }
-        self.regions.map_name = Some(map_name);
-        self.regions.trampoline_region = region;
-        self.refresh_trampoline_availability();
-    }
-
-    fn refresh_trampoline_availability(&mut self) {
-        let ready = self.regions.prerequisites.trampoline && self.regions.trampoline_region.is_some();
-        if self.faults.set_trampoline_available(ready) {
-            self.controller.set_capabilities(self.faults.capabilities());
-        }
-    }
-
     pub(crate) fn update_regions(&mut self, now: f64) {
         let smoke_enabled = self.medical_smoke_enabled();
         self.sync_smoke_tracking(smoke_enabled);
@@ -529,11 +523,11 @@ impl Runtime {
             }
         }
 
-        if !self.trampoline_enabled() {
+        if let Some(region) = self.active_trampoline_region() {
+            self.update_trampoline_players(region);
+        } else {
             self.regions.trampoline_latches.clear();
-            return;
         }
-        self.update_trampoline_players();
     }
 
     fn heal_smoke_recipients(&mut self) {
@@ -568,30 +562,18 @@ impl Runtime {
                 .lives
                 .get(&slot)
                 .filter(|(expected, _)| *expected == task)
-                .map(|(_, life)| i32::from(life.attributes().health))
+                .map(|(_, life)| life.attributes().health)
             else {
                 continue;
             };
             if self.effects.get(&slot).is_none_or(|effect| effect.has_pending_loadout()) {
                 continue;
             }
-            if let Err(error) = super::composed::heal(
-                slot,
-                base,
-                funrounds_core::HealingAmount::Fixed(MEDICAL_SMOKE_HEAL),
-                healing_cap,
-                Mechanism::MedicalSmoke,
-            ) {
-                self.handle_fault(error);
-                self.regions.smokes.clear();
-                self.regions.next_smoke_pulse = None;
-                return;
-            }
+            super::composed::heal(player, base, funrounds_core::HealingAmount::Fixed(MEDICAL_SMOKE_HEAL), healing_cap);
         }
     }
 
-    fn update_trampoline_players(&mut self) {
-        let Some(region) = self.regions.trampoline_region else { return };
+    fn update_trampoline_players(&mut self, region: TrampolineRegion) {
         for slot in 0..s2sdk::GetMaxClients() {
             let Some(player) = LivePlayer::resolve(slot) else {
                 self.regions.trampoline_latches.remove(&slot);
@@ -619,6 +601,9 @@ impl Runtime {
     }
 
     fn launch_trampoline(&mut self, player: LivePlayer, identity: PlayerIdentity) {
+        if !trampoline::launch_clear(s2sdk::GetClientAbsOrigin(player.slot), player.pawn_handle) {
+            return;
+        }
         if let Err(error) = self.interrupt_movement_for_impulse(player) {
             self.handle_fault(error.context("trampoline movement interruption"));
             return;
@@ -628,7 +613,14 @@ impl Runtime {
         }
         let before = s2sdk::GetClientAbsVelocity(player.slot);
         if !finite_velocity(before) {
-            self.handle_fault(Fault::mechanism(Mechanism::Trampoline, "grounded player velocity is not finite"));
+            self.record_fault(Fault::operation_for_slot(
+                "trampoline.launch",
+                player.slot,
+                format!(
+                    "nonfinite grounded velocity: pawn={} actual=({}, {}, {})",
+                    player.pawn_handle, before.x, before.y, before.z
+                ),
+            ));
             return;
         }
         let requested = Vec3 {
@@ -640,24 +632,12 @@ impl Runtime {
         if LivePlayer::resolve(player.slot) != Some(player) || self.players.identity(player.slot) != Some(identity) {
             return;
         }
-        let actual = s2sdk::GetClientAbsVelocity(player.slot);
-        if !velocity_matches(actual, requested) {
-            self.handle_fault(Fault::mechanism(Mechanism::Trampoline, "vertical launch velocity write/readback failed"));
-            return;
-        }
         self.say(player.slot, "trampoline.launched", &[]);
     }
 
     pub(super) fn clear_regions_round(&mut self) {
         self.regions.disable_smoke();
         self.regions.trampoline_latches.clear();
-    }
-
-    pub(super) fn clear_regions_map(&mut self) {
-        self.clear_regions_round();
-        self.regions.map_name = None;
-        self.regions.trampoline_region = None;
-        self.refresh_trampoline_availability();
     }
 
     pub(super) fn clear_region_player_life(&mut self, slot: i32) {
@@ -680,13 +660,6 @@ impl Runtime {
     }
 }
 
-fn map_name_when_ready(prerequisites: Prerequisites, tick_count: impl FnOnce() -> i32, current_map: impl FnOnce() -> String) -> Option<String> {
-    if !prerequisites.trampoline || tick_count() < 0 {
-        return None;
-    }
-    Some(current_map())
-}
-
 fn is_smoke_projectile(handle: i32) -> bool {
     complete_entity(handle) && s2sdk::GetEntityClassname(handle).as_str() == SMOKE_PROJECTILE
 }
@@ -703,17 +676,346 @@ fn finite_velocity(velocity: Vec3) -> bool {
     velocity.x.is_finite() && velocity.y.is_finite() && velocity.z.is_finite()
 }
 
-fn velocity_matches(actual: Vec3, requested: Vec3) -> bool {
-    finite_velocity(actual)
-        && [(actual.x, requested.x), (actual.y, requested.y), (actual.z, requested.z)]
-            .iter()
-            .all(|(actual, requested)| (actual - requested).abs() <= 0.1)
-}
-
 fn position(value: Vec3) -> Position {
     Position {
         x: value.x,
         y: value.y,
         z: value.z,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicI32, Ordering::Relaxed};
+
+    #[test]
+    fn medical_smoke_keeps_the_pulse_and_other_recipient_but_quarantines_a_shared_rule_fault() {
+        static PLAYER: AtomicI32 = AtomicI32::new(90);
+        static PEER: AtomicI32 = AtomicI32::new(90);
+        static BAD_RULE: AtomicBool = AtomicBool::new(false);
+        unsafe extern "C" fn health(slot: i32) -> i32 {
+            match slot {
+                2 => PLAYER.load(Relaxed),
+                5 => PEER.load(Relaxed),
+                _ => 90,
+            }
+        }
+        unsafe extern "C" fn write(slot: i32, value: i32) {
+            match slot {
+                2 => PLAYER.store(value, Relaxed),
+                5 => PEER.store(value, Relaxed),
+                _ => {}
+            }
+        }
+        unsafe extern "C" fn team(_: i32) -> s2sdk::CSTeam {
+            s2sdk::CSTeam::T
+        }
+        unsafe extern "C" fn find(_: &Str) -> u64 {
+            1
+        }
+        unsafe extern "C" fn rule(_: u64) -> Str {
+            Str::from_str(if BAD_RULE.load(Relaxed) { "invalid" } else { "0" })
+        }
+        let _lock = crate::NATIVE_IMPORT_TEST.lock().unwrap();
+        let (mut runtime, _imports) = crate::runtime::tests::composed_runtime(
+            r#"{"modes":[{"id":"composed","enabled":true,"name":"C","description":"C","abilities":{"medical_smoke":true}}]}"#,
+        );
+        crate::runtime::tests::add_composed_second(&mut runtime);
+        unsafe {
+            s2sdk::__s2sdk_GetClientHealth = Some(health);
+            s2sdk::__s2sdk_SetClientHealth = Some(write);
+            s2sdk::__s2sdk_GetClientTeam = Some(team);
+            s2sdk::__s2sdk_FindConVar = Some(find);
+            s2sdk::__s2sdk_GetConVarValue = Some(rule);
+        }
+        PEER.store(90, Relaxed);
+        PLAYER.store(90, Relaxed);
+        BAD_RULE.store(false, Relaxed);
+        let round = runtime.controller.generation();
+        runtime.regions.smoke_active = true;
+        runtime.regions.next_smoke_pulse = Some(1.0);
+        runtime.regions.smokes.insert(
+            123,
+            SmokeCloud {
+                handle: 123,
+                entity_index: 123,
+                team: 2,
+                origin: position(s2sdk::GetClientAbsOrigin(2)),
+                round,
+            },
+        );
+        runtime.update_regions(1.0);
+        runtime.update_regions(1.0);
+        assert_eq!((s2sdk::GetClientHealth(2), s2sdk::GetClientHealth(5)), (95, 95));
+        assert_eq!(runtime.regions.smokes.len(), 1);
+        assert_eq!(runtime.regions.next_smoke_pulse, Some(1.0 + MEDICAL_SMOKE_INTERVAL_SECONDS));
+        assert_eq!(runtime.controller.generation(), round);
+        assert_eq!(runtime.controller.current_mode().unwrap().id, "composed");
+        assert!(runtime.faults.capabilities().medical_smoke);
+        assert_eq!(runtime.faults.operation_warning_count(), 0);
+
+        BAD_RULE.store(true, Relaxed);
+        runtime.update_regions(1.0 + MEDICAL_SMOKE_INTERVAL_SECONDS);
+        assert!(!runtime.faults.capabilities().medical_smoke);
+        assert!(runtime.regions.smokes.is_empty());
+        unsafe {
+            s2sdk::__s2sdk_GetClientTeam = None;
+        }
+    }
+
+    fn round() -> RoundGeneration {
+        funrounds_core::RoundController::new(None, funrounds_core::Capabilities::default())
+            .unwrap()
+            .generation()
+    }
+
+    fn identity(slot: i32, life: u64, pawn_handle: u32) -> PlayerIdentity {
+        let mut players = funrounds_core::PlayerTracker::default();
+        assert!(players.connect(slot));
+        players.spawn(slot, life, pawn_handle).unwrap()
+    }
+
+    #[test]
+    fn reenabled_smoke_receipts_match_new_projectile_handle_once() {
+        let round = round();
+        let mut state = State::default();
+        let player = identity(3, 1, 201);
+        state.begin_smoke_activation([]);
+        state.observe_smoke_throw(SmokeThrow {
+            player,
+            team: Some(3),
+            round,
+            tick: 10,
+        });
+        state.observe_smoke_projectile(SmokeProjectile {
+            handle: 410,
+            thrower: 201,
+            tick: 10,
+            round,
+        });
+        state.resolve_smoke_projectiles(12, round);
+        assert!(state.smoke_receipts.contains_key(&410));
+
+        state.disable_smoke();
+        assert!(state.smoke_receipts.is_empty());
+        state.begin_smoke_activation([410]);
+
+        state.observe_smoke_throw(SmokeThrow {
+            player,
+            team: Some(2),
+            round,
+            tick: 20,
+        });
+        state.observe_smoke_projectile(SmokeProjectile {
+            handle: 410,
+            thrower: 201,
+            tick: 20,
+            round,
+        });
+        state.observe_smoke_projectile(SmokeProjectile {
+            handle: 411,
+            thrower: 201,
+            tick: 21,
+            round,
+        });
+
+        state.resolve_smoke_projectiles(21, round);
+        assert!(!state.smoke_receipts.contains_key(&411));
+        state.resolve_smoke_projectiles(23, round);
+        assert_eq!(state.take_smoke_receipt(410, round), None, "preexisting smoke cannot be rebuilt");
+        assert_eq!(state.take_smoke_receipt(411, round), Some(2));
+        assert_eq!(
+            state.take_smoke_receipt(411, round),
+            None,
+            "duplicate detonate consumes no second receipt"
+        );
+    }
+
+    #[test]
+    fn adjacent_tick_smoke_pair_survives_until_both_matching_windows_close() {
+        let round = round();
+        let mut state = State::default();
+        state.begin_smoke_activation([]);
+        let player = identity(3, 1, 201);
+        state.observe_smoke_throw(SmokeThrow {
+            player,
+            team: Some(2),
+            round,
+            tick: 40,
+        });
+        state.observe_smoke_projectile(SmokeProjectile {
+            handle: 420,
+            thrower: 201,
+            tick: 41,
+            round,
+        });
+
+        let origin = Position { x: 1.0, y: 2.0, z: 3.0 };
+        let detonation = SmokeDetonation {
+            handle: 420,
+            entity_index: 20,
+            origin,
+            round,
+            tick: 41,
+            time: 1.5,
+        };
+        assert!(!state.observe_smoke_detonation(detonation));
+        state.resolve_smoke_projectiles(41, round);
+        state.resolve_smoke_projectiles(42, round);
+        assert!(state.smokes.is_empty());
+        assert_eq!(state.pending_throws.len(), 1);
+        assert_eq!(state.smoke_projectiles.len(), 1);
+
+        state.resolve_smoke_projectiles(43, round);
+        let cloud = &state.smokes[&420];
+        assert_eq!(cloud.team, 2);
+        assert_eq!(cloud.origin, origin);
+        assert_eq!(state.next_smoke_pulse, Some(1.5 + MEDICAL_SMOKE_INTERVAL_SECONDS));
+        assert_eq!(state.take_smoke_receipt(420, round), None);
+        assert!(state.pending_throws.is_empty());
+        assert!(state.smoke_projectiles.is_empty());
+        assert!(state.pending_detonations.is_empty());
+        assert!(!state.observe_smoke_detonation(detonation));
+        assert_eq!(state.smokes.len(), 1);
+    }
+
+    #[test]
+    fn non_healing_throw_does_not_supply_a_receipt_after_teams_become_friendly() {
+        let round = round();
+        let mut state = State::default();
+        let player = identity(3, 1, 201);
+        state.begin_smoke_activation([]);
+        state.observe_smoke_throw(SmokeThrow {
+            player,
+            team: None,
+            round,
+            tick: 40,
+        });
+        state.observe_smoke_projectile(SmokeProjectile {
+            handle: 420,
+            thrower: 201,
+            tick: 40,
+            round,
+        });
+        state.resolve_smoke_projectiles(42, round);
+        assert!(state.pending_throws.is_empty());
+        assert_eq!(state.take_smoke_receipt(420, round), None);
+
+        state.observe_smoke_throw(SmokeThrow {
+            player,
+            team: Some(2),
+            round,
+            tick: 43,
+        });
+        // The first projectile is still live when the new throw starts.
+        state.observe_smoke_projectile(SmokeProjectile {
+            handle: 420,
+            thrower: 201,
+            tick: 43,
+            round,
+        });
+        state.observe_smoke_projectile(SmokeProjectile {
+            handle: 421,
+            thrower: 201,
+            tick: 43,
+            round,
+        });
+        state.resolve_smoke_projectiles(45, round);
+        assert_eq!(state.take_smoke_receipt(420, round), None);
+        assert_eq!(state.take_smoke_receipt(421, round), Some(2));
+    }
+
+    #[test]
+    fn captured_smoke_cloud_survives_thrower_life_and_disconnect_cleanup() {
+        let round = round();
+        let mut state = State::default();
+        state.smokes.insert(
+            610,
+            SmokeCloud {
+                handle: 610,
+                entity_index: 10,
+                team: 2,
+                origin: Position { x: 0.0, y: 0.0, z: 0.0 },
+                round,
+            },
+        );
+
+        state.forget_player_latch(3);
+        assert!(state.smokes.contains_key(&610));
+        assert_eq!(state.smokes[&610].team, 2);
+    }
+
+    #[test]
+    fn ambiguous_throw_and_projectile_pairs_are_discarded_instead_of_fifo_matched() {
+        let round = round();
+        let mut state = State::default();
+        state.begin_smoke_activation([]);
+        let player = identity(3, 1, 201);
+        for tick in [30, 31] {
+            state.observe_smoke_throw(SmokeThrow {
+                player,
+                team: Some(2),
+                round,
+                tick,
+            });
+        }
+        state.observe_smoke_projectile(SmokeProjectile {
+            handle: 510,
+            thrower: 201,
+            tick: 30,
+            round,
+        });
+        assert!(!state.observe_smoke_detonation(SmokeDetonation {
+            handle: 510,
+            entity_index: 10,
+            origin: Position { x: 1.0, y: 2.0, z: 3.0 },
+            round,
+            tick: 31,
+            time: 1.5,
+        }));
+        state.resolve_smoke_projectiles(34, round);
+        state.resolve_smoke_projectiles(35, round);
+        assert!(state.smokes.is_empty());
+        assert!(state.pending_detonations.is_empty());
+        assert!(state.smoke_receipts.is_empty());
+        assert!(state.pending_throws.is_empty());
+        assert!(state.smoke_projectiles.is_empty());
+    }
+
+    #[test]
+    fn earlier_smoke_candidate_waits_for_an_adjacent_throw_but_cannot_age_out_of_ambiguity() {
+        let round = round();
+        let player = identity(3, 1, 201);
+        for later_projectile in [false, true] {
+            let mut state = State::default();
+            state.begin_smoke_activation([]);
+            state.observe_smoke_projectile(SmokeProjectile {
+                handle: 610,
+                thrower: 201,
+                tick: 39,
+                round,
+            });
+            state.observe_smoke_throw(SmokeThrow {
+                player,
+                team: Some(2),
+                round,
+                tick: 40,
+            });
+            state.resolve_smoke_projectiles(40, round);
+            if later_projectile {
+                state.observe_smoke_projectile(SmokeProjectile {
+                    handle: 611,
+                    thrower: 201,
+                    tick: 41,
+                    round,
+                });
+            }
+            for tick in 41..=43 {
+                state.resolve_smoke_projectiles(tick, round);
+            }
+            assert_eq!(state.take_smoke_receipt(610, round), (!later_projectile).then_some(2));
+            assert_eq!(state.take_smoke_receipt(611, round), None);
+        }
     }
 }

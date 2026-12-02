@@ -19,6 +19,34 @@ use std::sync::RwLock;
 /// * `callback` - (function): Function callback.
 #[track_caller]
 #[allow(dead_code, non_snake_case)]
+pub fn OnServerCheckTransmit_Register(callback: OnServerCheckTransmitCallback) {
+    unsafe { __s2sdk_OnServerCheckTransmit_Register.expect("OnServerCheckTransmit_Register function was not found")(callback) }
+}
+pub type _OnServerCheckTransmit_Register = unsafe extern "C" fn(OnServerCheckTransmitCallback);
+#[allow(dead_code, non_upper_case_globals)]
+#[unsafe(no_mangle)]
+pub static mut __s2sdk_OnServerCheckTransmit_Register: Option<_OnServerCheckTransmit_Register> = None;
+
+/// Unregister callback to event.
+///
+/// # Arguments
+/// * `callback` - (function): Function callback.
+#[track_caller]
+#[allow(dead_code, non_snake_case)]
+pub fn OnServerCheckTransmit_Unregister(callback: OnServerCheckTransmitCallback) {
+    unsafe { __s2sdk_OnServerCheckTransmit_Unregister.expect("OnServerCheckTransmit_Unregister function was not found")(callback) }
+}
+pub type _OnServerCheckTransmit_Unregister = unsafe extern "C" fn(OnServerCheckTransmitCallback);
+#[allow(dead_code, non_upper_case_globals)]
+#[unsafe(no_mangle)]
+pub static mut __s2sdk_OnServerCheckTransmit_Unregister: Option<_OnServerCheckTransmit_Unregister> = None;
+
+/// Register callback to event.
+///
+/// # Arguments
+/// * `callback` - (function): Function callback.
+#[track_caller]
+#[allow(dead_code, non_snake_case)]
 pub fn OnBuildGameSessionManifest_Register(callback: OnBuildGameSessionManifestCallback) {
     unsafe { __s2sdk_OnBuildGameSessionManifest_Register.expect("OnBuildGameSessionManifest_Register function was not found")(callback) }
 }

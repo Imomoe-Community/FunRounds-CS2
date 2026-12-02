@@ -1,7 +1,12 @@
 // Copyright (C) 2026 Mai Ooizumi
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-use crate::{capability::Probe, game::LivePlayer, parameters, s2sdk};
+use crate::{
+    capability::Probe,
+    fault::{Fault, Mechanism},
+    game::LivePlayer,
+    parameters, s2sdk,
+};
 use plugify::Str;
 
 const MONEY_SERVICES: &str = "CCSPlayerController_InGameMoneyServices";
@@ -212,20 +217,21 @@ impl Account {
             true,
             0,
         );
-        if self.current() && self.balance()? == amount {
+        let actual = self.balance()?;
+        if actual == amount {
             Ok(())
         } else {
-            Err("cash update readback failed".into())
+            Err(format!("cash update readback failed: target={amount} actual={actual}"))
         }
     }
 }
 
-fn limit() -> Result<i64, String> {
+pub fn reward_limit() -> Result<i64, Fault> {
     let handle = s2sdk::FindConVar(&Str::from_str(MONEY_LIMIT));
     if handle as u16 == u16::MAX {
-        return Err("mp_maxmoney is unavailable".into());
+        return Err(Fault::mechanism(Mechanism::Money, "mp_maxmoney is unavailable"));
     }
-    parse_limit(&s2sdk::GetConVarValue(handle).to_string()).map_err(str::to_owned)
+    parse_limit(&s2sdk::GetConVarValue(handle).to_string()).map_err(|error| Fault::mechanism(Mechanism::Money, error))
 }
 
 fn parse_limit(value: &str) -> Result<i64, &'static str> {
@@ -236,22 +242,62 @@ fn parse_limit(value: &str) -> Result<i64, &'static str> {
     Ok(value as i64)
 }
 
-pub fn raise_to_floor(slot: i32, floor: u32) -> Result<(), String> {
-    let account = Account::resolve_slot(slot)?;
+pub fn raise_to_floor(slot: i32, floor: u32, limit: i64) -> Result<(), Fault> {
+    let warning = |controller, error| Fault::operation_for_slot("money.floor", slot, format!("controller={controller}: {error}"));
+    let account = Account::resolve_slot(slot).map_err(|error| warning(s2sdk::PlayerSlotToEntHandle(slot), error))?;
+    reward(account, |current| funrounds_core::money_floor(current, floor, limit)).map_err(|error| warning(account.controller_handle, error))
+}
+
+pub fn grant_income(player: LivePlayer, amount: u32, limit: i64) -> Result<(), Fault> {
+    Account::resolve(player)
+        .and_then(|account| reward(account, |current| funrounds_core::money_income_credit(current, amount, limit)))
+        .map_err(|error| Fault::operation_for_slot("money.income", player.slot, format!("pawn={}: {error}", player.pawn_handle)))
+}
+
+fn reward(account: Account, next_balance: impl FnOnce(i64) -> i64) -> Result<(), String> {
     let current = account.balance()?;
-    let next = funrounds_core::money_floor(current, floor, limit()?);
+    let next = next_balance(current);
     if next != current {
         account.write(next)?;
     }
     Ok(())
 }
 
-pub fn grant_income(player: LivePlayer, amount: u32) -> Result<(), String> {
-    let account = Account::resolve(player)?;
-    let current = account.balance()?;
-    let next = funrounds_core::money_income_credit(current, amount, limit()?);
-    if next != current {
-        account.write(next)?;
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn purchase_items_have_stable_message_keys() {
+        assert_eq!(PurchaseItem::Chicken.key(), "purchase.item.chicken");
+        assert_eq!(PurchaseItem::Healthshot.key(), "purchase.item.healthshot");
+        assert_eq!(PurchaseItem::C4.key(), "purchase.item.c4");
     }
-    Ok(())
+
+    #[test]
+    fn c4_account_probe_has_no_cash_limit_dependency_but_rewards_do() {
+        let _imports = crate::NATIVE_IMPORT_TEST.lock().unwrap();
+        let mut account_reasons = Vec::new();
+        probe().record("c4_purchase", &mut account_reasons);
+        assert!(
+            !account_reasons
+                .iter()
+                .any(|reason| { reason.contains("mp_maxmoney") || reason.contains("FindConVar") || reason.contains("GetConVarValue") })
+        );
+
+        let mut reward_reasons = Vec::new();
+        reward_probe().record("money", &mut reward_reasons);
+        assert!(reward_reasons[0].contains("FindConVar"));
+        assert!(reward_reasons[0].contains("GetConVarValue"));
+        assert!(reward_reasons[0].contains("mp_maxmoney"));
+    }
+
+    #[test]
+    fn effective_cash_limit_accepts_integer_cvar_renderings_only() {
+        assert_eq!(parse_limit("16000"), Ok(16000));
+        assert_eq!(parse_limit("65535.0"), Ok(65535));
+        assert!(parse_limit("-1").is_err());
+        assert!(parse_limit("12.5").is_err());
+        assert!(parse_limit("nan").is_err());
+    }
 }

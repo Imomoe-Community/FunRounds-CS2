@@ -5,6 +5,7 @@ use crate::PlayerTask;
 use serde::Deserialize;
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(default, deny_unknown_fields)]
 pub struct DeathExplosion {
     pub t: u8,
@@ -90,5 +91,52 @@ impl SuicideSequence {
         }
         self.exploded = true;
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Capabilities, PlayerTracker, RoundController};
+
+    fn task() -> PlayerTask {
+        let round = RoundController::new(None, Capabilities::default()).unwrap().generation();
+        let mut players = PlayerTracker::default();
+        players.connect(0);
+        PlayerTask {
+            player: players.spawn(0, 1, 0x4001).unwrap(),
+            round,
+        }
+    }
+
+    #[test]
+    fn blast_damage_matches_the_full_radius_and_pi_falloff_boundaries() {
+        assert_eq!(suicide_blast_damage(100, 400.0), 1000.0);
+        assert!((suicide_blast_damage(100, 400.001) - (1000.0 - 0.001 * PI)).abs() < 0.001);
+        assert_eq!(suicide_blast_damage(100, 400.0 + 1000.0 / PI), 0.0);
+        assert!(suicide_blast_damage(100, 400.0 + 999.0 / PI) > 0.0);
+        assert_eq!(suicide_blast_damage(0, 0.0), 0.0);
+        assert_eq!(suicide_blast_damage(100, f32::NAN), 0.0);
+    }
+
+    #[test]
+    fn chain_is_next_tick_and_each_player_task_explodes_once() {
+        let mut sequence = SuicideSequence::begin(task(), 100.0, 10).unwrap();
+        assert!(!sequence.take_due(10, 99.0));
+        assert!(sequence.chain_next_tick(10));
+        assert!(sequence.triggered());
+        assert!(!sequence.take_due(10, 100.0));
+        assert!(sequence.take_due(11, 100.0));
+        assert!(sequence.exploded());
+        assert!(!sequence.chain_next_tick(11));
+        assert!(!sequence.take_due(12, 200.0));
+    }
+
+    #[test]
+    fn terrorist_countdown_is_time_gated() {
+        let mut sequence = SuicideSequence::begin(task(), 15.0, 10).unwrap();
+        assert!(!sequence.take_due(10, 14.99));
+        assert!(sequence.take_due(10, 15.0));
+        assert!(!sequence.take_due(11, 20.0));
     }
 }

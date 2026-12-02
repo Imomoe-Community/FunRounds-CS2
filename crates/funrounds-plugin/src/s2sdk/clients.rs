@@ -306,20 +306,6 @@ pub type _RespawnClient = unsafe extern "C" fn(i32);
 #[unsafe(no_mangle)]
 pub static mut __s2sdk_RespawnClient: Option<_RespawnClient> = None;
 
-/// Forces a full engine respawn for a player, including when the current pawn is alive. Supported in CS2.
-///
-/// # Arguments
-/// * `playerSlot` - (int32): The index of the player's slot to respawn.
-#[track_caller]
-#[allow(dead_code, non_snake_case)]
-pub fn ForceRespawnClient(playerSlot: i32) {
-    unsafe { __s2sdk_ForceRespawnClient.expect("ForceRespawnClient function was not found")(playerSlot) }
-}
-pub type _ForceRespawnClient = unsafe extern "C" fn(i32);
-#[allow(dead_code, non_upper_case_globals)]
-#[unsafe(no_mangle)]
-pub static mut __s2sdk_ForceRespawnClient: Option<_ForceRespawnClient> = None;
-
 /// Returns the client's speed value.
 ///
 /// # Arguments
@@ -568,6 +554,23 @@ pub type _GetClientSteamID64 = unsafe extern "C" fn(i32) -> u64;
 #[unsafe(no_mangle)]
 pub static mut __s2sdk_GetClientSteamID64: Option<_GetClientSteamID64> = None;
 
+/// Returns the client's name.
+///
+/// # Arguments
+/// * `playerSlot` - (int32): The index of the player's slot.
+///
+/// # Returns - (string):
+/// The client's name.
+#[track_caller]
+#[allow(dead_code, non_snake_case)]
+pub fn GetClientName(playerSlot: i32) -> Str {
+    unsafe { __s2sdk_GetClientName.expect("GetClientName function was not found")(playerSlot) }
+}
+pub type _GetClientName = unsafe extern "C" fn(i32) -> Str;
+#[allow(dead_code, non_upper_case_globals)]
+#[unsafe(no_mangle)]
+pub static mut __s2sdk_GetClientName: Option<_GetClientName> = None;
+
 /// Retrieves a client's language as an ISO code. Unlike GetClientLanguage, which returns the raw cl_language value ("english", "schinese"), this returns the code translation files are keyed by ("en", "zh-CN"). Empty until the client answers the cl_language query, and always empty for bots. Reliably available starting from OnClientAuthenticated and OnClientPutInServer.
 ///
 /// # Arguments
@@ -618,6 +621,21 @@ pub type _GetClientDeaths = unsafe extern "C" fn(i32) -> i32;
 #[allow(dead_code, non_upper_case_globals)]
 #[unsafe(no_mangle)]
 pub static mut __s2sdk_GetClientDeaths: Option<_GetClientDeaths> = None;
+
+/// Switches the player's team.
+///
+/// # Arguments
+/// * `playerSlot` - (int32): The index of the player's slot.
+/// * `team` - (int32): The team index to switch the client to.
+#[track_caller]
+#[allow(dead_code, non_snake_case)]
+pub fn SwitchClientTeam(playerSlot: i32, team: CSTeam) {
+    unsafe { __s2sdk_SwitchClientTeam.expect("SwitchClientTeam function was not found")(playerSlot, team) }
+}
+pub type _SwitchClientTeam = unsafe extern "C" fn(i32, CSTeam);
+#[allow(dead_code, non_upper_case_globals)]
+#[unsafe(no_mangle)]
+pub static mut __s2sdk_SwitchClientTeam: Option<_SwitchClientTeam> = None;
 
 /// Changes the player's team.
 ///

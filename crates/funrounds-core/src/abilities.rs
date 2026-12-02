@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 use crate::AttributeValue;
-use crate::GrenadeKind;
+use crate::{GrenadeKind, GrenadeSet};
 use serde::Deserialize;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -118,9 +118,6 @@ impl ProximityFuseSettings {
         if self.grenades.is_empty() {
             return Err("proximity_fuse grenades must contain at least one supported grenade type");
         }
-        if self.grenades.contains(&GrenadeKind::Decoy) {
-            return Err("proximity_fuse does not support decoy grenades");
-        }
         Ok(())
     }
 }
@@ -152,16 +149,18 @@ impl GrappleSettings {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct HeGuidanceSettings {
+pub struct GrenadeGuidanceSettings {
+    pub grenades: GrenadeSet,
     pub range: f32,
     pub turn_rate_degrees_per_second: f32,
     pub max_speed: f32,
     pub max_guidance_seconds: f32,
 }
 
-impl Default for HeGuidanceSettings {
+impl Default for GrenadeGuidanceSettings {
     fn default() -> Self {
         Self {
+            grenades: GrenadeSet::HE,
             range: 2400.0,
             turn_rate_degrees_per_second: 120.0,
             max_speed: 1200.0,
@@ -170,14 +169,14 @@ impl Default for HeGuidanceSettings {
     }
 }
 
-impl HeGuidanceSettings {
+impl GrenadeGuidanceSettings {
     pub fn validate(self) -> Result<(), &'static str> {
         if !finite_positive(self.range)
             || !finite_positive(self.turn_rate_degrees_per_second)
             || !finite_positive(self.max_speed)
             || !finite_positive(self.max_guidance_seconds)
         {
-            return Err("he_guidance range, turn_rate_degrees_per_second, max_speed and max_guidance_seconds must be positive and finite");
+            return Err("grenade_guidance range, turn_rate_degrees_per_second, max_speed and max_guidance_seconds must be positive and finite");
         }
         Ok(())
     }
@@ -211,7 +210,7 @@ pub fn turn_projectile_velocity(
     current_velocity: [f32; 3],
     target_direction: [f32; 3],
     delta_seconds: f32,
-    settings: HeGuidanceSettings,
+    settings: GrenadeGuidanceSettings,
 ) -> Option<[f32; 3]> {
     settings.validate().ok()?;
     if current_velocity.iter().chain(target_direction.iter()).any(|value| !value.is_finite()) || !delta_seconds.is_finite() {
@@ -506,23 +505,46 @@ impl LongFlashSettings {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BigHeadSettings {
+    pub chance: f32,
     pub min_scale: f32,
     pub max_scale: f32,
+    pub target: BigHeadTarget,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum BigHeadTarget {
+    All {},
+    Solo {
+        #[cfg_attr(feature = "schema", schemars(transform = crate::config::positive))]
+        scale: f32,
+    },
 }
 
 impl Default for BigHeadSettings {
     fn default() -> Self {
         Self {
+            chance: 1.0,
             min_scale: 0.5,
             max_scale: 2.0,
+            target: BigHeadTarget::All {},
         }
     }
 }
 
 impl BigHeadSettings {
     pub fn validate(self) -> Result<(), &'static str> {
+        if !(0.0..=1.0).contains(&self.chance) {
+            return Err("big_head chance must be between 0 and 1");
+        }
         if !finite_positive(self.min_scale) || !finite_positive(self.max_scale) || self.min_scale > self.max_scale {
             return Err("big_head needs positive finite scales with min_scale <= max_scale");
+        }
+        if let BigHeadTarget::Solo { scale } = self.target
+            && !finite_positive(scale)
+        {
+            return Err("big_head solo target needs a positive finite scale");
         }
         Ok(())
     }
@@ -546,8 +568,8 @@ pub fn healing_target(base_health: i32, current_health: i32, amount: i32, cap_ba
     if !cap.is_finite() {
         return None;
     }
-    let cap = cap.min(f64::from(i32::MAX)) as i32;
-    let healed = current_health.saturating_add(amount).min(cap);
+    let cap = cap.min(f64::from(crate::MAX_SETTLED_HEALTH)) as i32;
+    let healed = crate::capped_growth(current_health, i64::from(current_health) + i64::from(amount), cap);
     (healed > current_health).then_some(healed)
 }
 
@@ -583,10 +605,11 @@ pub fn extended_flash_deadline(
 }
 
 macro_rules! settings_input {
-    ($name:ident, $settings:ident, { $($field:ident : $kind:ty),+ $(,)? }) => {
+    ($name:ident, $settings:ident, { $($(#[$meta:meta])* $field:ident : $kind:ty),+ $(,)? }) => {
         #[derive(Clone, Debug, Default, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
         #[serde(default, deny_unknown_fields)]
-        pub(super) struct $name { $(pub(super) $field: Option<$kind>,)+ }
+        pub(super) struct $name { $($(#[$meta])* pub(super) $field: Option<$kind>,)+ }
 
         impl $name {
             pub(super) fn resolve(self, base: Option<$settings>) -> $settings {
@@ -598,11 +621,20 @@ macro_rules! settings_input {
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(default, deny_unknown_fields)]
 pub(super) struct RegenerationInput {
+    #[serde(default, deserialize_with = "crate::config::present")]
+    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
     pub(super) delay_seconds: Option<f32>,
+    #[serde(default, deserialize_with = "crate::config::present")]
+    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
     pub(super) interval_seconds: Option<f32>,
+    #[serde(default, deserialize_with = "crate::config::present")]
+    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
     pub(super) heal: Option<i32>,
+    #[serde(default, deserialize_with = "crate::config::present")]
+    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
     pub(super) heal_percent: Option<f32>,
 }
 
@@ -619,11 +651,20 @@ impl RegenerationInput {
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(default, deny_unknown_fields)]
 pub(super) struct ChickenAuraInput {
+    #[serde(default, deserialize_with = "crate::config::present")]
+    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
     pub(super) radius: Option<f32>,
+    #[serde(default, deserialize_with = "crate::config::present")]
+    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
     pub(super) interval_seconds: Option<f32>,
+    #[serde(default, deserialize_with = "crate::config::present")]
+    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
     pub(super) heal: Option<i32>,
+    #[serde(default, deserialize_with = "crate::config::present")]
+    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
     pub(super) heal_percent: Option<f32>,
 }
 
@@ -649,6 +690,7 @@ fn resolve_healing_amount(heal: Option<i32>, heal_percent: Option<f32>, inherite
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub(super) enum FriendlyFireHealKindInput {
     Fixed,
@@ -656,10 +698,17 @@ pub(super) enum FriendlyFireHealKindInput {
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(default, deny_unknown_fields)]
 pub(super) struct FriendlyFireHealInput {
+    #[serde(default, deserialize_with = "crate::config::present")]
+    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
     pub(super) kind: Option<FriendlyFireHealKindInput>,
+    #[serde(default, deserialize_with = "crate::config::present")]
+    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
     pub(super) amount: Option<u16>,
+    #[serde(default, deserialize_with = "crate::config::present")]
+    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
     pub(super) ratio: Option<f32>,
 }
 
@@ -717,8 +766,11 @@ settings_input!(ExplosiveBulletsInput, ExplosiveBulletsSettings, {
 });
 
 #[derive(Clone, Debug, Default, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(default, deny_unknown_fields)]
 pub(super) struct HeGrenadeImpulseInput {
+    #[serde(default, deserialize_with = "crate::config::present")]
+    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
     pub(super) impulse: Option<f32>,
 }
 
@@ -732,10 +784,17 @@ impl HeGrenadeImpulseInput {
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(default, deny_unknown_fields)]
 pub(super) struct ProximityFuseInput {
+    #[serde(default, deserialize_with = "crate::config::present")]
+    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
     pub(super) radius: Option<f32>,
+    #[serde(default, deserialize_with = "crate::config::present")]
+    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
     pub(super) delay_seconds: Option<f32>,
+    #[serde(default, deserialize_with = "crate::config::present")]
+    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
     pub(super) grenades: Option<Vec<String>>,
 }
 
@@ -760,10 +819,17 @@ impl ProximityFuseInput {
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(default, deny_unknown_fields)]
 pub(super) struct GrappleInput {
+    #[serde(default, deserialize_with = "crate::config::present")]
+    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
     pub(super) max_distance: Option<f32>,
+    #[serde(default, deserialize_with = "crate::config::present")]
+    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
     pub(super) max_speed: Option<f32>,
+    #[serde(default, deserialize_with = "crate::config::present")]
+    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
     pub(super) pull_gain: Option<f32>,
 }
 
@@ -779,18 +845,31 @@ impl GrappleInput {
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(default, deny_unknown_fields)]
-pub(super) struct HeGuidanceInput {
+pub(super) struct GrenadeGuidanceInput {
+    #[serde(default, deserialize_with = "crate::config::present")]
+    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
+    pub(super) grenades: Option<GrenadeSet>,
+    #[serde(default, deserialize_with = "crate::config::present")]
+    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
     pub(super) range: Option<f32>,
+    #[serde(default, deserialize_with = "crate::config::present")]
+    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
     pub(super) turn_rate_degrees_per_second: Option<f32>,
+    #[serde(default, deserialize_with = "crate::config::present")]
+    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
     pub(super) max_speed: Option<f32>,
+    #[serde(default, deserialize_with = "crate::config::present")]
+    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
     pub(super) max_guidance_seconds: Option<f32>,
 }
 
-impl HeGuidanceInput {
-    pub(super) fn resolve(self, base: Option<HeGuidanceSettings>) -> HeGuidanceSettings {
+impl GrenadeGuidanceInput {
+    pub(super) fn resolve(self, base: Option<GrenadeGuidanceSettings>) -> GrenadeGuidanceSettings {
         let base = base.unwrap_or_default();
-        HeGuidanceSettings {
+        GrenadeGuidanceSettings {
+            grenades: self.grenades.unwrap_or(base.grenades),
             range: self.range.unwrap_or(base.range),
             turn_rate_degrees_per_second: self.turn_rate_degrees_per_second.unwrap_or(base.turn_rate_degrees_per_second),
             max_speed: self.max_speed.unwrap_or(base.max_speed),
@@ -825,6 +904,102 @@ settings_input!(LongFlashInput, LongFlashSettings, {
     duration_cap_seconds: f32,
 });
 settings_input!(BigHeadInput, BigHeadSettings, {
+    /// One shared draw per competitive round. Warmup ignores this field.
+    #[serde(default, deserialize_with = "crate::config::present")]
+    #[cfg_attr(feature = "schema", schemars(range(min = 0.0, max = 1.0), transform = crate::config::non_null))]
+    chance: f32,
     min_scale: f32,
     max_scale: f32,
+    /// Apply K/D scaling to everyone, or choose one player with a fixed scale.
+    #[serde(default, deserialize_with = "crate::config::present")]
+    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
+    target: BigHeadTarget,
 });
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn healing_uses_the_spawn_health_cap_without_reducing_existing_overheal() {
+        assert_eq!(healing_target(100, 98, 5, 1.0), Some(100));
+        assert_eq!(healing_target(100, 100, 2, 1.5), Some(102));
+        assert_eq!(healing_target(100, 175, 5, 1.0), None);
+        assert_eq!(healing_target(100, 100, 5, f32::MAX), Some(105));
+        assert_eq!(healing_target(100, 100, 5, f32::NAN), None);
+    }
+
+    #[test]
+    fn percentage_healing_uses_spawn_health_and_rounds_down_to_whole_hp() {
+        assert_eq!(HealingAmount::Percent(10.0).amount(101), Some(10));
+        assert_eq!(HealingAmount::Percent(5.0).amount(35), Some(1));
+        assert_eq!(HealingAmount::Percent(0.5).amount(100), None);
+        assert_eq!(HealingAmount::Percent(10.0).amount(0), None);
+    }
+
+    #[test]
+    fn friendly_fire_heal_sums_as_a_ratio_then_floors_and_saturates() {
+        let settings = FriendlyFireHealSettings {
+            kind: FriendlyFireHealKind::DamageRatio { ratio: 0.25 },
+        };
+        assert_eq!(settings.healing(13.99), 3);
+        assert_eq!(settings.healing(0.0), 0);
+        assert_eq!(settings.healing(f64::NAN), 0);
+        assert_eq!(settings.healing(f64::MAX), i32::MAX);
+        assert_eq!(FriendlyFireHealSettings::default().healing(0.0), 10);
+    }
+
+    #[test]
+    fn big_head_uses_kills_and_deaths_and_clamps_the_ratio() {
+        assert_eq!(big_head_scale(0, 0, 0.5, 2.0), 1.0);
+        assert_eq!(big_head_scale(5, 1, 0.5, 2.0), 2.0);
+        assert_eq!(big_head_scale(0, 9, 0.5, 2.0), 0.5);
+    }
+
+    #[test]
+    fn long_flash_caps_only_the_new_extension_and_preserves_later_deadlines() {
+        assert_eq!(extended_flash_deadline(10.0, 20.0, 20.0, 3.0, 12.0), Some(22.0));
+        assert_eq!(extended_flash_deadline(10.0, 24.0, 14.0, 3.0, 12.0), Some(24.0));
+        assert_eq!(extended_flash_deadline(10.0, 14.0, 30.0, 3.0, 12.0), Some(30.0));
+        assert_eq!(extended_flash_deadline(10.0, 9.0, 9.0, 3.0, 12.0), None);
+    }
+
+    #[test]
+    fn wall_hang_requires_a_nearby_horizontal_world_contact() {
+        assert!(wall_hang_contact_eligible(true, true, true, true, false, 0.75, 0.25));
+        for (walk, airborne, jump, world, solid, gap, normal_z) in [
+            (false, true, true, true, false, 0.1, 0.0),
+            (true, false, true, true, false, 0.1, 0.0),
+            (true, true, false, true, false, 0.1, 0.0),
+            (true, true, true, false, false, 0.1, 0.0),
+            (true, true, true, true, true, 0.1, 0.0),
+            (true, true, true, true, false, 0.751, 0.0),
+            (true, true, true, true, false, f32::NAN, 0.0),
+            (true, true, true, true, false, 0.1, 0.251),
+            (true, true, true, true, false, 0.1, f32::NAN),
+        ] {
+            assert!(!wall_hang_contact_eligible(walk, airborne, jump, world, solid, gap, normal_z));
+        }
+    }
+
+    #[test]
+    fn grenade_guidance_turns_by_game_time_without_accelerating_and_respects_speed_cap() {
+        let settings = GrenadeGuidanceSettings {
+            turn_rate_degrees_per_second: 90.0,
+            max_speed: 100.0,
+            ..GrenadeGuidanceSettings::default()
+        };
+        let velocity = turn_projectile_velocity([80.0, 0.0, 0.0], [0.0, 5.0, 0.0], 0.5, settings).unwrap();
+        assert!((length(velocity) - 80.0).abs() < 0.001);
+        assert!((velocity[0] - 80.0 * degrees_to_radians(45.0).cos()).abs() < 0.001);
+        assert!((velocity[1] - 80.0 * degrees_to_radians(45.0).sin()).abs() < 0.001);
+
+        let unchanged = turn_projectile_velocity([80.0, 0.0, 0.0], [0.0, 1.0, 0.0], 0.0, settings).unwrap();
+        assert_eq!(unchanged, [80.0, 0.0, 0.0]);
+        let capped = turn_projectile_velocity([200.0, 0.0, 0.0], [0.0, 1.0, 0.0], -1.0, settings).unwrap();
+        assert_eq!(capped, [100.0, 0.0, 0.0]);
+        assert_eq!(turn_projectile_velocity([0.0; 3], [0.0, 1.0, 0.0], 1.0, settings), Some([0.0; 3]));
+        assert!(turn_projectile_velocity([1.0, 0.0, 0.0], [0.0; 3], 1.0, settings).is_none());
+        assert!(turn_projectile_velocity([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], f32::NAN, settings).is_none());
+    }
+}

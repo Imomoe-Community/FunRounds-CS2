@@ -17,9 +17,9 @@ SPEC.loader.exec_module(ci)
 class CITests(unittest.TestCase):
     def test_business_files_do_not_embed_machine_specific_paths(self):
         pattern = re.compile(r"(?<!\w)[A-Za-z]:[/\\]|/(?:home|Users)/[^/\s]+/")
-        for directory in ("crates", "native", "config"):
+        for directory in ("crates", "bindings", "configs", "tests"):
             for path in (ci.ROOT / directory).rglob("*"):
-                if path.is_file() and path.suffix in (".rs", ".cpp", ".hpp", ".asm", ".toml", ".txt", ".pplugin", ".jsonc"):
+                if path.is_file() and path.suffix in (".rs", ".cpp", ".hpp", ".asm", ".toml", ".txt", ".pplugin", ".json", ".jsonc"):
                     self.assertIsNone(pattern.search(path.read_text("utf-8")), str(path.relative_to(ci.ROOT)))
 
     def setUp(self):
@@ -41,16 +41,16 @@ class CITests(unittest.TestCase):
             for name in ("funrounds-core", "funrounds-plugin")
         ))
         self.write("crates/funrounds-core/src/lib.rs", f'pub const VERSION: &str = "{version}";\n')
-        main = {"version": version, "dependencies": [{"name": "s2sdk", "constraints": "=3.3.1"},
-                {"name": "funrounds_native", "constraints": f"={version}"}]}
-        native = {"version": version, "dependencies": [{"name": "s2sdk", "constraints": "=3.3.1"}]}
+        main = {"version": version, "dependencies": [{"name": "s2sdk", "constraints": "=3.5.2"},
+                {"name": "imomoe_native_base", "constraints": ">=0.5.1"}]}
         self.write("packaging/funrounds.pplugin", json.dumps(main))
-        self.write("native/funrounds-native/funrounds-native.pplugin", json.dumps(native))
-        self.write("bindings/s2sdk.pplugin", '{"version":"3.3.1","dependencies":[{"name":"configs","constraints":">=2.1.2"}]}')
-        self.write("native/funrounds-native/gamedata/funrounds-native.jsonc", '{}')
-        self.write("config/funrounds.example.toml", '# Generic example\n')
+        self.write("bindings/s2sdk.pplugin", '{"version":"3.5.2"}')
+        self.write("bindings/imomoe_native_base.pplugin", '{"version":"0.5.1"}')
+        self.write("configs/funrounds.example.jsonc", '{"modes": []}')
         for language in ("zh-CN", "en"):
-            self.write(f"config/i18n/{language}.toml", '[messages]\n"mode.example.name" = "Example"\n')
+            self.write(f"configs/i18n/{language}.jsonc", '{"messages":{"mode.example.name":"Example"}}')
+        for schema in ("funrounds", "i18n", "modes"):
+            self.write(f"configs/schemas/{schema}.schema.json", "{}")
         self.write("LICENSE", "License")
         self.write("licenses/dependency.txt", "Dependency notice")
 
@@ -60,14 +60,6 @@ class CITests(unittest.TestCase):
         for platform in ci.PLATFORMS:
             (output / f"funrounds-{version}-{platform}.zip").write_bytes(b"archive")
         return output
-
-    def sdk_fixture(self, platform, version="3.3.1"):
-        name = "plugify-plugin-s2sdk.dll" if platform == "windows-x64" else "libplugify-plugin-s2sdk.so"
-        self.write(f"native-output/s2sdk/bin/{name}", "patched SDK")
-        self.write("native-output/s2sdk/plugify-plugin-s2sdk.pplugin", json.dumps({"name": "s2sdk", "version": version}))
-        for name in ("gamedata.jsonc", "settings.jsonc", "translations.jsonc", "source.json"):
-            self.write(f"native-output/s2sdk/{name}", "{}")
-        self.write("native-output/s2sdk/licenses/S2SDK-GPL-3.0.txt", "SDK notice")
 
     def env(self):
         event = {"repository": {"default_branch": "main"}, "before": "a" * 40}
@@ -83,7 +75,7 @@ class CITests(unittest.TestCase):
         self.assertEqual(ci.metadata(self.root)["tag"], "v1.2.3-alpha.test")
 
     def test_metadata_rejects_stale_versions(self):
-        for path in ("Cargo.lock", "packaging/funrounds.pplugin", "native/funrounds-native/funrounds-native.pplugin",
+        for path in ("Cargo.lock", "packaging/funrounds.pplugin",
                      "crates/funrounds-core/src/lib.rs"):
             with self.subTest(path=path):
                 self.make_repo()
@@ -120,52 +112,45 @@ class CITests(unittest.TestCase):
         output.side_effect = [""]
         self.assertTrue(ci.version_changed({"before": before}, "1.2.3", self.root))
 
-    def test_package_contains_both_plugins_and_no_private_or_live_config(self):
-        for platform, (rust_name, rust_entry, native_name) in ci.PLATFORMS.items():
+    def test_package_contains_only_funrounds_and_its_public_resources(self):
+        for platform, (rust_name, rust_entry) in ci.PLATFORMS.items():
             with self.subTest(platform=platform):
                 self.write(f"target/release/{rust_name}", "binary")
-                native = self.root / "native-output"
-                self.sdk_fixture(platform)
-                self.write(f"native-output/bin/{native_name}", "native binary")
-                for path in ("funrounds-native.pplugin", "gamedata/funrounds-native.jsonc"):
-                    self.write(f"native-output/{path}", (self.root / "native/funrounds-native" / path).read_text("utf-8"))
-                self.write("config/fr_players.toml", "private preferences")
+                self.write("target/release/libplugify-plugin-s2sdk.so", "stale SDK binary")
+                self.write("target/release/imomoe-native-base.dll", "unrelated plugin")
+                self.write("configs/fr_players.jsonc", "private preferences")
+                self.write("configs/funrounds.jsonc", "private modes")
                 self.write("docs/private.txt", "not an artifact")
-                archive = ci.package(platform, native, self.root / "dist", self.root)
+                archive = ci.package(platform, self.root / "dist", self.root)
                 with zipfile.ZipFile(archive) as bundle:
                     names = bundle.namelist()
-                    self.assertIn(f"addons/plugify/envs/funrounds/bin/{rust_entry}", names)
-                    self.assertIn(f"addons/plugify/envs/funrounds_native/bin/{native_name}", names)
+                    self.assertEqual(
+                        [name for name in names if name.startswith("addons/plugify/envs/")],
+                        [f"addons/plugify/envs/funrounds/bin/{rust_entry}", "addons/plugify/envs/funrounds/funrounds.pplugin"],
+                    )
                     self.assertIn("licenses/dependency.txt", names)
-                    self.assertIn("licenses/s2sdk/S2SDK-GPL-3.0.txt", names)
-                    self.assertIn("addons/plugify/envs/s2sdk/plugify-plugin-s2sdk.pplugin", names)
-                    self.assertIn("addons/plugify/envs/s2sdk/source.json", names)
-                    self.assertIn("addons/plugify/envs/s2sdk/settings.jsonc", names)
-                    self.assertIn("addons/plugify/envs/s2sdk/gamedata.jsonc", names)
-                    self.assertIn("addons/plugify/envs/s2sdk/translations.jsonc", names)
-                    self.assertTrue(any(name.startswith("addons/plugify/envs/s2sdk/bin/") for name in names))
-                    self.assertIn("addons/plugify/configs/funrounds.example.toml", names)
+                    self.assertIn("addons/plugify/configs/funrounds/funrounds.example.jsonc", names)
+                    for schema in ("funrounds", "i18n", "modes"):
+                        self.assertIn(f"addons/plugify/configs/funrounds/schemas/{schema}.schema.json", names)
                     for language in ("zh-CN", "en"):
-                        self.assertIn(f"addons/plugify/configs/funrounds/i18n/{language}.toml", names)
-                    self.assertFalse(any("fr_players" in name or "private" in name or name.endswith("/funrounds.toml") for name in names))
+                        self.assertIn(f"addons/plugify/configs/funrounds/i18n/{language}.jsonc", names)
+                    self.assertFalse(any("fr_players" in name or "private" in name or name.endswith("/funrounds.jsonc") for name in names))
 
     def test_missing_binary_fails_before_creating_archive(self):
         with self.assertRaisesRegex(ValueError, "Missing or empty"):
-            ci.package("windows-x64", self.root / "native-output", self.root / "dist", self.root)
+            ci.package("windows-x64", self.root / "dist", self.root)
         self.assertFalse((self.root / "dist").exists())
 
-    def test_package_rejects_wrong_sdk_version_and_missing_resources(self):
+    def test_metadata_rejects_runtime_sdk_mismatch(self):
+        self.write("bindings/s2sdk.pplugin", '{"version":"3.0.0"}')
+        with self.assertRaisesRegex(ValueError, "S2SDK runtime dependency"):
+            ci.metadata(self.root)
+
+    def test_package_rejects_missing_config_resources(self):
         self.write("target/release/funrounds_plugin.dll", "binary")
-        self.write("native-output/bin/funrounds-native.dll", "native binary")
-        for path in ("funrounds-native.pplugin", "gamedata/funrounds-native.jsonc"):
-            self.write(f"native-output/{path}", (self.root / "native/funrounds-native" / path).read_text("utf-8"))
-        self.sdk_fixture("windows-x64", version="3.0.0")
-        with self.assertRaisesRegex(ValueError, "Bundled S2SDK"):
-            ci.package("windows-x64", self.root / "native-output", self.root / "dist", self.root)
-        self.sdk_fixture("windows-x64")
-        (self.root / "native-output/s2sdk/gamedata.jsonc").unlink()
+        (self.root / "configs/i18n/en.jsonc").unlink()
         with self.assertRaisesRegex(ValueError, "Missing or empty"):
-            ci.package("windows-x64", self.root / "native-output", self.root / "dist", self.root)
+            ci.package("windows-x64", self.root / "dist", self.root)
         self.assertFalse((self.root / "dist").exists())
 
     @patch.object(ci.subprocess, "check_output")
@@ -198,8 +183,10 @@ class CITests(unittest.TestCase):
         create, publish = [call.args[0] for call in run.call_args_list]
         self.assertIn("--draft", create)
         self.assertIn("b" * 40, create)
-        self.assertIn("Includes patched S2SDK", create[create.index("--notes") + 1])
-        self.assertIn("configs >=2.1.2", create[create.index("--notes") + 1])
+        notes = create[create.index("--notes") + 1]
+        self.assertIn("s2sdk =3.5.2", notes)
+        self.assertIn("imomoe_native_base >=0.5.1", notes)
+        self.assertIn(f"{ci.NATIVE_BASE_RELEASES}/tag/v0.5.1", notes)
         self.assertIn("--draft=false", publish)
         self.assertIn("--prerelease=false", publish)
 

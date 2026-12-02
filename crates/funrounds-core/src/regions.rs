@@ -62,26 +62,6 @@ impl TrampolineRegion {
     }
 }
 
-/// Returns the only regions supported by the first trampoline capability.
-pub fn fixed_trampoline_region(map: &str) -> Option<TrampolineRegion> {
-    let center = if map.eq_ignore_ascii_case("de_dust2") {
-        Position {
-            x: -1141.0,
-            y: -808.0,
-            z: 117.0,
-        }
-    } else if map.eq_ignore_ascii_case("de_nuke") {
-        Position {
-            x: 1105.0,
-            y: -950.0,
-            z: -767.97,
-        }
-    } else {
-        return None;
-    };
-    Some(TrampolineRegion { center })
-}
-
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TrampolineStep {
     pub rearmed: bool,
@@ -134,5 +114,83 @@ pub const fn medical_smoke_team(team: i32, teammates_are_enemies: bool) -> Optio
         Some(team)
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn identity(slot: i32, life: u64, pawn_handle: u32) -> PlayerIdentity {
+        let mut tracker = crate::PlayerTracker::default();
+        assert!(tracker.connect(slot));
+        tracker.spawn(slot, life, pawn_handle).unwrap()
+    }
+
+    #[test]
+    fn smoke_team_is_captured_only_for_supported_team_play() {
+        assert_eq!(medical_smoke_team(2, false), Some(2));
+        assert_eq!(medical_smoke_team(3, false), Some(3));
+        assert_eq!(medical_smoke_team(1, false), None);
+        assert_eq!(medical_smoke_team(2, true), None);
+    }
+
+    #[test]
+    fn smoke_radius_is_a_finite_three_dimensional_sphere() {
+        let center = Position { x: 0.0, y: 0.0, z: 0.0 };
+        assert!(Position { x: 160.0, y: 0.0, z: 0.0 }.within_sphere(center, MEDICAL_SMOKE_RADIUS));
+        assert!(!Position { x: 160.01, y: 0.0, z: 0.0 }.within_sphere(center, MEDICAL_SMOKE_RADIUS));
+        assert!(!Position { x: 0.0, y: 0.0, z: 160.01 }.within_sphere(center, MEDICAL_SMOKE_RADIUS));
+        assert!(!Position { x: f32::NAN, y: 0.0, z: 0.0 }.within_sphere(center, MEDICAL_SMOKE_RADIUS));
+    }
+
+    #[test]
+    fn trampoline_triggers_once_until_grounded_outside_the_hysteresis_band() {
+        let region = TrampolineRegion {
+            center: Position { x: 0.0, y: 0.0, z: 0.0 },
+        };
+        let player = identity(2, 1, 55);
+        let inside = region.center;
+        let outside = Position {
+            x: region.center.x + TRAMPOLINE_RADIUS + 20.0,
+            ..inside
+        };
+        let mut latch = TrampolineLatch::default();
+
+        assert_eq!(latch.observe(player, outside, true, region), TrampolineStep::default());
+        assert!(latch.observe(player, inside, true, region).triggered);
+        assert!(
+            !latch
+                .observe(
+                    player,
+                    Position {
+                        z: inside.z + 40.0,
+                        ..inside
+                    },
+                    false,
+                    region
+                )
+                .triggered
+        );
+        assert!(!latch.observe(player, inside, true, region).triggered);
+        assert!(!latch.observe(player, outside, false, region).rearmed);
+        assert!(latch.observe(player, outside, true, region).rearmed);
+        assert!(latch.observe(player, inside, true, region).triggered);
+        let takeover = identity(5, 1, 55);
+        assert!(latch.rebind(takeover));
+        assert!(!latch.observe(takeover, outside, false, region).rearmed);
+        assert!(!latch.observe(takeover, inside, true, region).triggered);
+        assert!(latch.observe(takeover, outside, true, region).rearmed);
+        assert!(latch.observe(takeover, inside, true, region).triggered);
+    }
+
+    #[test]
+    fn new_life_inside_region_does_not_inherit_old_bounce_latch() {
+        let region = TrampolineRegion {
+            center: Position { x: 0.0, y: 0.0, z: 0.0 },
+        };
+        let mut latch = TrampolineLatch::default();
+        assert!(!latch.observe(identity(2, 1, 55), region.center, true, region).triggered);
+        assert!(!latch.observe(identity(2, 2, 56), region.center, true, region).triggered);
     }
 }

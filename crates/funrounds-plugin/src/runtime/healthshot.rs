@@ -1,14 +1,14 @@
 // Copyright (C) 2026 Mai Ooizumi
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-use super::{EngineAction, Runtime, active_combat_phase, log};
-use crate::{execute_valid_action, fault, process_healthshot_purchase};
+use super::{EngineAction, Runtime, active_combat_phase};
 use crate::{
     fault::{Fault, Mechanism},
     game::LivePlayer,
     parameters::Parameters,
     s2sdk,
 };
+use crate::{inspect_valid_action, process_healthshot_purchase};
 use funrounds_core::PlayerTask;
 use std::collections::HashMap;
 
@@ -79,13 +79,18 @@ impl Runtime {
 
     pub(crate) fn healthshot_hook_failure(&mut self, reason: impl Into<String>) {
         self.healthshot.hooks_ready = false;
-        self.healthshot.faulted = true;
         let reason = reason.into();
-        self.faults.exclude(Mechanism::Healthshot, reason.clone());
-        // Healthshot is an optional global service, not a round-selection requirement.
-        // Do not clear an unrelated active round when lazy registration fails.
         self.capability_reasons.push(format!("healthshot:[{reason}]"));
-        log(&format!("healthshot capability disabled: {reason}"));
+        self.disable_healthshot(reason);
+    }
+
+    fn disable_healthshot(&mut self, reason: String) {
+        self.healthshot.faulted = true;
+        // Healthshot is not a round-selection dependency.
+        if self.faults.exclude(Mechanism::Healthshot, reason.clone()) {
+            self.publish_capabilities();
+            crate::logging::emit!(Error, "healthshot", "event=capability_unavailable capability=healthshot reason={reason}");
+        }
     }
 
     pub(super) fn healthshot_active(&self) -> bool {
@@ -171,20 +176,22 @@ impl Runtime {
     }
 
     pub(super) fn request_healthshot(&mut self, slot: i32) -> Result<String, String> {
+        let Some(player) = LivePlayer::resolve(slot) else {
+            return Ok(String::new());
+        };
         if !self.healthshot_active() || !self.healthshot.override_active || !active_combat_phase(self.controller.phase()) {
             return Err(self.text(slot, "healthshot.unavailable", &[]));
         }
-        let player = LivePlayer::resolve(slot).ok_or(self.text(slot, "player.alive_required", &[]))?;
         if !matches!(s2sdk::GetClientTeam(slot) as i32, 2 | 3) {
             return Err(self.text(slot, "healthshot.team_required", &[]));
+        }
+        if self.healthshot.purchases.contains_key(&slot) {
+            return Ok(String::new());
         }
         if Self::owns_healthshot(player) {
             return Err(self.text(slot, "healthshot.already_owned", &[]));
         }
         let task = self.combat_task(player).ok_or(self.text(slot, "player.life_pending", &[]))?;
-        if self.healthshot.purchases.contains_key(&slot) {
-            return Err(self.text(slot, "healthshot.pending", &[]));
-        }
         let price = self
             .controller
             .config()
@@ -194,7 +201,7 @@ impl Runtime {
         self.healthshot.purchases.insert(slot, task);
         self.engine_actions
             .push(EngineAction::Healthshot(Action::Purchase { task, player, price }));
-        Ok(self.text(slot, "healthshot.request", &[("price", &price.to_string())]))
+        Ok(String::new())
     }
 
     pub(super) fn owns_healthshot(player: LivePlayer) -> bool {
@@ -220,11 +227,18 @@ impl Runtime {
 
     pub(super) fn update_healthshot(&mut self) {
         if let Err(error) = self.sync_healthshot_override() {
-            self.healthshot.faulted = true;
-            let message = error.to_string();
-            // Healthshot is not a round-selection dependency; leave the active round intact.
-            self.faults.exclude(Mechanism::Healthshot, message.clone());
-            log(&format!("healthshot capability disabled: {message}"));
+            self.disable_healthshot(error.to_string());
+        }
+    }
+}
+
+#[cfg(test)]
+impl State {
+    pub(super) fn active_fixture() -> Self {
+        Self {
+            hooks_ready: true,
+            override_active: true,
+            ..Self::default()
         }
     }
 }
@@ -279,21 +293,88 @@ pub(crate) fn execute(action: Action) -> Result<(), Box<dyn std::error::Error>> 
                 base_health,
                 config,
             });
-            execute_valid_action(action, || {
-                let current = s2sdk::GetClientHealth(task.player.slot);
-                if let funrounds_core::HealthshotOutcome::Applied { health, .. } = funrounds_core::use_healthshot(config, current, base_health) {
-                    s2sdk::SetClientHealth(task.player.slot, health);
-                    if s2sdk::GetClientHealth(task.player.slot) != health {
-                        return Err(fault::Fault::mechanism(
-                            fault::Mechanism::Healthshot,
-                            format!("healthshot health write failed for slot {}", task.player.slot),
-                        ));
-                    }
-                }
-                Ok(())
-            })?;
+            if inspect_valid_action(&action, |_| ())?.is_none() {
+                return Ok(());
+            }
+            let slot = player.slot;
+            let current = s2sdk::GetClientHealth(slot);
+            if let funrounds_core::HealthshotOutcome::Applied { health, .. } = funrounds_core::use_healthshot(config, current, base_health) {
+                s2sdk::SetClientHealth(slot, health);
+            }
         }
         Action::Purchase { task, player, price } => process_healthshot_purchase(task, player, price),
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn override_settlement_tracks_active_lease_and_pending_restore() {
+        assert!(override_settled(true, true, false));
+        assert!(!override_settled(true, false, true));
+        assert!(!override_settled(false, true, false));
+        assert!(!override_settled(false, false, false));
+        assert!(override_settled(false, false, true));
+    }
+
+    #[test]
+    fn purchase_cancellation_and_completion_preserve_other_lives() {
+        let mut players = funrounds_core::PlayerTracker::default();
+        let round = funrounds_core::RoundController::new(None, funrounds_core::Capabilities::default())
+            .unwrap()
+            .generation();
+        players.connect(2);
+        players.connect(3);
+        let first = PlayerTask {
+            round,
+            player: players.spawn(2, 1, 200).unwrap(),
+        };
+        let other = PlayerTask {
+            round,
+            player: players.spawn(3, 1, 300).unwrap(),
+        };
+        let next = PlayerTask {
+            round,
+            player: players.spawn(2, 2, 201).unwrap(),
+        };
+        let purchase = |task: PlayerTask| {
+            EngineAction::Healthshot(Action::Purchase {
+                task,
+                player: LivePlayer {
+                    slot: task.player.slot,
+                    controller_handle: task.player.slot + 100,
+                    pawn_handle: task.player.pawn_handle as i32,
+                },
+                price: 500,
+            })
+        };
+        let mut state = State::active_fixture();
+        state.purchases.insert(first.player.slot, first);
+        state.purchases.insert(other.player.slot, other);
+        let mut actions = vec![
+            purchase(first),
+            purchase(other),
+            EngineAction::Chicken(crate::runtime::chickens::Action::Remove(500)),
+        ];
+
+        state.cancel_purchase(first.player.slot, &mut actions);
+        assert_eq!(state.purchases.get(&first.player.slot), None);
+        assert_eq!(state.purchases.get(&other.player.slot), Some(&other));
+        assert!(
+            matches!(actions.as_slice(), [EngineAction::Healthshot(Action::Purchase { task, .. }), EngineAction::Chicken(crate::runtime::chickens::Action::Remove(500))] if *task == other)
+        );
+
+        state.purchases.insert(next.player.slot, next);
+        state.finish_purchase(first);
+        assert_eq!(state.purchases.get(&next.player.slot), Some(&next));
+        state.finish_purchase(next);
+        assert_eq!(state.purchases.get(&next.player.slot), None);
+
+        state.clear_round();
+        assert!(state.purchases.is_empty());
+        assert!(state.settled(true));
+    }
 }

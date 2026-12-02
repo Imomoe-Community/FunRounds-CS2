@@ -20,6 +20,10 @@ pub type EventCallback = unsafe extern "C" fn(&Str, usize, bool) -> ResultType;
 #[allow(unused)]
 pub type UserMessageCallback = unsafe extern "C" fn(usize) -> ResultType;
 
+/// When entities are transmitted to another entities.
+#[allow(unused)]
+pub type OnServerCheckTransmitCallback = unsafe extern "C" fn(&Arr<usize>);
+
 /// Called before server activation to build game session manifest.
 #[allow(unused)]
 pub type OnBuildGameSessionManifestCallback = unsafe extern "C" fn();

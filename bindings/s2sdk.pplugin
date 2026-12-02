@@ -1,6 +1,6 @@
 {
   "$schema": "https://raw.githubusercontent.com/untrustedmodders/plugify/refs/heads/main/schemas/plugin.schema.json",
-  "version": "3.3.1",
+  "version": "3.5.2",
   "name": "s2sdk",
   "description": "Provides functionality for other plugins from Source 2 engine",
   "author": "untrustedmodders",
@@ -485,6 +485,30 @@
       }
     },
     {
+      "name": "ReadFileVPK",
+      "group": "Filesystem",
+      "description": "Reads a file and returns its contents as a string.",
+      "funcName": "ReadFileVPK",
+      "paramTypes": [
+        {
+          "name": "localFileName",
+          "type": "string",
+          "ref": false,
+          "description": "The relative path of the file to read."
+        },
+        {
+          "name": "pathId",
+          "type": "string",
+          "ref": false,
+          "description": "The filesystem search path ID (e.g., \"GAME\"). If empty, uses \"GAME\"."
+        }
+      ],
+      "retType": {
+        "type": "string",
+        "description": "The file contents, or an empty string on failure."
+      }
+    },
+    {
       "name": "Precache",
       "group": "Engine",
       "description": "Precaches a given file.",
@@ -769,6 +793,36 @@
       }
     },
     {
+      "name": "GetEntSchemaArraySize2",
+      "group": "Schema",
+      "description": "Retrieves the count of values that an entity schema's array can store.",
+      "funcName": "GetEntSchemaArraySize2",
+      "paramTypes": [
+        {
+          "name": "entity",
+          "type": "ptr64",
+          "ref": false,
+          "description": "Pointer to the instance of the class where the value is to be set."
+        },
+        {
+          "name": "className",
+          "type": "string",
+          "ref": false,
+          "description": "The name of the class."
+        },
+        {
+          "name": "memberName",
+          "type": "string",
+          "ref": false,
+          "description": "The name of the schema member."
+        }
+      ],
+      "retType": {
+        "type": "int32",
+        "description": "Size of array (in elements) or 0 if schema is not an array."
+      }
+    },
+    {
       "name": "GetEntSchema2",
       "group": "Schema",
       "description": "Retrieves an integer value from an entity's schema.",
@@ -864,24 +918,6 @@
         "type": "bool",
         "description": "Returns true if the callback was successfully removed, false otherwise."
       }
-    },
-    {
-      "paramTypes": [
-        {
-          "ref": false,
-          "description": "Command name.",
-          "type": "string",
-          "name": "name"
-        }
-      ],
-      "funcName": "HasConsoleCommandCallbacks",
-      "name": "HasConsoleCommandCallbacks",
-      "retType": {
-        "description": "Whether the engine command has callbacks registered.",
-        "type": "bool"
-      },
-      "group": "Commands",
-      "description": "Local compatibility bridge: checks live callbacks, not retained command names."
     },
     {
       "name": "FindConVar",
@@ -1708,23 +1744,6 @@
       }
     },
     {
-      "name": "ForceRespawnClient",
-      "group": "Clients",
-      "description": "Forces a full engine respawn for a player, including when the current pawn is alive. Supported in CS2.",
-      "funcName": "ForceRespawnClient",
-      "paramTypes": [
-        {
-          "name": "playerSlot",
-          "type": "int32",
-          "ref": false,
-          "description": "The index of the player's slot to respawn."
-        }
-      ],
-      "retType": {
-        "type": "void"
-      }
-    },
-    {
       "name": "GetGameTime",
       "group": "Engine",
       "description": "Returns the game time based on the game tick.",
@@ -1821,6 +1840,35 @@
       ],
       "retType": {
         "type": "void"
+      }
+    },
+    {
+      "name": "GetWeaponVData",
+      "group": "Weapons",
+      "description": "Retrieves the weapon VData for a given weapon.",
+      "funcName": "GetWeaponVData",
+      "paramTypes": [
+        {
+          "name": "entityHandle",
+          "type": "int32",
+          "ref": false,
+          "description": "The handle of the entity from which to retrieve the weapon VData."
+        }
+      ],
+      "retType": {
+        "type": "ptr64",
+        "description": "A pointer to the `CCSWeaponBaseVData` if the entity handle is valid and represents a player weapon; otherwise, nullptr."
+      }
+    },
+    {
+      "name": "GetTickInterval",
+      "group": "Timers",
+      "description": "Returns the number of seconds in between game server ticks.",
+      "funcName": "GetTickInterval",
+      "paramTypes": [],
+      "retType": {
+        "type": "double",
+        "description": "The tick interval value."
       }
     },
     {
@@ -2329,6 +2377,30 @@
       }
     },
     {
+      "name": "FindEntityByName",
+      "group": "Entities",
+      "description": "Finds an entity by name with iteration.",
+      "funcName": "FindEntityByName",
+      "paramTypes": [
+        {
+          "name": "startFrom",
+          "type": "int32",
+          "ref": false,
+          "description": "The handle of the entity to start from, or INVALID_EHANDLE_INDEX to start fresh."
+        },
+        {
+          "name": "name",
+          "type": "string",
+          "ref": false,
+          "description": "The targetname to search for."
+        }
+      ],
+      "retType": {
+        "type": "int32",
+        "description": "The handle of the found entity, or INVALID_EHANDLE_INDEX if none found."
+      }
+    },
+    {
       "name": "CreateEntityByName",
       "group": "Entities",
       "description": "Creates an entity by string name but does not spawn it.",
@@ -2593,6 +2665,47 @@
       }
     },
     {
+      "name": "GetEntityAbsAngles",
+      "group": "Entities",
+      "description": "Retrieves the angular rotation of an entity.",
+      "funcName": "GetEntityAbsAngles",
+      "paramTypes": [
+        {
+          "name": "entityHandle",
+          "type": "int32",
+          "ref": false,
+          "description": "The handle of the entity whose angular rotation is to be retrieved."
+        }
+      ],
+      "retType": {
+        "type": "vec3",
+        "description": "A QAngle where the angular rotation will be stored."
+      }
+    },
+    {
+      "name": "SetEntityAbsAngles",
+      "group": "Entities",
+      "description": "Sets the angular rotation of an entity.",
+      "funcName": "SetEntityAbsAngles",
+      "paramTypes": [
+        {
+          "name": "entityHandle",
+          "type": "int32",
+          "ref": false,
+          "description": "The handle of the entity whose angular rotation is to be set."
+        },
+        {
+          "name": "angle",
+          "type": "vec3",
+          "ref": false,
+          "description": "The new angular rotation to set for the entity."
+        }
+      ],
+      "retType": {
+        "type": "void"
+      }
+    },
+    {
       "name": "GetEntityLocalOrigin",
       "group": "Entities",
       "description": "Retrieves the local origin of an entity.",
@@ -2695,6 +2808,24 @@
       ],
       "retType": {
         "type": "void"
+      }
+    },
+    {
+      "name": "GetEntityModel",
+      "group": "Entities",
+      "description": "Retrieves the model name of an entity.",
+      "funcName": "GetEntityModel",
+      "paramTypes": [
+        {
+          "name": "entityHandle",
+          "type": "int32",
+          "ref": false,
+          "description": "The handle of the entity whose model name is to be retrieved."
+        }
+      ],
+      "retType": {
+        "type": "string",
+        "description": "A string where the model name will be stored."
       }
     },
     {
@@ -3043,6 +3174,42 @@
       }
     },
     {
+      "name": "OnServerCheckTransmit_Register",
+      "group": "Listeners",
+      "description": "Register callback to event.",
+      "funcName": "OnServerCheckTransmit_Register",
+      "paramTypes": [
+        {
+          "name": "callback",
+          "type": "function",
+          "ref": false,
+          "description": "Function callback.",
+          "prototype": "OnServerCheckTransmitCallback"
+        }
+      ],
+      "retType": {
+        "type": "void"
+      }
+    },
+    {
+      "name": "OnServerCheckTransmit_Unregister",
+      "group": "Listeners",
+      "description": "Unregister callback to event.",
+      "funcName": "OnServerCheckTransmit_Unregister",
+      "paramTypes": [
+        {
+          "name": "callback",
+          "type": "function",
+          "ref": false,
+          "description": "Function callback.",
+          "prototype": "OnServerCheckTransmitCallback"
+        }
+      ],
+      "retType": {
+        "type": "void"
+      }
+    },
+    {
       "name": "OnBuildGameSessionManifest_Register",
       "group": "Listeners",
       "description": "Register callback to event.",
@@ -3112,6 +3279,24 @@
       "retType": {
         "type": "uint64",
         "description": "uint64_t The client's SteamID64."
+      }
+    },
+    {
+      "name": "GetClientName",
+      "group": "Clients",
+      "description": "Returns the client's name.",
+      "funcName": "GetClientName",
+      "paramTypes": [
+        {
+          "name": "playerSlot",
+          "type": "int32",
+          "ref": false,
+          "description": "The index of the player's slot."
+        }
+      ],
+      "retType": {
+        "type": "string",
+        "description": "The client's name."
       }
     },
     {
@@ -3367,6 +3552,70 @@
       }
     },
     {
+      "name": "ClearTransmitInfoEntity",
+      "group": "Transmit",
+      "description": "Clears a bit in the TransmitEntity bitvec, marking an entity as not transmittable.",
+      "funcName": "ClearTransmitInfoEntity",
+      "paramTypes": [
+        {
+          "name": "info",
+          "type": "ptr64",
+          "ref": false,
+          "description": "Pointer to the CCheckTransmitInfo structure."
+        },
+        {
+          "name": "entityHandle",
+          "type": "int32",
+          "ref": false,
+          "description": "The handle of the entity to mark as not transmittable."
+        }
+      ],
+      "retType": {
+        "type": "void"
+      }
+    },
+    {
+      "name": "SetTransmitInfoNonPlayer",
+      "group": "Transmit",
+      "description": "Sets a bit in the TransmitNonPlayers bitvec, marking a non-player entity as transmittable.",
+      "funcName": "SetTransmitInfoNonPlayer",
+      "paramTypes": [
+        {
+          "name": "info",
+          "type": "ptr64",
+          "ref": false,
+          "description": "Pointer to the CCheckTransmitInfo structure."
+        },
+        {
+          "name": "entityHandle",
+          "type": "int32",
+          "ref": false,
+          "description": "The index of the non-player entity to mark as transmittable."
+        }
+      ],
+      "retType": {
+        "type": "void"
+      }
+    },
+    {
+      "name": "GetTransmitInfoPlayerSlot",
+      "group": "Transmit",
+      "description": "Gets the player slot value from the CCheckTransmitInfo.",
+      "funcName": "GetTransmitInfoPlayerSlot",
+      "paramTypes": [
+        {
+          "name": "info",
+          "type": "ptr64",
+          "ref": false,
+          "description": "Pointer to the CCheckTransmitInfo structure."
+        }
+      ],
+      "retType": {
+        "type": "int32",
+        "description": "The player slot value, or -1 if info is null."
+      }
+    },
+    {
       "name": "GetHiddenTransmitEntities",
       "group": "Transmit",
       "description": "Gets all hidden entity handles for a player.",
@@ -3617,6 +3866,30 @@
       }
     },
     {
+      "name": "SwitchClientTeam",
+      "group": "Clients",
+      "description": "Switches the player's team.",
+      "funcName": "SwitchClientTeam",
+      "paramTypes": [
+        {
+          "name": "playerSlot",
+          "type": "int32",
+          "ref": false,
+          "description": "The index of the player's slot."
+        },
+        {
+          "name": "team",
+          "type": "int32",
+          "ref": false,
+          "description": "The team index to switch the client to.",
+          "enum": "CSTeam"
+        }
+      ],
+      "retType": {
+        "type": "void"
+      }
+    },
+    {
       "name": "ChangeClientTeam",
       "group": "Clients",
       "description": "Changes the player's team.",
@@ -3675,14 +3948,81 @@
       }
     },
     {
-      "name": "GetGameDirectory",
-      "group": "Engine",
-      "description": "Returns the path of the game's directory.",
-      "funcName": "GetGameDirectory",
-      "paramTypes": [],
+      "name": "TraceHull",
+      "group": "Trace",
+      "description": "Performs a hull trace with specified dimensions and mask.",
+      "funcName": "TraceHull",
+      "paramTypes": [
+        {
+          "name": "start",
+          "type": "vec3",
+          "ref": false,
+          "description": "Trace start position"
+        },
+        {
+          "name": "end",
+          "type": "vec3",
+          "ref": false,
+          "description": "Trace end position"
+        },
+        {
+          "name": "min",
+          "type": "vec3",
+          "ref": false,
+          "description": "Local bounding box minimums"
+        },
+        {
+          "name": "max",
+          "type": "vec3",
+          "ref": false,
+          "description": "Local bounding box maximums"
+        },
+        {
+          "name": "mask",
+          "type": "int32",
+          "ref": false,
+          "description": "Trace mask"
+        },
+        {
+          "name": "ignoreHandle",
+          "type": "int32",
+          "ref": false,
+          "description": "Entity handle to ignore during trace"
+        },
+        {
+          "name": "outPos",
+          "type": "vec3",
+          "ref": true,
+          "description": "Output: position of impact"
+        },
+        {
+          "name": "outFraction",
+          "type": "double",
+          "ref": true,
+          "description": "Output: fraction of trace completed"
+        },
+        {
+          "name": "outHit",
+          "type": "bool",
+          "ref": true,
+          "description": "Output: whether a hit occurred"
+        },
+        {
+          "name": "outEntHit",
+          "type": "int32",
+          "ref": true,
+          "description": "Output: handle of entity hit"
+        },
+        {
+          "name": "outStartSolid",
+          "type": "bool",
+          "ref": true,
+          "description": "Output: whether trace started inside solid"
+        }
+      ],
       "retType": {
-        "type": "string",
-        "description": "A reference to a string where the game directory path will be stored."
+        "type": "bool",
+        "description": "True if trace hit something, false otherwise"
       }
     },
     {
@@ -3944,6 +4284,22 @@
           "type": "int32",
           "description": "The reason for disconnect",
           "enum": "NetworkDisconnectionReason"
+        }
+      ],
+      "retType": {
+        "type": "void",
+        "description": ""
+      }
+    },
+    {
+      "name": "OnServerCheckTransmitCallback",
+      "funcName": "OnServerCheckTransmitCallback",
+      "description": "When entities are transmitted to another entities.",
+      "paramTypes": [
+        {
+          "name": "checkTransmitInfoList",
+          "type": "ptr64[]",
+          "description": "The array of CCheckTransmitInfo pointers"
         }
       ],
       "retType": {

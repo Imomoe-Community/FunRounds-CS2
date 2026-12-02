@@ -4,6 +4,7 @@
 use serde::Deserialize;
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct HealthBand {
     pub below_percent: u32,
@@ -55,7 +56,7 @@ impl Default for HealthCurve {
 }
 
 impl HealthCurve {
-    pub fn damage_scale(&self, attacker_health: Option<(i32, u16)>, self_damage: bool, fall: bool, self_exception: bool) -> Option<f32> {
+    pub fn damage_scale(&self, attacker_health: Option<(i32, i32)>, self_damage: bool, fall: bool, self_exception: bool) -> Option<f32> {
         if fall {
             return Some(1.0);
         }
@@ -90,7 +91,7 @@ impl HealthCurve {
         Ok(())
     }
 
-    pub fn scaling(&self, health: i32, spawn_health: u16) -> (f32, f32) {
+    pub fn scaling(&self, health: i32, spawn_health: i32) -> (f32, f32) {
         assert!(spawn_health > 0, "spawn health must be validated before computing scaling");
         let numerator = i64::from(health.max(0)) * 100;
         let base = i64::from(spawn_health);
@@ -135,7 +136,7 @@ impl HealthDecay {
         Ok(())
     }
 
-    pub fn decay(self, health: i32, spawn_health: u16) -> i32 {
+    pub fn decay(self, health: i32, spawn_health: i32) -> i32 {
         let floor = (i64::from(spawn_health) * i64::from(self.floor_percent) + 99) / 100;
         if i64::from(health) <= floor {
             return health;
@@ -145,15 +146,32 @@ impl HealthDecay {
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct HealthCurveInput {
+    #[serde(default, deserialize_with = "crate::config::present")]
+    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
     bands: Option<Vec<HealthBand>>,
+    #[serde(default, deserialize_with = "crate::config::present")]
+    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
     growth_step_percent: Option<u32>,
+    #[serde(default, deserialize_with = "crate::config::present")]
+    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
     high_damage: Option<f32>,
+    #[serde(default, deserialize_with = "crate::config::present")]
+    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
     high_speed: Option<f32>,
+    #[serde(default, deserialize_with = "crate::config::present")]
+    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
     damage_increment: Option<f32>,
+    #[serde(default, deserialize_with = "crate::config::present")]
+    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
     speed_increment: Option<f32>,
+    #[serde(default, deserialize_with = "crate::config::present")]
+    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
     damage_cap: Option<f32>,
+    #[serde(default, deserialize_with = "crate::config::present")]
+    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
     speed_cap: Option<f32>,
 }
 
@@ -198,10 +216,17 @@ impl HealthCurveInput {
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct HealthDecayInput {
+    #[serde(default, deserialize_with = "crate::config::present")]
+    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
     interval: Option<f32>,
+    #[serde(default, deserialize_with = "crate::config::present")]
+    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
     percent: Option<u8>,
+    #[serde(default, deserialize_with = "crate::config::present")]
+    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
     floor_percent: Option<u16>,
 }
 
@@ -221,6 +246,212 @@ impl HealthDecayInput {
                 .floor_percent
                 .or_else(|| defaults.and_then(|input| input.floor_percent))
                 .unwrap_or(fallback.floor_percent),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::self_push_force;
+
+    #[test]
+    fn curve_parameters_inherit_individually_without_enabling_the_switches() {
+        let config = crate::Config::parse(
+            r#"{
+    "defaults": {
+        "stats": {
+            "health_curve": {
+                "bands": [
+                    {
+                        "below_percent": 50,
+                        "damage": 0.5,
+                        "speed": 0.75
+                    },
+                    {
+                        "below_percent": 150,
+                        "damage": 1.2,
+                        "speed": 1.1
+                    }
+                ],
+                "growth_step_percent": 25,
+                "high_damage": 2.0,
+                "high_speed": 1.5,
+                "damage_increment": 0.5,
+                "speed_increment": 0.25,
+                "damage_cap": 3.0,
+                "speed_cap": 2.0
+            },
+            "health_decay_settings": {
+                "interval": 0.5,
+                "percent": 10,
+                "floor_percent": 50
+            }
+        }
+    },
+    "modes": [
+        {
+            "id": "custom",
+            "enabled": true,
+            "name": "Custom",
+            "description": "Configurable life curve",
+            "stats": {
+                "health_curve": {
+                    "damage_cap": 4.0
+                },
+                "health_decay_settings": {
+                    "percent": 25
+                }
+            }
+        }
+    ]
+}"#,
+        )
+        .unwrap();
+        let mode = &config.modes[0];
+        assert!(!mode.health_damage && !mode.health_speed && !mode.health_decay);
+        for (health, expected) in [
+            (99, (0.5, 0.75)),
+            (100, (1.2, 1.1)),
+            (300, (2.0, 1.5)),
+            (350, (2.5, 1.75)),
+            (500, (4.0, 2.0)),
+        ] {
+            assert_eq!(mode.health_curve.scaling(health, 200), expected);
+        }
+        assert_eq!(mode.health_decay_settings.interval, 0.5);
+        for (health, expected) in [(400, 300), (101, 100), (99, 99), (0, 0)] {
+            assert_eq!(mode.health_decay_settings.decay(health, 200), expected);
+        }
+        assert_eq!(mode.health_curve.damage_scale(Some((350, 200)), false, false, false), Some(2.5));
+        assert_eq!(mode.health_curve.damage_scale(Some((350, 200)), false, true, false), Some(1.0));
+        assert_eq!(mode.health_curve.damage_scale(Some((350, 200)), true, false, false), None);
+        assert_eq!(mode.health_curve.damage_scale(Some((350, 200)), true, false, true), Some(1.0));
+        assert_eq!(mode.health_curve.damage_scale(None, false, false, false), Some(1.0));
+    }
+
+    #[test]
+    fn invalid_health_curve_inputs_are_rejected_before_engine_use() {
+        use crate::config::tests::setting;
+        use serde_json::json;
+        for field in [
+            json!({"health_curve": {"bands": []}}),
+            json!({"health_curve": {"bands": [{"below_percent": 10, "damage": 1.0, "speed": 1.0}, {"below_percent": 10, "damage": 1.0, "speed": 1.0}]}}),
+            json!({"health_curve": {"growth_step_percent": 0}}),
+            json!({"health_curve": {"damage_increment": "nan"}}),
+            json!({"health_curve": {"speed_increment": -0.1}}),
+            json!({"health_curve": {"speed_cap": 0.0}}),
+            json!({"health_curve": {"high_damage": 7.0}}),
+            json!({"health_curve": {"misspelled": 1}}),
+            json!({"health_decay_settings": {"interval": 0.0}}),
+            json!({"health_decay_settings": {"percent": 101}}),
+            json!({"health_decay_settings": {"floor_percent": 0}}),
+            json!({"health_decay_settings": {"floor_percent": -1}}),
+        ] {
+            let base = include_str!("../../../tests/fixtures/configs/minimal.jsonc");
+            let text = setting(base, "/modes/0/stats", field.clone());
+            assert!(crate::Config::parse(&text).is_err(), "{field}");
+        }
+    }
+
+    #[test]
+    fn classic_text_preserves_five_green_lines_and_console_labels() {
+        let config = crate::Config::parse(
+            r#"{
+    "modes": [
+        {
+            "id": "arena",
+            "enabled": true,
+            "name": "Arena",
+            "description": "Custom round"
+        }
+    ]
+}"#,
+        )
+        .unwrap();
+        let mode = &config.modes[0];
+        let bundle = crate::TextBundle::embedded("zh-CN").unwrap();
+        assert_eq!(
+            mode.localized_chat(&bundle, "zh-CN").unwrap(),
+            [
+                " \u{4}----------------------------------------",
+                " \u{4}Arena",
+                " \u{4}回合编号 : arena",
+                " \u{4}Custom round",
+                " \u{4}----------------------------------------",
+            ]
+        );
+        assert_eq!(mode.localized_console(&bundle, "zh-CN").unwrap(), "回合名称 : Arena\n回合编号 : arena");
+    }
+
+    #[test]
+    fn health_curve_damage_excludes_self_fall_world_and_low_health_finish_from_scaling() {
+        let curve = HealthCurve::default();
+        assert_eq!(curve.damage_scale(Some((165, 100)), false, false, false), Some(1.02));
+        assert_eq!(curve.damage_scale(Some((9, 100)), false, false, false), Some(0.6925));
+        assert_eq!(curve.damage_scale(Some((165, 100)), false, true, false), Some(1.0));
+        // Native out-of-world damage can attribute DMG_FALL to the victim itself.
+        assert_eq!(curve.damage_scale(Some((165, 100)), true, true, false), Some(1.0));
+        assert_eq!(curve.damage_scale(None, false, false, false), Some(1.0));
+        assert_eq!(curve.damage_scale(Some((165, 100)), true, false, false), None);
+        assert_eq!(curve.damage_scale(Some((165, 100)), true, false, true), Some(1.0));
+        // Apply the special-headshot multiplier once, after the common decision allows damage.
+        assert_eq!(
+            curve.damage_scale(Some((165, 100)), false, false, false).map(|scale| scale * 1.5),
+            Some(1.53)
+        );
+    }
+
+    #[test]
+    fn health_scaling_uses_exact_percentage_boundaries_and_caps() {
+        for (health, expected) in [
+            (0, (0.6925, 0.385)),
+            (9, (0.6925, 0.385)),
+            (10, (0.86, 0.68)),
+            (54, (0.86, 0.68)),
+            (55, (1.0, 1.0)),
+            (132, (1.0, 1.0)),
+            (133, (1.0, 1.0)),
+            (164, (1.0, 1.0)),
+            (165, (1.02, 1.01)),
+            (8382, (6.0, 3.5)),
+            (13332, (6.0, 5.0)),
+            (i32::MAX, (6.0, 5.0)),
+        ] {
+            assert_eq!(HealthCurve::default().scaling(health, 100), expected, "health={health}");
+        }
+        // Use the mode's spawn health, including non-100 values.
+        assert_eq!(HealthCurve::default().scaling(19, 200), (0.6925, 0.385));
+        assert_eq!(HealthCurve::default().scaling(20, 200), (0.86, 0.68));
+        assert_eq!(HealthCurve::default().scaling(110, 200), (1.0, 1.0));
+        assert_eq!(HealthCurve::default().scaling(330, 200), (1.02, 1.01));
+    }
+
+    #[test]
+    fn decay_rounds_up_without_reviving_or_overflowing() {
+        for (health, expected) in [(0, 0), (99, 99), (100, 100), (101, 100), (102, 100), (105, 100), (106, 101), (200, 190)] {
+            assert_eq!(HealthDecay::default().decay(health, 100), expected);
+        }
+        assert_eq!(HealthDecay::default().decay(201, 200), 200);
+        assert_eq!(HealthDecay::default().decay(i32::MAX, 100), 2_040_109_465);
+    }
+
+    #[test]
+    fn self_push_uses_the_legacy_weapon_tiers_and_excludes_non_guns() {
+        for weapon in ["weapon_nova", "weapon_mag7", "weapon_sawedoff", "weapon_xm1014", "weapon_ssg08"] {
+            assert_eq!(self_push_force(weapon), Some(700.0));
+        }
+        for weapon in ["weapon_awp", "weapon_scar20", "weapon_g3sg1"] {
+            assert_eq!(self_push_force(weapon), Some(1300.0));
+        }
+        for weapon in ["weapon_deagle", "weapon_revolver"] {
+            assert_eq!(self_push_force(weapon), Some(450.0));
+        }
+        for weapon in ["weapon_ak47", "weapon_m4a1", "weapon_glock", "weapon_taser"] {
+            assert_eq!(self_push_force(weapon), Some(135.0));
+        }
+        for weapon in ["weapon_knife", "weapon_c4", "weapon_hegrenade", "weapon_molotov", "weapon_unknown"] {
+            assert_eq!(self_push_force(weapon), None);
         }
     }
 }

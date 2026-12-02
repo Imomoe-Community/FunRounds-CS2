@@ -48,6 +48,15 @@ pub fn clear() {
     }
 }
 
+#[cfg(test)]
+pub fn owns(handle: i32) -> bool {
+    OWNERS
+        .lock()
+        .expect("FunRounds touch registry poisoned")
+        .as_ref()
+        .is_some_and(|owners| owners.projectiles.contains(&handle))
+}
+
 pub fn track_rescue_zone(handle: i32) {
     OWNERS
         .lock()
@@ -98,8 +107,50 @@ pub fn has_owners() -> bool {
 pub fn probe() -> crate::capability::Probe {
     let mut probe = crate::capability::Probe::default();
     probe.require(
-        crate::funrounds_native::IsEntityTouchPreHookAvailable(),
+        crate::imomoe_native_base::IsEntityTouchPreHookAvailable(),
         "native:Touch detour/CBaseEntity::Touch gamedata",
     );
     probe
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Owners;
+    use std::collections::HashSet;
+
+    #[test]
+    fn rescue_and_projectile_touch_owners_have_independent_lifecycles() {
+        let mut owners = Owners::default();
+        owners.projectiles.insert(10);
+        owners.rescue_zones.insert(20);
+        assert!(owners.has_owners());
+        assert!(owners.owns_touch_pair(10, 99));
+        assert!(owners.owns_touch_pair(99, 20));
+        assert!(!owners.owns_touch_pair(99, 98));
+
+        owners.projectiles.clear();
+        assert!(!owners.owns_touch_pair(10, 99));
+        assert!(owners.owns_touch_pair(99, 20));
+        assert!(owners.rescue_zones.contains(&20));
+        owners.rescue_zones.retain(|handle| HashSet::from([30]).contains(handle));
+        assert!(owners.rescue_zones.is_empty());
+        assert!(!owners.has_owners());
+    }
+
+    #[test]
+    fn a_failed_native_touch_registration_gets_one_partial_state_recovery_attempt() {
+        let mut attempts = 0;
+        assert!(super::register_with_retry(|| {
+            attempts += 1;
+            attempts == 2
+        }));
+        assert_eq!(attempts, 2);
+
+        attempts = 0;
+        assert!(!super::register_with_retry(|| {
+            attempts += 1;
+            false
+        }));
+        assert_eq!(attempts, 2);
+    }
 }

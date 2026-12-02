@@ -15,7 +15,6 @@ pub struct GhostSettings {
     pub speed_reveal_full: f32,
     pub reveal_delay: f32,
     pub breath_interval: f32,
-    pub breath_volume: f32,
     pub breath_distance: f32,
 }
 
@@ -31,7 +30,6 @@ impl Default for GhostSettings {
             speed_reveal_full: 200.0,
             reveal_delay: 0.25,
             breath_interval: 10.0,
-            breath_volume: 0.9,
             breath_distance: 1000.0,
         }
     }
@@ -122,18 +120,38 @@ const fn pose_alpha(settings: GhostSettings, pose: GhostPose) -> u8 {
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct GhostInput {
+    #[serde(default, deserialize_with = "crate::config::present")]
+    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
     team: Option<TeamFilter>,
+    #[serde(default, deserialize_with = "crate::config::present")]
+    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
     speed_multiplier: Option<f32>,
+    #[serde(default, deserialize_with = "crate::config::present")]
+    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
     crouch_alpha: Option<u8>,
+    #[serde(default, deserialize_with = "crate::config::present")]
+    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
     slow_walk_alpha: Option<u8>,
+    #[serde(default, deserialize_with = "crate::config::present")]
+    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
     normal_alpha: Option<u8>,
+    #[serde(default, deserialize_with = "crate::config::present")]
+    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
     speed_reveal_start: Option<f32>,
+    #[serde(default, deserialize_with = "crate::config::present")]
+    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
     speed_reveal_full: Option<f32>,
+    #[serde(default, deserialize_with = "crate::config::present")]
+    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
     reveal_delay: Option<f32>,
+    #[serde(default, deserialize_with = "crate::config::present")]
+    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
     breath_interval: Option<f32>,
-    breath_volume: Option<f32>,
+    #[serde(default, deserialize_with = "crate::config::present")]
+    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
     breath_distance: Option<f32>,
 }
 
@@ -149,7 +167,6 @@ impl GhostInput {
             speed_reveal_full: self.speed_reveal_full.unwrap_or(base.speed_reveal_full),
             reveal_delay: self.reveal_delay.unwrap_or(base.reveal_delay),
             breath_interval: self.breath_interval.unwrap_or(base.breath_interval),
-            breath_volume: self.breath_volume.unwrap_or(base.breath_volume),
             breath_distance: self.breath_distance.unwrap_or(base.breath_distance),
         }
     }
@@ -173,12 +190,196 @@ impl GhostSettings {
         if !self.breath_interval.is_finite() || self.breath_interval < 0.0 {
             return Err("ghost breath_interval must be finite and non-negative".into());
         }
-        if !self.breath_volume.is_finite() || !(0.0..=1.0).contains(&self.breath_volume) {
-            return Err("ghost breath_volume must be finite and between 0 and 1".into());
-        }
         if !self.breath_distance.is_finite() || self.breath_distance < 0.0 {
             return Err("ghost breath_distance must be finite and non-negative".into());
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pose(pose: GhostPose) -> GhostFrame {
+        GhostFrame {
+            pose,
+            horizontal_speed: 0.0,
+            ..GhostFrame::default()
+        }
+    }
+
+    #[test]
+    fn default_ghost_profile_preserves_requested_alpha_levels_and_delay() {
+        let settings = GhostSettings::default();
+        assert_eq!(settings.crouch_alpha, 0);
+        assert_eq!(settings.slow_walk_alpha, 13);
+        assert_eq!(settings.normal_alpha, 127);
+        assert_eq!(settings.reveal_delay, 0.25);
+        assert_eq!(settings.speed_reveal_start, 100.0);
+        assert_eq!(settings.speed_reveal_full, 200.0);
+        assert_eq!(ghost_alpha(settings, pose(GhostPose::Still), false, 0.0, 1.0), 0);
+        assert_eq!(ghost_alpha(settings, pose(GhostPose::Crouching), false, 0.0, 1.0), 0);
+        assert_eq!(ghost_alpha(settings, pose(GhostPose::SlowWalking), false, 0.0, 1.0), 0);
+        assert_eq!(ghost_alpha(settings, pose(GhostPose::Normal), false, 0.0, 1.0), 0);
+    }
+
+    #[test]
+    fn reload_and_release_delay_override_the_pose_until_the_delay_expires() {
+        let settings = GhostSettings::default();
+        assert_eq!(ghost_alpha(settings, pose(GhostPose::Crouching), true, 0.0, 1.0), 127);
+        assert_eq!(ghost_alpha(settings, pose(GhostPose::Crouching), false, 1.25, 1.24), 127);
+        assert_eq!(ghost_alpha(settings, pose(GhostPose::Crouching), false, 1.25, 1.25), 0);
+    }
+
+    #[test]
+    fn all_non_bunny_hop_poses_share_the_horizontal_speed_gate() {
+        let settings = GhostSettings::default();
+        for pose in [GhostPose::Still, GhostPose::Crouching, GhostPose::SlowWalking, GhostPose::Normal] {
+            for (speed, expected) in [(0.0, 0), (99.0, 0), (100.0, 0), (101.0, 1), (150.0, 64), (200.0, 127), (250.0, 127)] {
+                let frame = GhostFrame {
+                    pose,
+                    horizontal_speed: speed,
+                    ..GhostFrame::default()
+                };
+                assert_eq!(ghost_alpha(settings, frame, false, 0.0, 1.0), expected, "{frame:?}");
+                assert_eq!(ghost_alpha(settings, frame, true, 0.0, 1.0), 127);
+                assert_eq!(ghost_alpha(settings, frame, false, 1.25, 1.24), 127);
+            }
+        }
+    }
+
+    #[test]
+    fn airborne_crouch_latches_until_landing_but_reload_keeps_priority() {
+        let settings = GhostSettings::default();
+        let mut state = GhostState::default();
+        let airborne = GhostFrame {
+            grounded: false,
+            horizontal_speed: 250.0,
+            ..GhostFrame::default()
+        };
+        assert_eq!(state.alpha(settings, airborne, 0.0), 127);
+        // Neither standing still in midair nor vertical-only movement earns eligibility.
+        assert_eq!(
+            state.alpha(
+                settings,
+                GhostFrame {
+                    crouching: true,
+                    horizontal_speed: 0.0,
+                    ..airborne
+                },
+                0.1
+            ),
+            0
+        );
+        assert_eq!(state.alpha(settings, airborne, 0.2), 127);
+        assert_eq!(
+            state.alpha(
+                settings,
+                GhostFrame {
+                    crouching: true,
+                    horizontal_speed: 0.99,
+                    ..airborne
+                },
+                0.3
+            ),
+            0
+        );
+        assert_eq!(state.alpha(settings, airborne, 0.4), 127, "0.99 does not latch");
+        assert_eq!(
+            state.alpha(
+                settings,
+                GhostFrame {
+                    crouching: true,
+                    horizontal_speed: 1.0,
+                    ..airborne
+                },
+                0.5
+            ),
+            0
+        );
+        assert_eq!(state.alpha(settings, airborne, 0.6), 0, "exactly 1.0 latches");
+        state = GhostState::default();
+        assert_eq!(state.alpha(settings, GhostFrame { crouching: true, ..airborne }, 1.0), 0);
+        assert_eq!(state.alpha(settings, airborne, 1.1), 0);
+        assert_eq!(
+            state.alpha(
+                settings,
+                GhostFrame {
+                    horizontal_speed: 0.0,
+                    ..airborne
+                },
+                1.2
+            ),
+            0
+        );
+        assert_eq!(
+            state.alpha(
+                settings,
+                GhostFrame {
+                    crouching: true,
+                    reloading: true,
+                    ..airborne
+                },
+                2.0
+            ),
+            127
+        );
+        assert_eq!(state.alpha(settings, airborne, 2.1), 127);
+        assert_eq!(state.alpha(settings, airborne, 2.34), 127);
+        assert_eq!(state.alpha(settings, airborne, 2.36), 0);
+        assert_eq!(state.alpha(settings, GhostFrame { grounded: true, ..airborne }, 2.4), 127);
+        assert_eq!(state.alpha(settings, airborne, 2.5), 127, "landing clears the latch for the next flight");
+        assert_eq!(state.alpha(settings, GhostFrame { crouching: true, ..airborne }, 2.6), 0);
+        state = GhostState::default();
+        assert_eq!(state.alpha(settings, airborne, 2.7), 127, "identity/reset starts a new flight");
+    }
+
+    #[test]
+    fn attack_and_use_do_not_reveal_or_extend_the_reload_delay() {
+        let settings = GhostSettings::default();
+        let mut state = GhostState::default();
+        let hidden = GhostFrame {
+            pose: GhostPose::Crouching,
+            ..GhostFrame::default()
+        };
+        for (attacking, using) in [(true, false), (false, true), (true, true), (false, false)] {
+            assert_eq!(state.alpha(settings, GhostFrame { attacking, using, ..hidden }, 1.0), 0);
+        }
+        assert_eq!(state.alpha(settings, GhostFrame { reloading: true, ..hidden }, 2.0), 127);
+        let attack_and_use = GhostFrame {
+            attacking: true,
+            using: true,
+            ..hidden
+        };
+        assert_eq!(state.alpha(settings, attack_and_use, 2.1), 127);
+        assert_eq!(state.alpha(settings, attack_and_use, 2.34), 127);
+        assert_eq!(state.alpha(settings, attack_and_use, 2.36), 0);
+    }
+
+    #[test]
+    fn a_mode_can_override_one_setting_without_replacing_its_defaults() {
+        let input: GhostInput = serde_json::from_str(r#"{"slow_walk_alpha":21,"breath_interval":0.0}"#).unwrap();
+        let resolved = input.resolve(GhostSettings::default());
+        assert_eq!(resolved.slow_walk_alpha, 21);
+        assert_eq!(resolved.crouch_alpha, 0);
+        assert_eq!(resolved.normal_alpha, 127);
+        assert_eq!(resolved.speed_multiplier, 1.0);
+        assert_eq!(resolved.breath_interval, 0.0);
+    }
+
+    #[test]
+    fn invalid_timing_sound_volume_and_distance_are_rejected() {
+        for input in [
+            r#"{"reveal_delay":-0.1}"#,
+            r#"{"speed_multiplier":0}"#,
+            r#"{"speed_multiplier":-1}"#,
+            r#"{"breath_distance":-1}"#,
+            r#"{"speed_reveal_start":-1}"#,
+            r#"{"speed_reveal_start":150,"speed_reveal_full":150}"#,
+        ] {
+            let setting: GhostInput = serde_json::from_str(input).unwrap();
+            assert!(setting.resolve(GhostSettings::default()).validate().is_err(), "{input:?}");
+        }
     }
 }

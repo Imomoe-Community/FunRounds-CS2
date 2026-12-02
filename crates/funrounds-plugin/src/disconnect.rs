@@ -42,11 +42,12 @@ mod tests {
     }
 
     #[test]
-    fn bridge_registers_and_releases_its_callback() {
-        unsafe {
-            __s2sdk_OnClientDisconnect_Register = Some(hook);
-            __s2sdk_OnClientDisconnect_Unregister = Some(unhook);
-        }
+    fn missing_unhook_never_registers_and_normal_lifecycle_runs_once() {
+        let _imports = crate::NATIVE_IMPORT_TEST.lock().unwrap();
+        unsafe { __s2sdk_OnClientDisconnect_Register = Some(hook) };
+        assert!(std::panic::catch_unwind(|| Bridge::subscribe(callback)).is_err());
+        assert_eq!(REGISTERED.load(Ordering::Relaxed), 0);
+        unsafe { __s2sdk_OnClientDisconnect_Unregister = Some(unhook) };
         let bridge = Bridge::subscribe(callback);
         assert_eq!(REGISTERED.load(Ordering::Relaxed), 1);
         bridge.unsubscribe();

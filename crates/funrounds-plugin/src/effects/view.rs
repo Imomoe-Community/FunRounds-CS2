@@ -1,10 +1,11 @@
 // Copyright (C) 2026 Mai Ooizumi
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+use super::weapon_rules::{AttackDeadline, SECONDARY, WEAPON, read};
 use crate::{
     capability::{Probe, imports},
-    fault::{Fault, Mechanism},
-    game::LivePlayer,
+    fault::{Fault, Mechanism, PlayerFailure, PlayerResult},
+    game::{LivePlayer, live_entity_pointer},
     s2sdk,
 };
 use funrounds_core::{Mode, PlayerIdentity, RoundGeneration};
@@ -17,8 +18,6 @@ const HUD_FIELD: &str = "m_iHideHUD";
 // SourceSDK HIDEHUD_ALL in CBasePlayerPawn.m_iHideHUD.
 const ALL_HUD_BIT: u32 = 1 << 2;
 const CROSSHAIR_HUD_BIT: u32 = 1 << 8;
-const SECONDARY_CLASS: &str = "CBasePlayerWeapon";
-const SECONDARY_FIELD: &str = "m_nNextSecondaryAttackTick";
 const SECONDARY_BLOCK_TICKS: i32 = 4096;
 const SCOPED_WEAPONS: &[&str] = &[
     "weapon_awp",
@@ -39,7 +38,6 @@ struct FovSnapshot {
 #[derive(Clone, Copy)]
 struct CrosshairSnapshot {
     originally_hidden: bool,
-    hide_at: Option<f32>,
     hidden_by_us: bool,
 }
 
@@ -47,13 +45,6 @@ struct CrosshairSnapshot {
 struct AllHudSnapshot {
     originally_hidden: bool,
     hidden_by_us: bool,
-}
-
-#[derive(Clone, Copy)]
-struct SecondaryAttackSnapshot {
-    weapon: i32,
-    original: i32,
-    last_written: Option<i32>,
 }
 
 pub(crate) struct ViewEffects {
@@ -64,11 +55,11 @@ pub(crate) struct ViewEffects {
     retired_fov: Vec<FovSnapshot>,
     all_hud: Option<AllHudSnapshot>,
     crosshair: Option<CrosshairSnapshot>,
-    secondary: Option<SecondaryAttackSnapshot>,
+    secondary: Option<(i32, AttackDeadline)>,
 }
 
 impl ViewEffects {
-    pub(crate) fn capture(player: LivePlayer, identity: PlayerIdentity, round: RoundGeneration, mode: &Mode) -> Result<Self, Fault> {
+    pub(crate) fn capture(player: LivePlayer, identity: PlayerIdentity, round: RoundGeneration, mode: &Mode) -> PlayerResult<Self> {
         let fov = mode
             .fov
             .map(|_| {
@@ -78,19 +69,18 @@ impl ViewEffects {
                         original,
                         applied: None,
                     })
-                    .map_err(|error| Fault::mechanism(Mechanism::Fov, error))
+                    .map_err(|error| PlayerFailure::failed("loadout.fov", error))
             })
             .transpose()?;
         let crosshair = mode
-            .hide_crosshair_after
-            .map(|_| {
+            .hide_crosshair
+            .then(|| {
                 read_pawn_value(player, HUD_CLASS, HUD_FIELD)
                     .map(|flags| CrosshairSnapshot {
                         originally_hidden: flags as u32 & CROSSHAIR_HUD_BIT != 0,
-                        hide_at: None,
                         hidden_by_us: false,
                     })
-                    .map_err(|error| Fault::mechanism(Mechanism::Crosshair, error))
+                    .map_err(|error| PlayerFailure::failed("loadout.crosshair", error))
             })
             .transpose()?;
         let all_hud = mode
@@ -101,7 +91,7 @@ impl ViewEffects {
                         originally_hidden: flags as u32 & ALL_HUD_BIT != 0,
                         hidden_by_us: false,
                     })
-                    .map_err(|error| Fault::mechanism(Mechanism::HideAllHud, error))
+                    .map_err(|error| PlayerFailure::failed("loadout.hud", error))
             })
             .transpose()?;
         Ok(Self {
@@ -116,64 +106,43 @@ impl ViewEffects {
         })
     }
 
-    pub(crate) fn apply(&mut self, player: LivePlayer, round: RoundGeneration, mode: &Mode, now: f32) -> Result<(), Fault> {
-        self.validate(player, self.identity, round)?;
+    pub(crate) fn apply(&mut self, player: LivePlayer, round: RoundGeneration, mode: &Mode) -> PlayerResult<()> {
+        if !self.is_current(player, self.identity, round) {
+            return Err(PlayerFailure::stale("view effect identity changed before birth"));
+        }
         if let (Some(snapshot), Some(desired)) = (&mut self.fov, mode.fov) {
             snapshot.applied = Some(desired);
-            write_controller_value(player, FOV_CLASS, FOV_FIELD, desired).map_err(|error| Fault::mechanism(Mechanism::Fov, error))?;
+            write_controller_value(player, FOV_CLASS, FOV_FIELD, desired).map_err(|error| PlayerFailure::failed("loadout.fov", error))?;
         }
         if let Some(snapshot) = &mut self.all_hud
             && !snapshot.hidden_by_us
         {
-            hide_hud_bit(player, ALL_HUD_BIT, &mut snapshot.hidden_by_us).map_err(|error| Fault::mechanism(Mechanism::HideAllHud, error))?;
+            hide_hud_bit(player, ALL_HUD_BIT, &mut snapshot.hidden_by_us).map_err(|error| PlayerFailure::failed("loadout.hud", error))?;
         }
-        if let (Some(snapshot), Some(delay)) = (&mut self.crosshair, mode.hide_crosshair_after) {
-            snapshot.hide_at = Some(now + delay);
+        if let Some(snapshot) = &mut self.crosshair
+            && !snapshot.hidden_by_us
+        {
+            hide_hud_bit(player, CROSSHAIR_HUD_BIT, &mut snapshot.hidden_by_us).map_err(|error| PlayerFailure::failed("loadout.crosshair", error))?;
         }
         Ok(())
     }
 
-    pub(crate) fn update(
-        &mut self,
-        player: LivePlayer,
-        identity: PlayerIdentity,
-        round: RoundGeneration,
-        mode: &Mode,
-        now: f32,
-    ) -> Result<(), Fault> {
+    pub(crate) fn update(&mut self, player: LivePlayer, identity: PlayerIdentity, round: RoundGeneration, mode: &Mode) -> Result<(), Fault> {
         self.validate(player, identity, round)?;
         if mode.no_scope {
             self.update_secondary_attack(player)?;
         } else {
-            self.restore_secondary_attack()
-                .map_err(|error| Fault::mechanism(Mechanism::NoScope, error))?;
-        }
-        if let Some(snapshot) = &mut self.crosshair
-            && should_hide_crosshair(*snapshot, now)
-        {
-            hide_hud_bit(player, CROSSHAIR_HUD_BIT, &mut snapshot.hidden_by_us).map_err(|error| Fault::mechanism(Mechanism::Crosshair, error))?;
-            snapshot.hide_at = None;
+            self.restore_secondary_attack();
         }
         Ok(())
     }
 
     pub(crate) fn release_inactive_secondary(&mut self, player: LivePlayer, identity: PlayerIdentity, round: RoundGeneration) -> Result<(), Fault> {
         self.validate(player, identity, round)?;
-        let Some(snapshot) = self.secondary else { return Ok(()) };
-        let active = s2sdk::GetClientActiveWeapon(player.slot);
-        let valid = s2sdk::IsValidEntHandle(snapshot.weapon);
-        let (owner, scoped) = if valid {
-            (
-                s2sdk::GetEntityOwner(snapshot.weapon),
-                is_scoped_weapon(s2sdk::GetEntityClassname(snapshot.weapon).as_str()),
-            )
-        } else {
-            (0, false)
-        };
-        let still_owned_and_active = secondary_is_active_for_player(snapshot, active, owner, player.pawn_handle, valid, scoped);
-        if !still_owned_and_active {
-            self.restore_secondary_attack()
-                .map_err(|error| Fault::mechanism(Mechanism::NoScope, error))?;
+        if let Some((weapon, _)) = self.secondary.as_ref()
+            && scoped_weapon(player) != Some(*weapon)
+        {
+            self.restore_secondary_attack();
         }
         Ok(())
     }
@@ -220,11 +189,26 @@ impl ViewEffects {
     }
 
     pub(crate) fn restore(&mut self) -> Result<(), String> {
+        self.restore_for_owner(true, true)
+    }
+
+    pub(super) fn restore_after_life(&mut self, same_connection: bool) -> Result<(), String> {
+        self.restore_for_owner(same_connection, false)
+    }
+
+    pub(super) fn owns_controller_fov(&self, handle: i32) -> bool {
+        self.fov
+            .iter()
+            .chain(&self.retired_fov)
+            .any(|snapshot| snapshot.controller_handle == handle && snapshot.applied.is_some())
+    }
+
+    fn restore_for_owner(&mut self, controller: bool, pawn: bool) -> Result<(), String> {
         let mut errors = Vec::new();
-        if let Err(error) = self.restore_controller_fov() {
+        if controller && let Err(error) = self.restore_controller_fov() {
             errors.push(error);
         }
-        if let Some(player) = same_pawn(self.identity.slot, self.identity, self.controller_handle) {
+        if pawn && let Some(player) = same_pawn(self.identity.slot, self.identity, self.controller_handle) {
             if let Some(snapshot) = &mut self.crosshair
                 && snapshot.hidden_by_us
                 && let Err(error) = restore_hud_bit(player, CROSSHAIR_HUD_BIT, snapshot.originally_hidden, &mut snapshot.hidden_by_us)
@@ -238,9 +222,7 @@ impl ViewEffects {
                 errors.push(error);
             }
         }
-        if let Err(error) = self.restore_secondary_attack() {
-            errors.push(error);
-        }
+        self.restore_secondary_attack();
         if errors.is_empty() { Ok(()) } else { Err(errors.join("; ")) }
     }
 
@@ -262,61 +244,48 @@ impl ViewEffects {
         if errors.is_empty() { Ok(()) } else { Err(errors.join("; ")) }
     }
 
+    fn is_current(&self, player: LivePlayer, identity: PlayerIdentity, round: RoundGeneration) -> bool {
+        self.identity == identity
+            && self.round == round
+            && identity.slot == player.slot
+            && identity.pawn_handle == player.pawn_handle as u32
+            && LivePlayer::resolve(player.slot) == Some(player)
+    }
+
     fn validate(&self, player: LivePlayer, identity: PlayerIdentity, round: RoundGeneration) -> Result<(), Fault> {
-        if self.identity != identity
-            || self.round != round
-            || self.identity.slot != player.slot
-            || self.identity.pawn_handle != player.pawn_handle as u32
-        {
-            return Err(Fault::cancelled("view effect identity or round changed"));
-        }
-        if LivePlayer::resolve(player.slot) != Some(player) {
-            return Err(Fault::cancelled("player identity changed before view effect"));
-        }
-        Ok(())
+        self.is_current(player, identity, round)
+            .then_some(())
+            .ok_or_else(|| Fault::cancelled("view effect identity or round changed"))
+    }
+
+    pub(super) fn secondary_deadline(&mut self, weapon: i32) -> Option<&mut AttackDeadline> {
+        self.secondary.as_mut().filter(|(held, _)| *held == weapon).map(|(_, deadline)| deadline)
     }
 
     fn update_secondary_attack(&mut self, player: LivePlayer) -> Result<(), Fault> {
-        let active = s2sdk::GetClientActiveWeapon(player.slot);
-        let scoped = s2sdk::IsValidEntHandle(active)
-            && s2sdk::GetEntityOwner(active) == player.pawn_handle
-            && is_scoped_weapon(s2sdk::GetEntityClassname(active).as_str());
-        if self.secondary.is_some_and(|snapshot| snapshot.weapon != active || !scoped) {
-            self.restore_secondary_attack()
-                .map_err(|error| Fault::mechanism(Mechanism::NoScope, error))?;
+        let active = scoped_weapon(player);
+        if self.secondary.as_ref().is_some_and(|(weapon, _)| Some(*weapon) != active) {
+            self.restore_secondary_attack();
         }
-        if !scoped {
-            return Ok(());
-        }
-        let weapon = weapon_pointer(active, player).map_err(|error| Fault::mechanism(Mechanism::NoScope, error))?;
-        let current = read_weapon_value(weapon).map_err(|error| Fault::mechanism(Mechanism::NoScope, error))?;
-        if self.secondary.is_none() {
-            self.secondary = Some(SecondaryAttackSnapshot {
-                weapon: active,
-                original: current,
-                last_written: None,
-            });
-        }
-        let target = blocked_secondary_tick(s2sdk::GetGameTickCount());
-        self.secondary.as_mut().expect("scope state was captured").last_written = Some(target);
-        if current != target {
-            write_weapon_value(weapon, target).map_err(|error| Fault::mechanism(Mechanism::NoScope, error))?;
-        }
+        let Some(active) = active else { return Ok(()) };
+        let pointer = live_entity_pointer(active).ok_or_else(|| Fault::cancelled("scoped weapon handle changed before secondary-attack access"))?;
+        let tick = s2sdk::GetGameTickCount();
+        let (_, deadline) = self.secondary.get_or_insert_with(|| (active, AttackDeadline::default()));
+        // Renew halfway through the existing hold window so normal frames don't dirty the field.
+        deadline.extend(
+            pointer,
+            SECONDARY,
+            read(pointer, SECONDARY),
+            tick.saturating_add(SECONDARY_BLOCK_TICKS / 2),
+            tick.saturating_add(SECONDARY_BLOCK_TICKS),
+        );
         Ok(())
     }
 
-    fn restore_secondary_attack(&mut self) -> Result<(), String> {
-        let Some(snapshot) = self.secondary else { return Ok(()) };
-        let Some(weapon) = weapon_pointer_for_restore(snapshot.weapon) else {
-            self.secondary = None;
-            return Ok(());
-        };
-        let current = read_weapon_value(weapon)?;
-        if let Some(original) = secondary_tick_to_restore(current, snapshot.last_written, snapshot.original) {
-            write_weapon_value(weapon, original).map_err(|_| "secondary-attack tick restoration failed".to_owned())?;
+    fn restore_secondary_attack(&mut self) {
+        if let Some((weapon, mut deadline)) = self.secondary.take() {
+            deadline.restore(live_entity_pointer(weapon), SECONDARY);
         }
-        self.secondary = None;
-        Ok(())
     }
 }
 
@@ -331,7 +300,7 @@ pub(crate) fn no_scope_probe() -> Probe {
         __s2sdk_SetEntSchema2,
     );
     probe.schema("CBasePlayerPawn", "m_hController");
-    probe.schema(SECONDARY_CLASS, SECONDARY_FIELD);
+    probe.schema(WEAPON, SECONDARY);
     probe
 }
 
@@ -411,11 +380,7 @@ fn write_controller_handle_value(handle: i32, class: &str, field: &str, value: i
         return Ok(());
     };
     s2sdk::SetEntSchema2(pointer, &Str::from_str(class), &Str::from_str(field), i64::from(value), true, 0);
-    if read_controller_handle_value(handle, class, field)? == Some(value) {
-        Ok(())
-    } else {
-        Err("controller value write failed".into())
-    }
+    Ok(())
 }
 
 fn pawn_pointer(player: LivePlayer) -> Result<Option<usize>, String> {
@@ -452,11 +417,7 @@ fn write_controller_value(player: LivePlayer, class: &str, field: &str, value: i
         return Err("player controller unavailable".into());
     };
     s2sdk::SetEntSchema2(pointer, &Str::from_str(class), &Str::from_str(field), i64::from(value), true, 0);
-    if read_controller_value(player, class, field)? == value {
-        Ok(())
-    } else {
-        Err(format!("{class}.{field} write verification failed"))
-    }
+    Ok(())
 }
 
 fn read_pawn_value(player: LivePlayer, class: &str, field: &str) -> Result<i64, String> {
@@ -478,56 +439,16 @@ fn write_pawn_value(player: LivePlayer, class: &str, field: &str, value: i64) ->
     }
 }
 
-fn weapon_pointer(handle: i32, player: LivePlayer) -> Result<usize, String> {
-    if LivePlayer::resolve(player.slot) != Some(player) || !s2sdk::IsValidEntHandle(handle) || s2sdk::GetEntityOwner(handle) != player.pawn_handle {
-        return Err("scoped weapon identity changed before secondary-attack access".into());
-    }
-    let pointer = s2sdk::EntHandleToEntPointer(handle);
-    if pointer == 0 || s2sdk::EntPointerToEntHandle(pointer) != handle {
-        return Err("scoped weapon handle changed before secondary-attack access".into());
-    }
-    Ok(pointer)
+fn scoped_weapon(player: LivePlayer) -> Option<i32> {
+    let active = s2sdk::GetClientActiveWeapon(player.slot);
+    (s2sdk::IsValidEntHandle(active)
+        && s2sdk::GetEntityOwner(active) == player.pawn_handle
+        && is_scoped_weapon(s2sdk::GetEntityClassname(active).as_str()))
+    .then_some(active)
 }
 
-fn weapon_pointer_for_restore(handle: i32) -> Option<usize> {
-    if !s2sdk::IsValidEntHandle(handle) {
-        return None;
-    }
-    let pointer = s2sdk::EntHandleToEntPointer(handle);
-    (pointer != 0 && weapon_handle_matches(handle, s2sdk::EntPointerToEntHandle(pointer), true)).then_some(pointer)
-}
-
-fn weapon_handle_matches(expected: i32, resolved: i32, valid: bool) -> bool {
-    valid && expected == resolved
-}
-
-fn read_weapon_value(weapon: usize) -> Result<i32, String> {
-    let value = s2sdk::GetEntSchema2(weapon, &Str::from_str(SECONDARY_CLASS), &Str::from_str(SECONDARY_FIELD), 0);
-    i32::try_from(value).map_err(|_| format!("invalid {SECONDARY_CLASS}.{SECONDARY_FIELD} value: {value}"))
-}
-
-fn write_weapon_value(weapon: usize, value: i32) -> Result<(), String> {
-    s2sdk::SetEntSchema2(
-        weapon,
-        &Str::from_str(SECONDARY_CLASS),
-        &Str::from_str(SECONDARY_FIELD),
-        i64::from(value),
-        true,
-        0,
-    );
-    if read_weapon_value(weapon)? == value {
-        Ok(())
-    } else {
-        Err("secondary-attack tick write verification failed".into())
-    }
-}
-
-fn is_scoped_weapon(classname: &str) -> bool {
+pub(super) fn is_scoped_weapon(classname: &str) -> bool {
     SCOPED_WEAPONS.contains(&classname)
-}
-
-fn blocked_secondary_tick(current_tick: i32) -> i32 {
-    current_tick.saturating_add(SECONDARY_BLOCK_TICKS)
 }
 
 fn hud_mask(current: u32, bit: u32, hidden: bool) -> u32 {
@@ -561,18 +482,525 @@ fn restore_hud_bit(player: LivePlayer, bit: u32, originally_hidden: bool, hidden
     Ok(())
 }
 
-fn secondary_tick_to_restore(current: i32, last_written: Option<i32>, original: i32) -> Option<i32> {
-    (last_written == Some(current)).then_some(original)
-}
-
-fn secondary_is_active_for_player(snapshot: SecondaryAttackSnapshot, active: i32, owner: i32, player_pawn: i32, valid: bool, scoped: bool) -> bool {
-    valid && scoped && snapshot.weapon == active && owner == player_pawn
-}
-
 fn owns_value(current: i32, applied: i32) -> bool {
     current == applied
 }
 
-fn should_hide_crosshair(snapshot: CrosshairSnapshot, now: f32) -> bool {
-    !snapshot.originally_hidden && !snapshot.hidden_by_us && snapshot.hide_at.is_some_and(|due| now >= due)
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicI32, AtomicI64, AtomicU32, Ordering};
+
+    static VIEW_TEST_OLD_FOV: AtomicI32 = AtomicI32::new(90);
+    static VIEW_TEST_NEW_FOV: AtomicI32 = AtomicI32::new(110);
+    static VIEW_TEST_OVERSIZED_FOV: AtomicI64 = AtomicI64::new(0);
+    static VIEW_TEST_PLAYER_ONE_PAWN: AtomicI32 = AtomicI32::new(20);
+    static VIEW_TEST_HUD_PAWN: AtomicU32 = AtomicU32::new(0);
+    static VIEW_TEST_HUD_NEW_PAWN: AtomicU32 = AtomicU32::new(0);
+
+    unsafe extern "C" fn view_test_max_clients() -> i32 {
+        2
+    }
+
+    unsafe extern "C" fn view_test_in_game(slot: i32) -> bool {
+        matches!(slot, 0 | 1)
+    }
+
+    unsafe extern "C" fn view_test_alive(slot: i32) -> bool {
+        matches!(slot, 0 | 1)
+    }
+
+    unsafe extern "C" fn view_test_controller(slot: i32) -> i32 {
+        10 + slot
+    }
+
+    unsafe extern "C" fn view_test_pawn(slot: i32) -> usize {
+        match slot {
+            0 => 20,
+            1 => VIEW_TEST_PLAYER_ONE_PAWN.load(Ordering::Relaxed) as usize,
+            _ => 0,
+        }
+    }
+
+    unsafe extern "C" fn view_test_valid(handle: i32) -> bool {
+        matches!(handle, 10 | 11 | 20 | 21)
+    }
+
+    unsafe extern "C" fn view_test_to_handle(pointer: usize) -> i32 {
+        pointer as i32
+    }
+
+    unsafe extern "C" fn view_test_to_pointer(handle: i32) -> usize {
+        handle as usize
+    }
+
+    unsafe extern "C" fn view_test_get_schema(entity: usize, _: &Str, field: &Str, _: i32) -> i64 {
+        if VIEW_TEST_OVERSIZED_FOV.load(Ordering::Relaxed) != 0 {
+            return VIEW_TEST_OVERSIZED_FOV.load(Ordering::Relaxed);
+        }
+        if field.as_str() == HUD_FIELD {
+            return match entity {
+                20 => i64::from(VIEW_TEST_HUD_PAWN.load(Ordering::Relaxed)),
+                21 => i64::from(VIEW_TEST_HUD_NEW_PAWN.load(Ordering::Relaxed)),
+                _ => 0,
+            };
+        }
+        if field.as_str() != FOV_FIELD {
+            return 0;
+        }
+        match entity {
+            10 => i64::from(VIEW_TEST_OLD_FOV.load(Ordering::Relaxed)),
+            11 => i64::from(VIEW_TEST_NEW_FOV.load(Ordering::Relaxed)),
+            _ => -1,
+        }
+    }
+
+    unsafe extern "C" fn view_test_set_schema(entity: usize, _: &Str, field: &Str, value: i64, _: bool, _: i32) {
+        if field.as_str() == HUD_FIELD {
+            match entity {
+                20 => VIEW_TEST_HUD_PAWN.store(value as u32, Ordering::Relaxed),
+                21 => VIEW_TEST_HUD_NEW_PAWN.store(value as u32, Ordering::Relaxed),
+                _ => {}
+            }
+            return;
+        }
+        if field.as_str() != FOV_FIELD {
+            return;
+        }
+        match entity {
+            10 => VIEW_TEST_OLD_FOV.store(value as i32, Ordering::Relaxed),
+            11 => VIEW_TEST_NEW_FOV.store(value as i32, Ordering::Relaxed),
+            _ => {}
+        }
+    }
+
+    fn install_view_test_imports() {
+        unsafe {
+            s2sdk::__s2sdk_GetMaxClients = Some(view_test_max_clients);
+            s2sdk::__s2sdk_IsClientInGame = Some(view_test_in_game);
+            s2sdk::__s2sdk_IsClientAlive = Some(view_test_alive);
+            s2sdk::__s2sdk_PlayerSlotToEntHandle = Some(view_test_controller);
+            s2sdk::__s2sdk_GetClientPawn = Some(view_test_pawn);
+            s2sdk::__s2sdk_IsValidEntHandle = Some(view_test_valid);
+            s2sdk::__s2sdk_EntPointerToEntHandle = Some(view_test_to_handle);
+            s2sdk::__s2sdk_EntHandleToEntPointer = Some(view_test_to_pointer);
+            s2sdk::__s2sdk_GetEntSchema2 = Some(view_test_get_schema);
+            s2sdk::__s2sdk_SetEntSchema2 = Some(view_test_set_schema);
+        }
+    }
+
+    fn remove_view_test_imports() {
+        unsafe {
+            s2sdk::__s2sdk_GetMaxClients = None;
+            s2sdk::__s2sdk_IsClientInGame = None;
+            s2sdk::__s2sdk_IsClientAlive = None;
+            s2sdk::__s2sdk_PlayerSlotToEntHandle = None;
+            s2sdk::__s2sdk_GetClientPawn = None;
+            s2sdk::__s2sdk_IsValidEntHandle = None;
+            s2sdk::__s2sdk_EntPointerToEntHandle = None;
+            s2sdk::__s2sdk_EntHandleToEntPointer = None;
+            s2sdk::__s2sdk_GetEntSchema2 = None;
+            s2sdk::__s2sdk_SetEntSchema2 = None;
+        }
+    }
+
+    #[test]
+    fn scope_filter_leaves_primary_and_secondary_non_scope_actions_unmodified() {
+        for name in [
+            "weapon_awp",
+            "weapon_ssg08",
+            "weapon_scar20",
+            "weapon_g3sg1",
+            "weapon_aug",
+            "weapon_sg556",
+        ] {
+            assert!(is_scoped_weapon(name), "missing scoped weapon {name}");
+        }
+        for name in ["weapon_deagle", "weapon_m4a1", "weapon_knife", "weapon_usp_silencer"] {
+            assert!(!is_scoped_weapon(name));
+        }
+    }
+
+    #[test]
+    fn no_scope_renews_only_near_expiry_and_restores_latest_native_deadline() {
+        use funrounds_core::{Capabilities, Config, PlayerTracker, RoundController};
+        use std::sync::atomic::Ordering::Relaxed;
+
+        static ACTIVE: AtomicI32 = AtomicI32::new(30);
+        static TICK: AtomicI32 = AtomicI32::new(100);
+        static DEADLINE: AtomicI32 = AtomicI32::new(120);
+        static WRITES: AtomicU32 = AtomicU32::new(0);
+
+        unsafe extern "C" fn active(_: i32) -> i32 {
+            ACTIVE.load(Relaxed)
+        }
+        unsafe extern "C" fn tick() -> i32 {
+            TICK.load(Relaxed)
+        }
+        unsafe extern "C" fn owner(_: i32) -> i32 {
+            20
+        }
+        unsafe extern "C" fn class(weapon: i32) -> Str {
+            Str::from_str(if weapon == 30 { "weapon_awp" } else { "weapon_knife" })
+        }
+        unsafe extern "C" fn valid(handle: i32) -> bool {
+            matches!(handle, 30 | 31) || unsafe { view_test_valid(handle) }
+        }
+        unsafe extern "C" fn read_field(entity: usize, class: &Str, field: &Str, index: i32) -> i64 {
+            if entity == 30 && field.as_str() == SECONDARY {
+                return i64::from(DEADLINE.load(Relaxed));
+            }
+            unsafe { view_test_get_schema(entity, class, field, index) }
+        }
+        unsafe extern "C" fn set_secondary(entity: usize, _: &Str, field: &Str, value: i64, change_state: bool, _: i32) {
+            if entity == 30 && field.as_str() == SECONDARY && change_state {
+                DEADLINE.store(value as i32, Relaxed);
+                WRITES.fetch_add(1, Relaxed);
+            }
+        }
+
+        let _imports = crate::NATIVE_IMPORT_TEST.lock().unwrap();
+        crate::test_support::init_plugify_strings();
+        install_view_test_imports();
+        unsafe {
+            s2sdk::__s2sdk_GetClientActiveWeapon = Some(active);
+            s2sdk::__s2sdk_GetGameTickCount = Some(tick);
+            s2sdk::__s2sdk_GetEntityOwner = Some(owner);
+            s2sdk::__s2sdk_GetEntityClassname = Some(class);
+            s2sdk::__s2sdk_IsValidEntHandle = Some(valid);
+            s2sdk::__s2sdk_GetEntSchema2 = Some(read_field);
+            s2sdk::__s2sdk_SetEntSchema2 = Some(set_secondary);
+        }
+        let config =
+            Config::parse(r#"{"modes":[{"id":"no-scope","enabled":true,"name":"No scope","description":"No scope","combat":{"no_scope":true}}]}"#)
+                .unwrap();
+        let mode = config.modes[0].clone();
+        assert!(mode.no_scope);
+        let round = RoundController::new(None, Capabilities::default()).unwrap().generation();
+        let mut players = PlayerTracker::default();
+        players.connect(0);
+        let identity = players.spawn(0, 10, 20).unwrap();
+        let player = LivePlayer::resolve(0).unwrap();
+        let mut view = ViewEffects::capture(player, identity, round, &mode).unwrap();
+
+        for at in 100..104 {
+            TICK.store(at, Relaxed);
+            view.update(player, identity, round, &mode).unwrap();
+        }
+        assert_eq!((DEADLINE.load(Relaxed), WRITES.load(Relaxed)), (4196, 1));
+
+        TICK.store(2200, Relaxed);
+        view.update(player, identity, round, &mode).unwrap();
+        assert_eq!((DEADLINE.load(Relaxed), WRITES.load(Relaxed)), (6296, 2));
+
+        DEADLINE.store(2300, Relaxed); // Native deploy / another writer updates an active weapon.
+        TICK.store(2201, Relaxed);
+        view.update(player, identity, round, &mode).unwrap();
+        assert_eq!((DEADLINE.load(Relaxed), WRITES.load(Relaxed)), (6297, 3));
+
+        ACTIVE.store(31, Relaxed);
+        view.release_inactive_secondary(player, identity, round).unwrap();
+        assert_eq!((DEADLINE.load(Relaxed), WRITES.load(Relaxed)), (2300, 4));
+
+        ACTIVE.store(30, Relaxed);
+        view.update(player, identity, round, &mode).unwrap();
+        DEADLINE.store(2400, Relaxed);
+        view.restore().unwrap();
+        assert_eq!((DEADLINE.load(Relaxed), WRITES.load(Relaxed)), (2400, 5));
+
+        remove_view_test_imports();
+        unsafe {
+            s2sdk::__s2sdk_GetClientActiveWeapon = None;
+            s2sdk::__s2sdk_GetGameTickCount = None;
+            s2sdk::__s2sdk_GetEntityOwner = None;
+            s2sdk::__s2sdk_GetEntityClassname = None;
+        }
+    }
+
+    #[test]
+    fn crosshair_mask_updates_only_its_bit_and_preserves_an_originally_hidden_state() {
+        let unrelated = 2048;
+        let hidden = hud_mask(unrelated, CROSSHAIR_HUD_BIT, true);
+        assert_eq!(hidden, unrelated | CROSSHAIR_HUD_BIT);
+        assert_eq!(hud_mask(hidden, CROSSHAIR_HUD_BIT, false), unrelated);
+        assert_eq!(
+            hud_mask(unrelated | CROSSHAIR_HUD_BIT, CROSSHAIR_HUD_BIT, true),
+            unrelated | CROSSHAIR_HUD_BIT
+        );
+        assert_eq!(hud_mask(unrelated, ALL_HUD_BIT, true), unrelated | ALL_HUD_BIT);
+        assert_eq!(hud_mask(unrelated | ALL_HUD_BIT, ALL_HUD_BIT, false), unrelated);
+        assert_eq!(hud_mask(unrelated | CROSSHAIR_HUD_BIT, ALL_HUD_BIT, false), unrelated | CROSSHAIR_HUD_BIT);
+    }
+
+    #[test]
+    fn restoration_only_reclaims_values_still_equal_to_the_plugins_last_write() {
+        assert!(owns_value(150, 150));
+        assert!(!owns_value(90, 150));
+    }
+
+    #[test]
+    fn all_hud_and_crosshair_hide_immediately_and_restore_only_owned_bits() {
+        use funrounds_core::{Capabilities, Config, PlayerTracker, RoundController};
+
+        let _imports = crate::NATIVE_IMPORT_TEST.lock().unwrap();
+        crate::test_support::init_plugify_strings();
+        VIEW_TEST_OVERSIZED_FOV.store(0, Ordering::Relaxed);
+        VIEW_TEST_PLAYER_ONE_PAWN.store(20, Ordering::Relaxed);
+        let unrelated = 1 << 12;
+        VIEW_TEST_HUD_PAWN.store(unrelated, Ordering::Relaxed);
+        VIEW_TEST_HUD_NEW_PAWN.store(0, Ordering::Relaxed);
+        install_view_test_imports();
+
+        let mode = Config::parse(
+            r#"{
+    "modes": [
+        {
+            "id": "hud-all",
+            "enabled": true,
+            "name": "HUD all",
+            "description": "Hide the HUD and the crosshair",
+            "visual": {
+                "hide_hud": [
+                    "all",
+                    "crosshair"
+                ]
+            }
+        }
+    ]
+}"#,
+        )
+        .unwrap()
+        .modes
+        .remove(0);
+        let round = RoundController::new(None, Capabilities::default()).unwrap().generation();
+        let mut tracker = PlayerTracker::default();
+        tracker.connect(0);
+        let identity = tracker.spawn(0, 10, 20).unwrap();
+        let player = LivePlayer {
+            slot: 0,
+            controller_handle: 10,
+            pawn_handle: 20,
+        };
+
+        let mut view = ViewEffects::capture(player, identity, round, &mode).unwrap();
+        view.apply(player, round, &mode).unwrap();
+        assert_eq!(VIEW_TEST_HUD_PAWN.load(Ordering::Relaxed), unrelated | ALL_HUD_BIT | CROSSHAIR_HUD_BIT);
+
+        // Simulate another owner changing an unrelated bit while both selected bits are hidden.
+        let external = 1 << 15;
+        VIEW_TEST_HUD_PAWN.fetch_or(external, Ordering::Relaxed);
+        view.restore().unwrap();
+        assert_eq!(VIEW_TEST_HUD_PAWN.load(Ordering::Relaxed), unrelated | external);
+        VIEW_TEST_HUD_PAWN.fetch_or(ALL_HUD_BIT | CROSSHAIR_HUD_BIT, Ordering::Relaxed);
+        view.restore().unwrap();
+        assert_eq!(
+            VIEW_TEST_HUD_PAWN.load(Ordering::Relaxed),
+            unrelated | external | ALL_HUD_BIT | CROSSHAIR_HUD_BIT
+        );
+
+        // A later pawn captures its own baseline and leaves both pre-hidden bits alone.
+        let prehidden = ALL_HUD_BIT | CROSSHAIR_HUD_BIT | (1 << 13);
+        VIEW_TEST_PLAYER_ONE_PAWN.store(21, Ordering::Relaxed);
+        VIEW_TEST_HUD_NEW_PAWN.store(prehidden, Ordering::Relaxed);
+        tracker.connect(1);
+        let new_identity = tracker.spawn(1, 11, 21).unwrap();
+        let new_player = LivePlayer {
+            slot: 1,
+            controller_handle: 11,
+            pawn_handle: 21,
+        };
+        let all_only_mode = Config::parse(
+            r#"{
+    "modes": [
+        {
+            "id": "hud-all-prehidden",
+            "enabled": true,
+            "name": "HUD all pre-hidden",
+            "description": "Keep pre-hidden HUD state",
+            "visual": {
+                "hide_hud": [
+                    "all"
+                ]
+            }
+        }
+    ]
+}"#,
+        )
+        .unwrap()
+        .modes
+        .remove(0);
+        let mut new_view = ViewEffects::capture(new_player, new_identity, round, &mode).unwrap();
+        new_view.apply(new_player, round, &mode).unwrap();
+        assert_eq!(VIEW_TEST_HUD_NEW_PAWN.load(Ordering::Relaxed), prehidden);
+        VIEW_TEST_HUD_NEW_PAWN.fetch_or(external, Ordering::Relaxed);
+        new_view.restore().unwrap();
+        assert_eq!(VIEW_TEST_HUD_NEW_PAWN.load(Ordering::Relaxed), prehidden | external);
+
+        // If another owner clears the captured bit, the effect can re-hide it, but must not
+        // restore its old baseline after that owner clears the bit again.
+        let mut owned_after_external_clear = ViewEffects::capture(new_player, new_identity, round, &all_only_mode).unwrap();
+        VIEW_TEST_HUD_NEW_PAWN.store(prehidden & !ALL_HUD_BIT, Ordering::Relaxed);
+        owned_after_external_clear.apply(new_player, round, &all_only_mode).unwrap();
+        assert_eq!(VIEW_TEST_HUD_NEW_PAWN.load(Ordering::Relaxed), prehidden);
+        let external_clear = (prehidden & !ALL_HUD_BIT) | external;
+        VIEW_TEST_HUD_NEW_PAWN.store(external_clear, Ordering::Relaxed);
+        owned_after_external_clear.restore().unwrap();
+        assert_eq!(VIEW_TEST_HUD_NEW_PAWN.load(Ordering::Relaxed), external_clear);
+
+        // Losing the bit before the first restore releases ownership as well.
+        let baseline = unrelated | external;
+        VIEW_TEST_HUD_PAWN.store(baseline, Ordering::Relaxed);
+        let mut lost_ownership = ViewEffects::capture(player, identity, round, &all_only_mode).unwrap();
+        lost_ownership.apply(player, round, &all_only_mode).unwrap();
+        VIEW_TEST_HUD_PAWN.store(baseline, Ordering::Relaxed);
+        lost_ownership.restore().unwrap();
+        assert!(!lost_ownership.all_hud.unwrap().hidden_by_us);
+        VIEW_TEST_HUD_PAWN.fetch_or(ALL_HUD_BIT, Ordering::Relaxed);
+        lost_ownership.restore().unwrap();
+        assert_eq!(VIEW_TEST_HUD_PAWN.load(Ordering::Relaxed), baseline | ALL_HUD_BIT);
+
+        remove_view_test_imports();
+    }
+
+    #[test]
+    fn fov_restoration_follows_controller_lifetime_not_pawn_lifetime() {
+        use funrounds_core::{Capabilities, Config, PlayerTracker, RoundController};
+
+        let _imports = crate::NATIVE_IMPORT_TEST.lock().unwrap();
+        crate::test_support::init_plugify_strings();
+        VIEW_TEST_OLD_FOV.store(90, Ordering::Relaxed);
+        VIEW_TEST_NEW_FOV.store(110, Ordering::Relaxed);
+        VIEW_TEST_OVERSIZED_FOV.store(0, Ordering::Relaxed);
+        VIEW_TEST_PLAYER_ONE_PAWN.store(20, Ordering::Relaxed);
+        VIEW_TEST_HUD_PAWN.store(0, Ordering::Relaxed);
+        VIEW_TEST_HUD_NEW_PAWN.store(1 << 12, Ordering::Relaxed);
+        install_view_test_imports();
+
+        let mode = Config::parse(
+            r#"{
+    "modes": [
+        {
+            "id": "fov-life",
+            "enabled": true,
+            "name": "FOV life",
+            "description": "FOV belongs to the connection controller",
+            "visual": { "fov": 135, "hide_hud": ["all"] }
+        }
+    ]
+}"#,
+        )
+        .unwrap()
+        .modes
+        .remove(0);
+        let round = RoundController::new(None, Capabilities::default()).unwrap().generation();
+        let mut tracker = PlayerTracker::default();
+        tracker.connect(1);
+        let identity = tracker.spawn(1, 11, 20).unwrap();
+        let player = LivePlayer {
+            slot: 1,
+            controller_handle: 11,
+            pawn_handle: 20,
+        };
+
+        let mut view = ViewEffects::capture(player, identity, round, &mode).unwrap();
+        view.apply(player, round, &mode).unwrap();
+        assert_eq!(VIEW_TEST_NEW_FOV.load(Ordering::Relaxed), 135);
+        assert_eq!(VIEW_TEST_HUD_PAWN.load(Ordering::Relaxed), ALL_HUD_BIT);
+
+        assert!(tracker.death(1));
+        VIEW_TEST_PLAYER_ONE_PAWN.store(21, Ordering::Relaxed);
+        let next_identity = tracker.spawn(1, 11, 21).unwrap();
+        view.restore_after_life(true).unwrap();
+        assert_eq!(VIEW_TEST_NEW_FOV.load(Ordering::Relaxed), 110);
+        assert_eq!(VIEW_TEST_HUD_NEW_PAWN.load(Ordering::Relaxed), 1 << 12);
+
+        VIEW_TEST_NEW_FOV.store(90, Ordering::Relaxed);
+        let next_player = LivePlayer { pawn_handle: 21, ..player };
+        let mut external_override = ViewEffects::capture(next_player, next_identity, round, &mode).unwrap();
+        external_override.apply(next_player, round, &mode).unwrap();
+        VIEW_TEST_NEW_FOV.store(120, Ordering::Relaxed);
+        external_override.restore_after_life(true).unwrap();
+        assert_eq!(VIEW_TEST_NEW_FOV.load(Ordering::Relaxed), 120);
+
+        VIEW_TEST_NEW_FOV.store(90, Ordering::Relaxed);
+        let mut disconnected = ViewEffects::capture(next_player, next_identity, round, &mode).unwrap();
+        disconnected.apply(next_player, round, &mode).unwrap();
+        disconnected.restore_after_life(false).unwrap();
+        assert_eq!(VIEW_TEST_NEW_FOV.load(Ordering::Relaxed), 135);
+
+        remove_view_test_imports();
+    }
+
+    #[test]
+    fn takeover_restores_old_controller_fov_and_owns_new_controller_baseline() {
+        use funrounds_core::{Capabilities, Config, PlayerTracker, RoundController};
+
+        let _imports = crate::NATIVE_IMPORT_TEST.lock().unwrap();
+        crate::test_support::init_plugify_strings();
+        VIEW_TEST_OLD_FOV.store(90, Ordering::Relaxed);
+        VIEW_TEST_NEW_FOV.store(110, Ordering::Relaxed);
+        VIEW_TEST_OVERSIZED_FOV.store(0, Ordering::Relaxed);
+        VIEW_TEST_PLAYER_ONE_PAWN.store(20, Ordering::Relaxed);
+        VIEW_TEST_HUD_PAWN.store(0, Ordering::Relaxed);
+        VIEW_TEST_HUD_NEW_PAWN.store(0, Ordering::Relaxed);
+        install_view_test_imports();
+
+        let mode = Config::parse(
+            r#"{
+    "modes": [
+        {
+            "id": "fov-takeover",
+            "enabled": true,
+            "name": "FOV takeover",
+            "description": "Synthetic controller snapshot transfer",
+            "visual": {
+                "fov": 135,
+                "hide_hud": [
+                    "all"
+                ]
+            }
+        }
+    ]
+}"#,
+        )
+        .unwrap()
+        .modes
+        .remove(0);
+        let round = RoundController::new(None, Capabilities::default()).unwrap().generation();
+        let mut tracker = PlayerTracker::default();
+        tracker.connect(0);
+        tracker.connect(1);
+        let bot_identity = tracker.spawn(0, 10, 20).unwrap();
+        let connection = tracker.connection_identity(1).unwrap();
+        let adopted_identity = tracker.takeover_identity(connection, 20).unwrap();
+        let bot = LivePlayer {
+            slot: 0,
+            controller_handle: 10,
+            pawn_handle: 20,
+        };
+        let human = LivePlayer {
+            slot: 1,
+            controller_handle: 11,
+            pawn_handle: 20,
+        };
+        let mut view = ViewEffects::capture(bot, bot_identity, round, &mode).unwrap();
+        view.apply(bot, round, &mode).unwrap();
+        assert_eq!(VIEW_TEST_OLD_FOV.load(Ordering::Relaxed), 135);
+        assert_eq!(VIEW_TEST_HUD_PAWN.load(Ordering::Relaxed), ALL_HUD_BIT);
+
+        view.takeover(human, adopted_identity, round, &mode).unwrap();
+        assert_eq!(VIEW_TEST_OLD_FOV.load(Ordering::Relaxed), 90);
+        assert_eq!(VIEW_TEST_NEW_FOV.load(Ordering::Relaxed), 135);
+        assert_eq!(VIEW_TEST_HUD_PAWN.load(Ordering::Relaxed), ALL_HUD_BIT);
+        view.restore().unwrap();
+        assert_eq!(VIEW_TEST_NEW_FOV.load(Ordering::Relaxed), 110);
+        assert_eq!(VIEW_TEST_HUD_PAWN.load(Ordering::Relaxed), 0);
+
+        VIEW_TEST_OVERSIZED_FOV.store(i64::MAX, Ordering::Relaxed);
+        assert_eq!(
+            read_controller_handle_value(10, FOV_CLASS, FOV_FIELD),
+            Err(format!("invalid {FOV_CLASS}.{FOV_FIELD} value: {}", i64::MAX))
+        );
+        remove_view_test_imports();
+    }
 }

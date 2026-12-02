@@ -1,0 +1,29 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "$schema": {
+      "default": null,
+      "type": "string"
+    },
+    "chat_prefix_placeholder": {
+      "default": null,
+      "type": "string"
+    },
+    "messages": {
+      "additionalProperties": {
+        "type": "string"
+      },
+      "minProperties": 1,
+      "propertyNames": {
+        "pattern": "^[A-Za-z0-9_-]+(\\.[A-Za-z0-9_-]+)*$"
+      },
+      "type": "object"
+    }
+  },
+  "required": [
+    "messages"
+  ],
+  "title": "CatalogInput",
+  "type": "object"
+}

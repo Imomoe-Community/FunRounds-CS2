@@ -30,6 +30,25 @@ pub type _GetSchemaOffset = unsafe extern "C" fn(&Str, &Str) -> i32;
 #[unsafe(no_mangle)]
 pub static mut __s2sdk_GetSchemaOffset: Option<_GetSchemaOffset> = None;
 
+/// Retrieves the count of values that an entity schema's array can store.
+///
+/// # Arguments
+/// * `entity` - (ptr64): Pointer to the instance of the class where the value is to be set.
+/// * `className` - (string): The name of the class.
+/// * `memberName` - (string): The name of the schema member.
+///
+/// # Returns - (int32):
+/// Size of array (in elements) or 0 if schema is not an array.
+#[track_caller]
+#[allow(dead_code, non_snake_case)]
+pub fn GetEntSchemaArraySize2(entity: usize, className: &Str, memberName: &Str) -> i32 {
+    unsafe { __s2sdk_GetEntSchemaArraySize2.expect("GetEntSchemaArraySize2 function was not found")(entity, className, memberName) }
+}
+pub type _GetEntSchemaArraySize2 = unsafe extern "C" fn(usize, &Str, &Str) -> i32;
+#[allow(dead_code, non_upper_case_globals)]
+#[unsafe(no_mangle)]
+pub static mut __s2sdk_GetEntSchemaArraySize2: Option<_GetEntSchemaArraySize2> = None;
+
 /// Retrieves an integer value from an entity's schema.
 ///
 /// # Arguments

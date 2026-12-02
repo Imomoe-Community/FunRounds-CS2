@@ -8,13 +8,13 @@ use plugify::Vec3;
 #[derive(Default)]
 pub(super) struct State {
     entries: HashMap<i32, Entry>,
-    executing: Option<PlayerTask>,
+    executing: Option<(PlayerTask, PlayerIdentity)>,
 }
 struct Entry {
     task: PlayerTask,
     team: i32,
     counter: TeamkillCounter,
-    pending: bool,
+    pending: Option<PlayerIdentity>,
 }
 #[derive(Clone, Copy)]
 pub(crate) struct Action {
@@ -22,6 +22,7 @@ pub(crate) struct Action {
     pub origin: Vec3,
     task: PlayerTask,
     team: i32,
+    victim: PlayerIdentity,
 }
 impl Action {
     pub(super) fn involves(self, slots: &[i32]) -> bool {
@@ -65,7 +66,7 @@ impl Runtime {
     pub(super) fn is_teamkill_punishment(&self, slot: i32) -> bool {
         self.teamkills
             .executing
-            .is_some_and(|task| task.player.slot == slot && self.players.identity(slot) == Some(task.player))
+            .is_some_and(|(task, _)| task.player.slot == slot && self.players.identity(slot) == Some(task.player))
     }
 
     pub(super) fn count_teamkill(&mut self, victim: i32, attacker: i32) {
@@ -81,7 +82,7 @@ impl Runtime {
         }
         let Some(task) = self.combat_task(player) else { return };
         let team = s2sdk::GetClientTeam(attacker) as i32;
-        if !matches!(team, 2 | 3) || s2sdk::GetClientTeam(victim) as i32 != team {
+        if !matches!(team, 2 | 3) || victim < 0 || !s2sdk::IsClientInGame(victim) || s2sdk::GetClientTeam(victim) as i32 != team {
             return;
         }
         match shooting::teammates_are_friendly() {
@@ -97,22 +98,23 @@ impl Runtime {
             task,
             team,
             counter: TeamkillCounter::default(),
-            pending: false,
+            pending: None,
         });
         if entry.task != task || entry.team != team {
             *entry = Entry {
                 task,
                 team,
                 counter: TeamkillCounter::default(),
-                pending: false,
+                pending: None,
             };
         }
-        if !entry.pending && entry.counter.record(victim_identity, limit) {
-            entry.pending = true;
+        if entry.pending.is_none() && entry.counter.record(victim_identity, limit) {
+            entry.pending = Some(victim_identity);
             self.engine_actions.push(EngineAction::Teamkill(Action {
                 player,
                 task,
                 team,
+                victim: victim_identity,
                 origin: s2sdk::GetEntityAbsOrigin(player.pawn_handle),
             }));
         }
@@ -135,7 +137,7 @@ impl Runtime {
                 .teamkills
                 .entries
                 .get(&action.player.slot)
-                .is_some_and(|entry| entry.task == action.task && entry.pending)
+                .is_some_and(|entry| entry.task == action.task && entry.team == action.team && entry.pending == Some(action.victim))
         {
             return Ok(false);
         }
@@ -156,23 +158,38 @@ impl Runtime {
     }
 
     pub(crate) fn begin_teamkill(&mut self, action: Action) -> bool {
-        match self.teamkill_action_valid_inner(action) {
-            Ok(true) => {}
-            Ok(false) => return false,
-            Err(error) => {
-                self.handle_fault(Fault::mechanism(Mechanism::TeamkillPunishment, error));
-                return false;
-            }
+        if self.teamkills.executing == Some((action.task, action.victim)) {
+            return false;
         }
-        self.teamkills.executing = Some(action.task);
+        if !self.can_punish_teamkill(action) {
+            self.finish_teamkill(action);
+            return false;
+        }
+        self.teamkills.executing = Some((action.task, action.victim));
         true
     }
+
+    pub(crate) fn can_punish_teamkill(&mut self, action: Action) -> bool {
+        match self.teamkill_action_valid_inner(action) {
+            Ok(valid) => valid,
+            Err(error) => {
+                self.handle_fault(Fault::mechanism(Mechanism::TeamkillPunishment, error));
+                false
+            }
+        }
+    }
+
     pub(crate) fn finish_teamkill(&mut self, action: Action) {
-        if self.teamkills.executing == Some(action.task) {
+        if self.teamkills.executing == Some((action.task, action.victim)) {
             self.teamkills.executing = None;
         }
-        if let Some(entry) = self.teamkills.entries.get_mut(&action.player.slot).filter(|e| e.task == action.task) {
-            entry.pending = false;
+        if let Some(entry) = self
+            .teamkills
+            .entries
+            .get_mut(&action.player.slot)
+            .filter(|e| e.task == action.task && e.team == action.team && e.pending == Some(action.victim))
+        {
+            entry.pending = None;
         }
     }
     pub(super) fn forget_teamkill(&mut self, slot: i32) {
@@ -189,7 +206,7 @@ impl Runtime {
             {
                 transferred = Some(Entry {
                     task,
-                    pending: false,
+                    pending: None,
                     ..entry
                 });
             }

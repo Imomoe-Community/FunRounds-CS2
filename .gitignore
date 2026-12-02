@@ -2,6 +2,7 @@
 /.work/
 /dist/
 /local/
+__pycache__/
 *.log
 *.dmp
 *.mdmp
