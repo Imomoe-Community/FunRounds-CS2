@@ -2,30 +2,36 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 use super::*;
-use funrounds_core::GrenadeKind;
+use funrounds_core::{GrenadeKind, RandomGrenadeFuseKind};
 use plugify::Vec3;
 use std::cmp::Ordering;
+
+mod random_fuse;
+use random_fuse::{Plan as RandomGrenadeFusePlan, State as RandomFuse};
+pub(crate) use random_fuse::{RandomFuseRelease, RandomGrenadeFuseAction, execute_random_fuse_release, execute_random_grenade_fuse};
 
 const PROJECTILE_CLASS: &str = "CBaseCSGrenadeProjectile";
 const TRACE_MASK: i32 = 798785;
 const GUIDANCE_FUSE_HOLD_GRACE_SECONDS: f64 = 0.5;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct Source {
     task: PlayerTask,
     player: LivePlayer,
     kind: GrenadeKind,
     tick: i32,
     team: i32,
+    random_grenade_fuse: Option<RandomGrenadeFusePlan>,
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct GuidanceSpawn {
     handle: i32,
+    class: &'static str,
     tick: i32,
     epoch: u64,
     game_time: f32,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct GuidanceThrow {
     source: Source,
     epoch: u64,
@@ -37,10 +43,11 @@ pub(crate) struct SpawnObservation {
     pub(crate) epoch: u64,
     pub(crate) game_time: f32,
 }
-impl From<SpawnObservation> for GuidanceSpawn {
-    fn from(observation: SpawnObservation) -> Self {
+impl GuidanceSpawn {
+    fn from_observation(observation: SpawnObservation, class: &'static str) -> Self {
         Self {
             handle: observation.handle,
+            class,
             tick: observation.tick,
             epoch: observation.epoch,
             game_time: observation.game_time,
@@ -55,9 +62,14 @@ struct GuidanceFusePause {
     confirmed: bool,
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
+enum Seeker {
+    Searching,
+    Tracking(LivePlayer, PlayerTask),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct Guidance {
-    target: LivePlayer,
-    target_task: PlayerTask,
+    seeker: Seeker,
     spawned_at: f32,
     last_game_time: f32,
     force_retarget: bool,
@@ -75,6 +87,7 @@ struct Grenade {
     claimed: bool,
     guidance: Option<Guidance>,
     guidance_fuse: Option<GuidanceFusePause>,
+    random_fuse: Option<RandomFuse>,
 }
 
 fn merge_proximity_grenade(grenades: &mut HashMap<i32, Grenade>, handle: i32, source: Source) -> bool {
@@ -86,41 +99,32 @@ fn merge_proximity_grenade(grenades: &mut HashMap<i32, Grenade>, handle: i32, so
                 claimed: false,
                 guidance: None,
                 guidance_fuse: None,
+                random_fuse: source.random_grenade_fuse.map(RandomFuse::new),
             });
             true
         }
         std::collections::hash_map::Entry::Occupied(entry) => {
             let existing = entry.get();
-            if existing.source.task != source.task || existing.source.player != source.player || existing.source.kind != source.kind {
-                return false;
-            }
-            true
+            existing.source.task == source.task && existing.source.player == source.player && existing.source.kind == source.kind
         }
     }
 }
 
-fn merge_guidance_association(
-    grenades: &mut HashMap<i32, Grenade>,
-    handle: i32,
-    source: Source,
-    selected: Option<(LivePlayer, PlayerTask)>,
-    spawned_at: f32,
-    game_time: f32,
-) -> bool {
+fn merge_guidance_association(grenades: &mut HashMap<i32, Grenade>, handle: i32, source: Source, spawned_at: f32, game_time: f32) -> bool {
     let entry = grenades.entry(handle).or_insert_with(|| Grenade {
         source,
         waiting: None,
         claimed: false,
         guidance: None,
         guidance_fuse: None,
+        random_fuse: source.random_grenade_fuse.map(RandomFuse::new),
     });
-    if entry.source.task != source.task || entry.source.player != source.player || entry.source.kind != GrenadeKind::He {
+    if entry.source.task != source.task || entry.source.player != source.player || entry.source.kind != source.kind {
         return false;
     }
     if !entry.claimed {
-        entry.guidance = selected.map(|(target, target_task)| Guidance {
-            target,
-            target_task,
+        entry.guidance = Some(Guidance {
+            seeker: Seeker::Searching,
             spawned_at,
             last_game_time: game_time,
             force_retarget: false,
@@ -179,17 +183,16 @@ fn remaining_guidance_budget(spawned_at: f32, now: f32, max_guidance_seconds: f3
     (elapsed >= 0.0 && remaining.is_finite() && remaining > 0.0).then_some(remaining)
 }
 
-fn retarget_guidance(guidance: &mut Guidance, target: LivePlayer, target_task: PlayerTask) {
-    guidance.target = target;
-    guidance.target_task = target_task;
+impl Guidance {
+    fn matches_action(self, action: GuidanceAction) -> bool {
+        self.seeker == Seeker::Tracking(action.target, action.target_task) && self.last_game_time == action.game_time
+    }
 }
 
 fn request_guidance_retarget(grenades: &mut HashMap<i32, Grenade>, action: GuidanceAction) -> bool {
     if let Some(grenade) = grenades.get_mut(&action.handle)
         && grenade.source == action.source
-        && grenade.guidance.is_some_and(|guidance| {
-            guidance.target == action.target && guidance.target_task == action.target_task && guidance.last_game_time == action.game_time
-        })
+        && grenade.guidance.is_some_and(|guidance| guidance.matches_action(action))
     {
         grenade.guidance.as_mut().expect("matched guidance").force_retarget = true;
         return true;
@@ -205,6 +208,7 @@ pub(super) struct State {
     guidance_spawns: Vec<GuidanceSpawn>,
     guidance_throws: Vec<GuidanceThrow>,
     grenades: HashMap<i32, Grenade>,
+    native_releases: Vec<RandomFuseRelease>,
     impulse_hits: HashMap<i32, Vec<PlayerIdentity>>,
 }
 
@@ -223,11 +227,12 @@ pub(crate) struct GuidanceAction {
     handle: i32,
     target: LivePlayer,
     target_task: PlayerTask,
-    settings: funrounds_core::HeGuidanceSettings,
+    settings: funrounds_core::GrenadeGuidanceSettings,
     delta_seconds: f32,
     game_time: f32,
-    fuse_pause: GuidanceFusePause,
+    fuse_pause: Option<GuidanceFusePause>,
     pause_fuse: bool,
+    random_hold_deadline: Option<f64>,
 }
 impl GuidanceAction {
     pub(super) fn involves(self, slots: &[i32]) -> bool {
@@ -239,6 +244,7 @@ pub(crate) struct GuidanceFuseRestoreAction {
     source: Source,
     handle: i32,
     fuse_pause: GuidanceFusePause,
+    restore_deadline: Option<f64>,
 }
 impl Action {
     pub(super) fn involves(self, slots: &[i32]) -> bool {
@@ -278,7 +284,7 @@ pub(super) fn probe(events: &EventCapabilities, caps: &mut funrounds_core::Capab
         __s2sdk_IsClientInGame, __s2sdk_IsClientAlive, __s2sdk_GetClientHealth, __s2sdk_GetMaxClients,
         __s2sdk_IsValidEntHandle, __s2sdk_GetEntityClassname, __s2sdk_EntHandleToEntPointer,
         __s2sdk_GetEntSchemaEnt2, __s2sdk_GetEntityAbsOrigin, __s2sdk_GetClientAbsOrigin,
-        __s2sdk_GetClientEyePosition, __s2sdk_TraceLine, __s2sdk_GetClientTeam, __s2sdk_GetGameTickCount,
+        __s2sdk_GetClientEyePosition, __s2sdk_GetClientEyeAngles, __s2sdk_TraceLine, __s2sdk_GetClientTeam, __s2sdk_GetGameTickCount,
         __s2sdk_GetGameTime, __s2sdk_FindConVar, __s2sdk_GetConVarValue, __s2sdk_PlayerSlotToEntHandle,
         __s2sdk_GetClientPawn, __s2sdk_EntPointerToEntHandle,
         __s2sdk_GetEntSchema2, __s2sdk_GetEntSchemaFloat2, __s2sdk_GetEntityAbsVelocity, __s2sdk_SetEntityAbsVelocity,
@@ -290,25 +296,67 @@ pub(super) fn probe(events: &EventCapabilities, caps: &mut funrounds_core::Capab
     guidance.schema("CBaseGrenade", "m_hThrower");
     guidance.schema("CBasePlayerPawn", "m_hController");
     guidance.schema(PROJECTILE_CLASS, "m_flDetonateTime");
-    caps.he_guidance = guidance.record("he_guidance", reasons);
+    caps.grenade_guidance = guidance.record("grenade_guidance", reasons);
+    let mut random_he = common.clone();
+    crate::capability::imports!(random_he; __s2sdk_GetEntSchemaFloat2, __s2sdk_SetEntSchemaFloat2);
+    random_he.schema(PROJECTILE_CLASS, "m_flDetonateTime");
+    random_he.require(
+        unsafe { crate::imomoe_native_base::__imomoe_native_base_HasGrenadeDetonateSupport }.is_some_and(|query| unsafe { query(4) }),
+        "native:typed_he_detonation",
+    );
+    random_he.require(
+        unsafe { crate::imomoe_native_base::__imomoe_native_base_DetonateGrenade }.is_some(),
+        "native:DetonateGrenade",
+    );
+    random_he.require(
+        unsafe { crate::imomoe_native_base::__imomoe_native_base_GetGrenadeDetonationState }.is_some(),
+        "native:GetGrenadeDetonationState",
+    );
+    caps.random_grenade_fuse = random_he.record("random_grenade_fuse", reasons);
+    let support = unsafe { crate::imomoe_native_base::__imomoe_native_base_HasGrenadeDetonateSupport };
+    let state = unsafe { crate::imomoe_native_base::__imomoe_native_base_GetGrenadeDetonationState };
+    let hold = unsafe { crate::imomoe_native_base::__imomoe_native_base_SetGrenadeDetonationHold };
+    for kind in [
+        GrenadeKind::Flash,
+        GrenadeKind::Smoke,
+        GrenadeKind::Molotov,
+        GrenadeKind::Incendiary,
+        GrenadeKind::Decoy,
+    ] {
+        if state.is_some() && support.is_some_and(|query| unsafe { query(typed_grenade_kind(kind)) }) {
+            caps.guidance_terminal_observers.insert(kind);
+            if caps.random_grenade_fuse && (uses_schema_deadline(kind) || hold.is_some()) {
+                caps.extended_random_fuse.insert(kind);
+            }
+        }
+    }
+    caps.typed_grenade_duds = unsafe { crate::imomoe_native_base::__imomoe_native_base_CreateGrenadeDud }.is_some();
+    let mut dud = crate::capability::Probe::default();
+    crate::capability::imports!(dud; __s2sdk_IsValidEntHandle, __s2sdk_EntHandleToEntPointer,
+        __s2sdk_GetEntSchemaEnt2, __s2sdk_GetEntSchema2, __s2sdk_GetEntityAbsOrigin, __s2sdk_GetGameTime, __s2sdk_RemoveEntity);
+    dud.schema("CBaseEntity", "m_hGroundEntity");
+    dud.schema("CEntityInstance", "m_pEntity");
+    dud.schema("CEntityIdentity", "m_flags");
+    caps.he_dud_conversion = dud.record("he_dud_landing", reasons);
     for (kind, capability, name) in [
         (1, &mut caps.proximity_smoke, "proximity_smoke"),
         (2, &mut caps.proximity_molotov, "proximity_molotov"),
         (3, &mut caps.proximity_incendiary, "proximity_incendiary"),
+        (6, &mut caps.proximity_decoy, "proximity_decoy"),
     ] {
         let mut probe = common.clone();
         probe.require(
-            unsafe { crate::funrounds_native::__funrounds_native_HasGrenadeDetonateSupport }.is_some_and(|query| unsafe { query(kind) }),
+            unsafe { crate::imomoe_native_base::__imomoe_native_base_HasGrenadeDetonateSupport }.is_some_and(|query| unsafe { query(kind) }),
             "native:typed_grenade_detonation",
         );
-        if kind == 1 {
+        if matches!(kind, 1 | 6) {
             probe.require(
-                unsafe { crate::funrounds_native::__funrounds_native_DetonateGrenade }.is_some(),
+                unsafe { crate::imomoe_native_base::__imomoe_native_base_DetonateGrenade }.is_some(),
                 "native:DetonateGrenade",
             );
         } else {
             probe.require(
-                unsafe { crate::funrounds_native::__funrounds_native_GetGrenadeDetonationState }.is_some(),
+                unsafe { crate::imomoe_native_base::__imomoe_native_base_GetGrenadeDetonationState }.is_some(),
                 "native:GetGrenadeDetonationState",
             );
             crate::capability::imports!(probe; __s2sdk_GetEntityAbsVelocity, __s2sdk_SetEntityAbsVelocity);
@@ -327,13 +375,31 @@ fn classname(kind: GrenadeKind) -> &'static str {
     }
 }
 
-fn native_kind(kind: GrenadeKind) -> Option<i32> {
-    match kind {
-        GrenadeKind::Smoke => Some(1),
-        GrenadeKind::Molotov => Some(2),
-        GrenadeKind::Incendiary => Some(3),
+fn projectile_class(name: &str) -> Option<&'static str> {
+    match name {
+        "hegrenade_projectile" => Some("hegrenade_projectile"),
+        "flashbang_projectile" => Some("flashbang_projectile"),
+        "smokegrenade_projectile" => Some("smokegrenade_projectile"),
+        "molotov_projectile" => Some("molotov_projectile"),
+        "decoy_projectile" => Some("decoy_projectile"),
         _ => None,
     }
+}
+
+pub(super) fn typed_grenade_kind(kind: GrenadeKind) -> i32 {
+    match kind {
+        GrenadeKind::Smoke => 1,
+        GrenadeKind::Molotov => 2,
+        GrenadeKind::Incendiary => 3,
+        GrenadeKind::He => 4,
+        GrenadeKind::Flash => 5,
+        GrenadeKind::Decoy => 6,
+    }
+}
+
+fn native_detonation_state(handle: i32, kind: GrenadeKind) -> Option<i32> {
+    let query = unsafe { crate::imomoe_native_base::__imomoe_native_base_GetGrenadeDetonationState }?;
+    Some(unsafe { query(handle, typed_grenade_kind(kind)) })
 }
 
 fn thrower(handle: i32) -> i32 {
@@ -345,16 +411,12 @@ fn thrower(handle: i32) -> i32 {
     )
 }
 
-fn all_projectiles() -> Vec<i32> {
-    [
-        "hegrenade_projectile",
-        "flashbang_projectile",
-        "smokegrenade_projectile",
-        "molotov_projectile",
-    ]
-    .into_iter()
-    .flat_map(game::entity_handles)
-    .collect()
+fn all_projectiles() -> impl Iterator<Item = i32> {
+    std::iter::successors(Some(s2sdk::GetFirstActiveEntity()), |&handle| {
+        s2sdk::IsValidEntHandle(handle).then(|| s2sdk::GetNextActiveEntity(handle))
+    })
+    .take_while(|&handle| s2sdk::IsValidEntHandle(handle))
+    .filter(|&handle| projectile_class(s2sdk::GetEntityClassname(handle).as_str()).is_some())
 }
 
 fn guidance_tick_pair(throw_tick: i32, spawn_tick: i32) -> bool {
@@ -445,7 +507,7 @@ fn guidance_candidate_pairs(
     let mut candidates = Vec::new();
     for (throw_index, source) in throws.iter().enumerate() {
         for (spawn_index, spawn) in spawns.iter().enumerate() {
-            if source.source.kind == GrenadeKind::He
+            if spawn.class == classname(source.source.kind)
                 && source.epoch == epoch
                 && source.source.task.round == round
                 && spawn.epoch == epoch
@@ -464,6 +526,10 @@ fn guidance_target_order(left: (f64, i32, i32), right: (f64, i32, i32)) -> Order
         .total_cmp(&right.0)
         .then_with(|| left.1.cmp(&right.1))
         .then_with(|| left.2.cmp(&right.2))
+}
+
+fn uses_schema_deadline(kind: GrenadeKind) -> bool {
+    matches!(kind, GrenadeKind::He | GrenadeKind::Flash)
 }
 
 fn grenade_detonate_deadline(handle: i32) -> f64 {
@@ -496,9 +562,9 @@ impl Runtime {
 
     fn proximity_source_current(&self, source: Source) -> bool {
         self.proximity_active()
-            && s2sdk::GetClientTeam(source.player.slot) as i32 == source.team
             && self.controllers.get(&source.player.slot) == Some(&source.player.controller_handle)
             && LivePlayer::resolve_present(source.player.slot) == Some(source.player)
+            && s2sdk::GetClientTeam(source.player.slot) as i32 == source.team
             && self
                 .players
                 .validates_damage_source(source.task, self.controller.generation(), source.player.pawn_handle as u32)
@@ -506,11 +572,15 @@ impl Runtime {
     }
 
     fn guidance_source_current(&self, source: Source) -> bool {
-        source.kind == GrenadeKind::He
-            && self.he_guidance_active()
-            && s2sdk::GetClientTeam(source.player.slot) as i32 == source.team
+        self.grenade_guidance_active()
+            && self
+                .controller
+                .current_mode()
+                .and_then(|mode| mode.grenade_guidance)
+                .is_some_and(|settings| settings.grenades.contains(source.kind))
             && self.controllers.get(&source.player.slot) == Some(&source.player.controller_handle)
             && LivePlayer::resolve(source.player.slot) == Some(source.player)
+            && s2sdk::GetClientTeam(source.player.slot) as i32 == source.team
             && self.combat_task(source.player) == Some(source.task)
             && self
                 .players
@@ -519,18 +589,36 @@ impl Runtime {
     }
 
     pub(super) fn observe_proximity_throw(&mut self, slot: i32, kind: Option<GrenadeKind>) {
-        self.sync_he_guidance_spawn_epoch();
-        let guidance_enabled = self.he_guidance_active();
+        if kind == Some(GrenadeKind::Decoy) && self.controller.current_mode().is_some_and(|mode| mode.dodgeball) {
+            return;
+        }
+        self.sync_grenade_guidance_spawn_epoch();
+        let guidance_enabled = self.grenade_guidance_active();
         let proximity_enabled = self.proximity_active();
+        let random_enabled = self.random_fuse_active()
+            && kind.is_some_and(|kind| {
+                self.controller
+                    .current_mode()
+                    .and_then(|mode| mode.random_grenade_fuse.as_ref())
+                    .is_some_and(|settings| settings.grenades.contains(kind))
+            });
         let old_path_kind = kind.filter(|kind| {
-            proximity_enabled
+            (proximity_enabled
                 && self
                     .controller
                     .current_mode()
-                    .is_some_and(|mode| mode.proximity_fuse.as_ref().is_some_and(|settings| settings.grenades.contains(kind)))
+                    .is_some_and(|mode| mode.proximity_fuse.as_ref().is_some_and(|settings| settings.grenades.contains(kind))))
+                || random_enabled
         });
-        let guidance_he = guidance_enabled && kind == Some(GrenadeKind::He);
-        let Some(kind) = old_path_kind.or_else(|| guidance_he.then_some(GrenadeKind::He)) else {
+        let guided_kind = kind.filter(|kind| {
+            guidance_enabled
+                && self
+                    .controller
+                    .current_mode()
+                    .and_then(|mode| mode.grenade_guidance)
+                    .is_some_and(|settings| settings.grenades.contains(*kind))
+        });
+        let Some(kind) = old_path_kind.or(guided_kind) else {
             return;
         };
         let Some(player) = LivePlayer::resolve(slot) else { return };
@@ -545,19 +633,61 @@ impl Runtime {
             kind,
             tick,
             team: s2sdk::GetClientTeam(slot) as i32,
+            random_grenade_fuse: if random_enabled {
+                self.controller
+                    .current_mode()
+                    .and_then(|mode| mode.random_grenade_fuse.as_ref())
+                    .and_then(|settings| {
+                        let choice = settings.sample(&mut self.rng)?;
+                        let now = f64::from(s2sdk::GetGameTime());
+                        let deadline = f64::from((now + f64::from(choice.seconds)) as f32);
+                        (now.is_finite() && deadline.is_finite()).then_some(RandomGrenadeFusePlan {
+                            choice,
+                            started_at: now,
+                            deadline,
+                            guidance_first: settings.guidance_first,
+                            dud_after_landing_seconds: settings.dud_after_landing_seconds,
+                        })
+                    })
+            } else {
+                None
+            },
         };
-        if old_path_kind.is_some() && !self.match_proximity_throw(source) {
-            self.proximity.pending.push(source);
+        if old_path_kind.is_some() {
+            if let Some(handle) = self.match_proximity_throw(source) {
+                if let Some(plan) = source.random_grenade_fuse.filter(|plan| plan.choice.seconds == 0.0) {
+                    let priority = self.random_he_has_ready_priority(source, handle, plan);
+                    match priority {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            if let Some(mut grenade) = self.proximity.grenades.remove(&handle) {
+                                self.queue_random_terminal_action(&mut grenade, handle, plan.started_at as f32, false, true);
+                                self.proximity.grenades.insert(handle, grenade);
+                            }
+                        }
+                        Err(error) => self.handle_fault(Fault::mechanism(Mechanism::RandomGrenadeFuse, error)),
+                    }
+                }
+                if source.random_grenade_fuse.is_some()
+                    && let Some(mut grenade) = self.proximity.grenades.remove(&handle)
+                {
+                    let extension = self.random_fuse_extension(&mut grenade, handle, s2sdk::GetGameTime(), true, None);
+                    self.engine_actions.extend(extension);
+                    self.proximity.grenades.insert(handle, grenade);
+                }
+            } else {
+                self.proximity.pending.push(source);
+            }
         }
-        if guidance_he {
+        if guided_kind.is_some() {
             self.proximity.guidance_throws.push(GuidanceThrow {
                 source,
-                epoch: crate::HE_GUIDANCE_SPAWN_EPOCH.load(std::sync::atomic::Ordering::Acquire),
+                epoch: crate::GRENADE_GUIDANCE_SPAWN_EPOCH.load(std::sync::atomic::Ordering::Acquire),
             });
         }
     }
 
-    fn match_proximity_throw(&mut self, source: Source) -> bool {
+    fn match_proximity_throw(&mut self, source: Source) -> Option<i32> {
         let candidates: Vec<_> = game::entity_handles(classname(source.kind))
             .into_iter()
             .filter(|handle| {
@@ -574,13 +704,20 @@ impl Runtime {
         if let [handle] = candidates.as_slice() {
             self.proximity.known.insert(*handle);
             self.proximity.recent.remove(handle);
-            if !merge_proximity_grenade(&mut self.proximity.grenades, *handle, source) {
-                log(&format!(
-                    "proximity association conflicts with existing projectile owner: handle={handle} slot={}",
-                    source.player.slot
-                ));
+            if merge_proximity_grenade(&mut self.proximity.grenades, *handle, source) {
+                Some(*handle)
+            } else {
+                crate::logging::player_warning(
+                    "grenade",
+                    source.task.player,
+                    "proximity_owner_conflict",
+                    &format!(
+                        "proximity association conflicts with existing projectile owner: handle={handle} slot={}",
+                        source.player.slot
+                    ),
+                );
+                None
             }
-            true
         } else {
             // Multiple unclaimed projectiles cannot be attributed to one real
             // throw. Never choose an arbitrary entity or infer its grenade kind.
@@ -591,44 +728,64 @@ impl Runtime {
                     "ambiguous projectile source; native grenades left unchanged",
                 ));
             }
-            false
+            None
         }
     }
 
-    fn queue_guidance_fuse_restore(&mut self, handle: i32, source: Source, fuse_pause: GuidanceFusePause) {
-        let action = GuidanceFuseRestoreAction { source, handle, fuse_pause };
+    fn queue_guidance_fuse_restore(&mut self, handle: i32, source: Source, fuse_pause: GuidanceFusePause, restore_deadline: Option<f64>) {
+        let action = GuidanceFuseRestoreAction {
+            source,
+            handle,
+            fuse_pause,
+            restore_deadline,
+        };
         if !self
             .engine_actions
             .iter()
-            .any(|queued| matches!(queued, EngineAction::HeGuidanceFuseRestore(existing) if *existing == action))
+            .any(|queued| matches!(queued, EngineAction::GrenadeGuidanceFuseRestore(existing) if *existing == action))
         {
-            self.engine_actions.push(EngineAction::HeGuidanceFuseRestore(action));
+            self.engine_actions.push(EngineAction::GrenadeGuidanceFuseRestore(action));
         }
     }
 
-    fn stop_grenade_guidance(&mut self, handle: i32) {
-        let Some((source, fuse_pause)) = self.proximity.grenades.get_mut(&handle).map(|grenade| {
-            grenade.guidance = None;
-            (grenade.source, grenade.guidance_fuse)
+    fn stop_grenade_guidance(&mut self, handle: i32, restore_original: bool) {
+        let Some((source, fuse_pause, had_guidance, release)) = self.proximity.grenades.get_mut(&handle).map(|grenade| {
+            let had_guidance = grenade.guidance.take().is_some();
+            let release = restore_original.then(|| grenade.take_native_hold(handle)).flatten();
+            (grenade.source, grenade.guidance_fuse, had_guidance, release)
         }) else {
             return;
         };
-        if let Some(fuse_pause) = fuse_pause {
-            self.queue_guidance_fuse_restore(handle, source, fuse_pause);
+        if let Some(release) = release {
+            self.queue_random_fuse_release(release);
+        }
+        if let Some(fuse_pause) = fuse_pause.filter(|_| restore_original || had_guidance) {
+            self.release_guidance_fuse(handle, source, fuse_pause, restore_original);
         }
     }
 
-    fn stop_all_guidance(&mut self) {
+    fn release_guidance_fuse(&mut self, handle: i32, source: Source, fuse_pause: GuidanceFusePause, restore_original: bool) {
+        if !restore_original && self.random_fuse_current(source) {
+            if let Some(fuse) = self.proximity.grenades.get_mut(&handle).and_then(|grenade| grenade.random_fuse.as_mut()) {
+                fuse.release_guidance_hold();
+            }
+        } else {
+            let restore_deadline = source.random_grenade_fuse.map(|_| fuse_pause.native_deadline);
+            self.queue_guidance_fuse_restore(handle, source, fuse_pause, restore_deadline);
+        }
+    }
+
+    fn stop_all_guidance(&mut self, restore_original: bool) {
         self.proximity.guidance_throws.clear();
         self.proximity.guidance_spawns.clear();
         let handles = self.proximity.grenades.keys().copied().collect::<Vec<_>>();
         for handle in handles {
-            self.stop_grenade_guidance(handle);
+            self.stop_grenade_guidance(handle, restore_original);
         }
     }
 
     fn reset_proximity_preserving_fuse_recovery(&mut self) {
-        self.stop_all_guidance();
+        self.stop_all_guidance(true);
         self.proximity.pending.clear();
         self.proximity.known.clear();
         self.proximity.recent.clear();
@@ -638,22 +795,29 @@ impl Runtime {
         self.proximity.grenades.retain(|_, grenade| grenade.guidance_fuse.is_some());
     }
 
-    pub(super) fn stop_he_guidance_for_cleanup(&mut self) {
+    pub(super) fn stop_grenade_guidance_for_cleanup(&mut self) {
         self.proximity.impulse_hits.clear();
         self.reset_proximity_preserving_fuse_recovery();
     }
 
     pub(super) fn has_guidance_fuse_recovery(&self) -> bool {
-        self.proximity.grenades.values().any(|grenade| grenade.guidance_fuse.is_some())
+        !self.proximity.native_releases.is_empty() || self.proximity.grenades.values().any(|grenade| grenade.guidance_fuse.is_some())
+    }
+
+    #[cfg(test)]
+    pub(super) fn update_proximity(&mut self, tick: i32) {
+        self.update_proximity_with_spawned_entities(tick, &[]);
     }
 
     pub(super) fn update_proximity_with_spawned_entities(&mut self, tick: i32, spawned_entities: &[SpawnObservation]) {
-        self.sync_he_guidance_spawn_epoch();
+        self.sync_grenade_guidance_spawn_epoch();
         self.proximity.impulse_hits.retain(|handle, _| s2sdk::IsValidEntHandle(*handle));
         let proximity_active = self.proximity_active();
-        let guidance_active = self.he_guidance_active();
-        let guidance_epoch = crate::HE_GUIDANCE_SPAWN_EPOCH.load(std::sync::atomic::Ordering::Acquire);
-        if !proximity_active && !guidance_active {
+        let fuse_tracking_active = proximity_active || self.random_fuse_active();
+        let guidance_active = self.grenade_guidance_active();
+        let guidance_epoch = crate::GRENADE_GUIDANCE_SPAWN_EPOCH.load(std::sync::atomic::Ordering::Acquire);
+        let mut random_handles = Vec::new();
+        if !fuse_tracking_active && !guidance_active {
             self.reset_proximity_preserving_fuse_recovery();
             return;
         }
@@ -667,7 +831,7 @@ impl Runtime {
                 .filter_map(|(handle, grenade)| (grenade.source.task.round != round).then_some(*handle))
                 .collect::<Vec<_>>();
             for handle in stale_handles {
-                self.stop_grenade_guidance(handle);
+                self.stop_grenade_guidance(handle, true);
             }
             self.proximity.round = Some(round);
             self.proximity
@@ -688,41 +852,49 @@ impl Runtime {
                     .guidance_spawns
                     .iter()
                     .any(|existing| existing.handle == spawn.handle && existing.epoch == spawn.epoch)
+                    && s2sdk::IsValidEntHandle(spawn.handle)
+                    && let Some(class) = projectile_class(s2sdk::GetEntityClassname(spawn.handle).as_str())
                 {
-                    self.proximity.guidance_spawns.push((*spawn).into());
+                    self.proximity.guidance_spawns.push(GuidanceSpawn::from_observation(*spawn, class));
                 }
             }
             self.proximity.guidance_spawns.retain(|spawn| {
                 spawn.epoch == guidance_epoch
                     && s2sdk::IsValidEntHandle(spawn.handle)
                     && !self.projectiles.manages_projectile(spawn.handle)
-                    && s2sdk::GetEntityClassname(spawn.handle).as_str() == "hegrenade_projectile"
+                    && s2sdk::GetEntityClassname(spawn.handle).as_str() == spawn.class
             });
             let throws = std::mem::take(&mut self.proximity.guidance_throws);
             self.proximity.guidance_throws = throws
                 .into_iter()
                 .filter(|throw| throw.epoch == guidance_epoch && self.guidance_source_current(throw.source))
                 .collect();
-            if let Err(error) = self.associate_he_guidance_throws(tick) {
-                self.handle_fault(error);
-                return;
-            }
+            self.associate_grenade_guidance_throws(tick);
         } else {
             self.proximity.guidance_spawns.clear();
             self.proximity.guidance_throws.clear();
-            self.stop_all_guidance();
+            self.stop_all_guidance(false);
         }
 
-        if !proximity_active {
+        if !fuse_tracking_active {
+            let releases = self
+                .proximity
+                .grenades
+                .iter_mut()
+                .filter_map(|(handle, grenade)| grenade.take_native_hold(*handle))
+                .collect::<Vec<_>>();
+            for release in releases {
+                self.queue_random_fuse_release(release);
+            }
             self.proximity.pending.clear();
             self.proximity.known.clear();
             self.proximity.recent.clear();
         } else {
             for source in std::mem::take(&mut self.proximity.pending) {
-                if self.proximity_source_current(source)
+                if (self.proximity_source_current(source) || self.random_fuse_current(source))
                     && tick >= source.tick
                     && tick <= source.tick.saturating_add(1)
-                    && !self.match_proximity_throw(source)
+                    && self.match_proximity_throw(source).is_none()
                     && tick == source.tick
                 {
                     self.proximity.pending.push(source);
@@ -744,24 +916,41 @@ impl Runtime {
                 }
             }
             let settings = self.controller.current_mode().and_then(|m| m.proximity_fuse.clone());
-            let now = settings.as_ref().map_or(0.0, |_| s2sdk::GetGameTime());
+            let now = s2sdk::GetGameTime();
             let mut team_relation_fault = None;
             for (handle, mut grenade) in std::mem::take(&mut self.proximity.grenades) {
-                if !s2sdk::IsValidEntHandle(handle)
-                    || self.projectiles.manages_projectile(handle)
-                    || s2sdk::GetEntityClassname(handle).as_str() != classname(grenade.source.kind)
-                {
+                if !s2sdk::IsValidEntHandle(handle) || s2sdk::GetEntityClassname(handle).as_str() != classname(grenade.source.kind) {
+                    continue;
+                }
+                if self.projectiles.manages_projectile(handle) {
+                    if let Some(release) = grenade.take_native_hold(handle) {
+                        self.queue_random_fuse_release(release);
+                    }
                     continue;
                 }
                 let proximity_current = self.proximity_source_current(grenade.source) && thrower(handle) == grenade.source.player.pawn_handle;
-                if !proximity_current {
-                    if let Some(fuse_pause) = relinquish_stale_proximity_ownership(&mut grenade) {
-                        // The proximity manager no longer owns this source, but it
-                        // must not drop a deadline lease still owned by HE guidance.
-                        self.queue_guidance_fuse_restore(handle, grenade.source, fuse_pause);
+                let random_current = self.random_fuse_current(grenade.source);
+                if !random_current && let Some(release) = grenade.take_native_hold(handle) {
+                    self.queue_random_fuse_release(release);
+                }
+                if !proximity_current && !random_current {
+                    // Guidance alone can still own a live projectile or a native
+                    // deadline to restore. Do not discard either with the near fuse.
+                    if self.guidance_source_current(grenade.source) && thrower(handle) == grenade.source.player.pawn_handle {
+                        self.proximity.grenades.insert(handle, grenade);
+                    } else if let Some(fuse_pause) = relinquish_stale_proximity_ownership(&mut grenade) {
+                        self.queue_guidance_fuse_restore(
+                            handle,
+                            grenade.source,
+                            fuse_pause,
+                            grenade.source.random_grenade_fuse.is_some().then_some(fuse_pause.native_deadline),
+                        );
                         self.proximity.grenades.insert(handle, grenade);
                     }
                     continue;
+                }
+                if random_current {
+                    random_handles.push(handle);
                 }
                 let Some(settings) = settings
                     .as_ref()
@@ -831,14 +1020,58 @@ impl Runtime {
                 return;
             }
         }
+        let before_guidance = self.engine_actions.len();
         if guidance_active {
-            self.update_he_guidance();
+            self.update_grenade_guidance();
+        }
+        if !fuse_tracking_active {
+            self.proximity
+                .grenades
+                .retain(|_, grenade| grenade.guidance.is_some() || grenade.guidance_fuse.is_some());
+        }
+        if random_handles.is_empty() || !self.random_fuse_active() {
+            return;
+        }
+        // Only steering selected this frame (including retarget and budget)
+        // pauses a short fuse. A terminal claim invalidates queued steering.
+        let guided: HashMap<_, _> = self
+            .engine_actions
+            .get(before_guidance..)
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|action| match action {
+                EngineAction::GrenadeGuidance(action) if action.source.random_grenade_fuse.is_some() => {
+                    Some((action.handle, action.random_hold_deadline))
+                }
+                _ => None,
+            })
+            .collect();
+        let now = s2sdk::GetGameTime();
+        for handle in random_handles {
+            let Some(mut grenade) = self.proximity.grenades.remove(&handle) else {
+                continue;
+            };
+            let guidance = guided.get(&handle);
+            let paused = match self.update_random_fuse_clock(&mut grenade, handle, now, guidance.is_some()) {
+                Ok(paused) => paused,
+                Err(error) => {
+                    self.proximity.grenades.insert(handle, grenade);
+                    self.handle_fault(Fault::mechanism(Mechanism::RandomGrenadeFuse, error));
+                    return;
+                }
+            };
+            self.queue_random_terminal_action(&mut grenade, handle, now, paused, false);
+            // Steering must consume the existing lease before its deadline is extended.
+            let hold_deadline = guidance.copied().flatten().filter(|_| paused);
+            let extension = self.random_fuse_extension(&mut grenade, handle, now, false, hold_deadline);
+            self.engine_actions.extend(extension);
+            self.proximity.grenades.insert(handle, grenade);
         }
     }
 
-    fn associate_he_guidance_throws(&mut self, tick: i32) -> Result<(), Fault> {
+    fn associate_grenade_guidance_throws(&mut self, tick: i32) {
         let round = self.controller.generation();
-        let epoch = crate::HE_GUIDANCE_SPAWN_EPOCH.load(std::sync::atomic::Ordering::Acquire);
+        let epoch = crate::GRENADE_GUIDANCE_SPAWN_EPOCH.load(std::sync::atomic::Ordering::Acquire);
         let throws = self.proximity.guidance_throws.clone();
         let spawns = self.proximity.guidance_spawns.clone();
         let owners = spawns
@@ -849,13 +1082,14 @@ impl Runtime {
         let candidates = guidance_candidate_pairs(&throws, &spawns, &owners, round, epoch);
         let resolution = resolve_guidance_candidates(&candidates, &throws, &spawns, tick);
         let now = s2sdk::GetGameTime();
-        let settings = self.controller.current_mode().and_then(|mode| mode.he_guidance);
         let mut discard_throws = resolution.discard_throws;
         let mut discard_spawns = resolution.discard_spawns;
         for (throw_count, spawn_count) in resolution.ambiguous_components {
-            log(&format!(
-                "HE guidance association ambiguous; native trajectory retained: throws={throw_count} projectiles={spawn_count}"
-            ));
+            crate::logging::repeatable_warning(
+                "grenade",
+                "guidance_ambiguous",
+                &format!("grenade guidance association ambiguous; native trajectory retained: throws={throw_count} projectiles={spawn_count}"),
+            );
         }
         for (throw_index, spawn_index) in resolution.pairs {
             let source = throws[throw_index].source;
@@ -863,23 +1097,19 @@ impl Runtime {
             let handle = spawn.handle;
             discard_throws.insert(throw_index);
             discard_spawns.insert(spawn_index);
-            if !now.is_finite() || !spawn.game_time.is_finite() || now < spawn.game_time || settings.is_none() {
+            if !now.is_finite() || !spawn.game_time.is_finite() || now < spawn.game_time {
                 continue;
             }
-            let settings = settings.expect("checked above");
-            let selected = self
-                .select_he_guidance_target(source, handle, settings)
-                .map_err(|error| Fault::mechanism(Mechanism::HeGuidance, error))?;
-            if !merge_guidance_association(&mut self.proximity.grenades, handle, source, selected, spawn.game_time, now) {
-                log(&format!(
-                    "HE guidance association conflicts with existing projectile owner: handle={handle} slot={}",
-                    source.player.slot
-                ));
-            } else if selected.is_none() {
-                log(&format!(
-                    "HE guidance found no eligible target at spawn; native fuse retained: handle={handle} slot={}",
-                    source.player.slot
-                ));
+            if !merge_guidance_association(&mut self.proximity.grenades, handle, source, spawn.game_time, now) {
+                crate::logging::player_warning(
+                    "grenade",
+                    source.task.player,
+                    "guidance_owner_conflict",
+                    &format!(
+                        "grenade guidance association conflicts with existing projectile owner: handle={handle} slot={}",
+                        source.player.slot
+                    ),
+                );
             }
         }
 
@@ -888,10 +1118,15 @@ impl Runtime {
                 && !candidates.iter().any(|(throw_index, _)| *throw_index == index)
                 && self.guidance_source_current(throw.source)
             {
-                log(&format!(
-                    "HE guidance source has no matching projectile; native trajectory retained: slot={} pawn={} tick={}",
-                    throw.source.player.slot, throw.source.player.pawn_handle, throw.source.tick
-                ));
+                crate::logging::player_warning(
+                    "grenade",
+                    throw.source.task.player,
+                    "guidance_projectile_missing",
+                    &format!(
+                        "grenade guidance source has no matching projectile; native trajectory retained: slot={} pawn={} tick={}",
+                        throw.source.player.slot, throw.source.player.pawn_handle, throw.source.tick
+                    ),
+                );
             }
         }
         self.proximity.guidance_throws = throws
@@ -908,14 +1143,13 @@ impl Runtime {
                 (!discard_spawns.contains(&index) && spawn.epoch == epoch && s2sdk::IsValidEntHandle(spawn.handle)).then_some(spawn)
             })
             .collect();
-        Ok(())
     }
 
-    fn select_he_guidance_target(
+    fn select_grenade_guidance_target(
         &self,
         source: Source,
         handle: i32,
-        settings: funrounds_core::HeGuidanceSettings,
+        settings: funrounds_core::GrenadeGuidanceSettings,
     ) -> Result<Option<(LivePlayer, PlayerTask)>, &'static str> {
         let origin = s2sdk::GetEntityAbsOrigin(handle);
         if ![origin.x, origin.y, origin.z].iter().all(|value| value.is_finite()) {
@@ -925,7 +1159,7 @@ impl Runtime {
         for slot in 0..s2sdk::GetMaxClients() {
             let Some(target) = LivePlayer::resolve(slot) else { continue };
             let Some(task) = self.combat_task(target) else { continue };
-            if !qualifies(source.player, target, GrenadeKind::He, handle, settings.range)? {
+            if !qualifies(source.player, target, source.kind, handle, settings.range)? {
                 continue;
             }
             let feet = s2sdk::GetClientAbsOrigin(slot);
@@ -952,9 +1186,9 @@ impl Runtime {
         Ok(nearest.map(|(_, player, task)| (player, task)))
     }
 
-    fn update_he_guidance(&mut self) {
-        let Some(settings) = self.controller.current_mode().and_then(|mode| mode.he_guidance) else {
-            self.stop_all_guidance();
+    fn update_grenade_guidance(&mut self) {
+        let Some(settings) = self.controller.current_mode().and_then(|mode| mode.grenade_guidance) else {
+            self.stop_all_guidance(false);
             return;
         };
         let now = s2sdk::GetGameTime();
@@ -969,108 +1203,151 @@ impl Runtime {
             let Some(mut guidance) = grenade.guidance else { continue };
             let projectile_valid = s2sdk::IsValidEntHandle(handle)
                 && !self.projectiles.manages_projectile(handle)
-                && s2sdk::GetEntityClassname(handle).as_str() == "hegrenade_projectile"
-                && thrower(handle) == grenade.source.player.pawn_handle;
+                && s2sdk::GetEntityClassname(handle).as_str() == classname(grenade.source.kind)
+                && thrower(handle) == grenade.source.player.pawn_handle
+                && (uses_schema_deadline(grenade.source.kind) || native_detonation_state(handle, grenade.source.kind) == Some(0));
             if !self.guidance_source_current(grenade.source) || !projectile_valid || grenade.claimed {
-                self.stop_grenade_guidance(handle);
+                self.stop_grenade_guidance(handle, false);
                 continue;
             }
 
             let Some(remaining_budget) = remaining_guidance_budget(guidance.spawned_at, now, settings.max_guidance_seconds) else {
-                self.stop_grenade_guidance(handle);
+                self.stop_grenade_guidance(handle, false);
                 continue;
             };
 
-            let target_valid = if !guidance.force_retarget
-                && self.combat_task(guidance.target) == Some(guidance.target_task)
-                && LivePlayer::resolve(guidance.target.slot) == Some(guidance.target)
-            {
-                match qualifies(grenade.source.player, guidance.target, GrenadeKind::He, handle, settings.range) {
-                    Ok(valid) => valid,
-                    Err(error) => {
-                        self.handle_fault(Fault::mechanism(Mechanism::HeGuidance, error));
-                        return;
-                    }
-                }
-            } else {
-                false
-            };
-            if !target_valid {
-                let selected = match self.select_he_guidance_target(grenade.source, handle, settings) {
-                    Ok(selected) => selected,
-                    Err(error) => {
-                        self.handle_fault(Fault::mechanism(Mechanism::HeGuidance, error));
-                        return;
-                    }
-                };
-                let Some((target, target_task)) = selected else {
-                    self.stop_grenade_guidance(handle);
-                    continue;
-                };
-                retarget_guidance(&mut guidance, target, target_task);
-                guidance.force_retarget = false;
+            if guidance.seeker == Seeker::Searching && grenade.guidance_fuse.is_some() && !self.random_fuse_current(grenade.source) {
+                // Recovery must finish before borrowing the native deadline again.
+                continue;
             }
 
+            // A foreign deadline wins even when the target is lost on this tick.
+            // Relinquish the whole seeker rather than reacquiring that deadline later.
+            if let Some(pause) = grenade.guidance_fuse
+                && !guidance_deadline_owned(pause, grenade_detonate_deadline(handle), f64::from(now), !pause.confirmed)
+            {
+                let entry = self.proximity.grenades.get_mut(&handle).expect("current grenade");
+                entry.guidance = None;
+                entry.guidance_fuse = None;
+                continue;
+            }
+
+            let target_result = (|| {
+                if let Seeker::Tracking(target, task) = guidance.seeker
+                    && !guidance.force_retarget
+                    && self.combat_task(target) == Some(task)
+                    && LivePlayer::resolve(target.slot) == Some(target)
+                    && qualifies(grenade.source.player, target, grenade.source.kind, handle, settings.range)?
+                {
+                    return Ok(Some((target, task)));
+                }
+                self.select_grenade_guidance_target(grenade.source, handle, settings)
+            })();
+            let selected = match target_result {
+                Ok(selected) => selected,
+                Err(error) => {
+                    self.handle_fault(Fault::mechanism(Mechanism::GrenadeGuidance, error));
+                    return;
+                }
+            };
             let delta = now - guidance.last_game_time;
             if !delta.is_finite() || delta < 0.0 {
-                self.stop_grenade_guidance(handle);
+                self.stop_grenade_guidance(handle, false);
                 continue;
             }
-
-            let deadline = grenade_detonate_deadline(handle);
-            let (fuse_pause, pause_fuse) = if let Some(fuse_pause) = grenade.guidance_fuse {
-                let pause_fuse = !fuse_pause.confirmed;
-                if !guidance_deadline_owned(fuse_pause, deadline, f64::from(now), pause_fuse) {
-                    // A near-miss, native detonation, or another owner changed the
-                    // deadline. Its earlier/current value wins; never write over it.
-                    if let Some(entry) = self.proximity.grenades.get_mut(&handle) {
-                        entry.guidance = None;
-                        entry.guidance_fuse = None;
-                    }
-                    continue;
+            guidance.last_game_time = now;
+            guidance.force_retarget = false;
+            let Some((target, target_task)) = selected else {
+                let was_tracking = matches!(guidance.seeker, Seeker::Tracking(..));
+                guidance.seeker = Seeker::Searching;
+                self.proximity.grenades.get_mut(&handle).expect("current grenade").guidance = Some(guidance);
+                if was_tracking && let Some(fuse_pause) = grenade.guidance_fuse {
+                    self.release_guidance_fuse(handle, grenade.source, fuse_pause, false);
                 }
-                (fuse_pause, pause_fuse)
+                continue;
+            };
+            let acquiring = guidance.seeker == Seeker::Searching;
+            guidance.seeker = Seeker::Tracking(target, target_task);
+
+            // Only timer-backed projectiles have a native countdown to pause.
+            // Impact/rest-driven projectiles retain that trigger unless random fuse owns it.
+            let (fuse_pause, pause_fuse) = if !uses_schema_deadline(grenade.source.kind) {
+                (None, false)
+            } else if let Some(mut fuse_pause) = grenade.guidance_fuse {
+                if acquiring && fuse_pause.confirmed {
+                    fuse_pause.remaining_seconds = fuse_pause.held_deadline - f64::from(now);
+                }
+                (Some(fuse_pause), !fuse_pause.confirmed)
             } else {
+                let deadline = grenade_detonate_deadline(handle);
                 if !deadline.is_finite() {
-                    self.handle_fault(Fault::mechanism(Mechanism::HeGuidance, "native HE fuse deadline is unavailable"));
-                    self.stop_grenade_guidance(handle);
+                    self.handle_fault(Fault::mechanism(
+                        Mechanism::GrenadeGuidance,
+                        "native grenade fuse deadline is unavailable",
+                    ));
+                    self.stop_grenade_guidance(handle, false);
                     continue;
                 }
                 if deadline <= f64::from(now) {
-                    self.stop_grenade_guidance(handle);
+                    self.stop_grenade_guidance(handle, false);
                     continue;
                 }
-                let Some(fuse_pause) = guidance_fuse_pause(deadline, f64::from(now), remaining_budget) else {
-                    self.handle_fault(Fault::mechanism(
-                        Mechanism::HeGuidance,
-                        "HE guidance fuse hold deadline cannot be represented",
-                    ));
-                    self.stop_grenade_guidance(handle);
-                    continue;
-                };
-                (fuse_pause, true)
+                if grenade
+                    .source
+                    .random_grenade_fuse
+                    .is_some_and(|plan| plan.choice.kind == RandomGrenadeFuseKind::Long)
+                {
+                    (
+                        Some(GuidanceFusePause {
+                            native_deadline: deadline,
+                            held_deadline: deadline,
+                            remaining_seconds: deadline - f64::from(now),
+                            confirmed: true,
+                        }),
+                        false,
+                    )
+                } else {
+                    let Some(fuse_pause) = guidance_fuse_pause(deadline, f64::from(now), remaining_budget) else {
+                        self.handle_fault(Fault::mechanism(
+                            Mechanism::GrenadeGuidance,
+                            "grenade guidance fuse hold deadline cannot be represented",
+                        ));
+                        self.stop_grenade_guidance(handle, false);
+                        continue;
+                    };
+                    (Some(fuse_pause), true)
+                }
             };
 
-            guidance.last_game_time = now;
+            // An already owned random deadline still runs natively. Install
+            // the new hold this tick, before a late acquisition can lose it.
+            let random_hold_deadline = fuse_pause
+                .filter(|pause| pause.confirmed && (acquiring || pause.held_deadline - f64::from(now) <= GUIDANCE_FUSE_HOLD_GRACE_SECONDS))
+                .and_then(|pause| guidance_fuse_pause(pause.held_deadline, f64::from(now), remaining_budget))
+                .map(|pause| pause.held_deadline);
             if let Some(entry) = self.proximity.grenades.get_mut(&handle) {
                 entry.guidance = Some(guidance);
-                entry.guidance_fuse = Some(fuse_pause);
+                entry.guidance_fuse = fuse_pause;
             }
-            self.engine_actions.push(EngineAction::HeGuidance(GuidanceAction {
+            self.engine_actions.push(EngineAction::GrenadeGuidance(GuidanceAction {
                 source: grenade.source,
                 handle,
-                target: guidance.target,
-                target_task: guidance.target_task,
+                target,
+                target_task,
                 settings,
                 delta_seconds: delta,
                 game_time: now,
                 fuse_pause,
                 pause_fuse,
+                random_hold_deadline,
             }));
         }
     }
 
-    pub(crate) fn cancel_proximity_action(&mut self, action: Action) {
+    pub(crate) fn begin_proximity_action(&mut self, action: Action, active: bool) -> bool {
+        if active && self.on_game_thread() && self.proximity_action_valid(action) {
+            return true;
+        }
         if let Some(grenade) = self.proximity.grenades.get_mut(&action.handle)
             && grenade.source.task == action.source.task
             && grenade.source.kind == action.source.kind
@@ -1078,6 +1355,7 @@ impl Runtime {
             grenade.claimed = false;
             grenade.waiting = None;
         }
+        false
     }
 
     pub(super) fn proximity_action_valid(&self, action: Action) -> bool {
@@ -1092,7 +1370,7 @@ impl Runtime {
             && qualifies(action.source.player, action.target, action.source.kind, action.handle, action.radius).is_ok_and(|qualifies| qualifies)
     }
 
-    pub(crate) fn mark_he_guidance_detonated(&mut self, inflictor: i32, damage_type: u32, skip_plugin_rules: bool) {
+    pub(crate) fn mark_grenade_guidance_detonated(&mut self, inflictor: i32, damage_type: u32, skip_plugin_rules: bool) {
         if !he_damage_is_detonation(damage_type, skip_plugin_rules) {
             return;
         }
@@ -1106,75 +1384,95 @@ impl Runtime {
         }
     }
 
-    pub(crate) fn reject_he_guidance_action(&mut self, action: GuidanceAction) {
+    pub(crate) fn check_grenade_guidance_action(&mut self, action: GuidanceAction, active: bool) -> bool {
+        let projectile_current = active && self.grenade_guidance_action_base_valid(action);
+        if projectile_current && self.grenade_guidance_target_valid(action) {
+            return true;
+        }
         let matches = self.proximity.grenades.get(&action.handle).is_some_and(|grenade| {
             grenade.source == action.source
-                && grenade.guidance_fuse == Some(action.fuse_pause)
-                && grenade.guidance.is_some_and(|guidance| {
-                    guidance.target == action.target && guidance.target_task == action.target_task && guidance.last_game_time == action.game_time
-                })
+                && grenade.guidance_fuse == action.fuse_pause
+                && grenade.guidance.is_some_and(|guidance| guidance.matches_action(action))
         });
         if !matches {
-            return;
+            return false;
         }
-        if self.he_guidance_action_base_valid(action) && !self.he_guidance_target_valid(action) {
+        if let Some(fuse) = self
+            .proximity
+            .grenades
+            .get_mut(&action.handle)
+            .and_then(|grenade| grenade.random_fuse.as_mut())
+        {
+            fuse.resume_clock();
+        }
+        if projectile_current {
             request_guidance_retarget(&mut self.proximity.grenades, action);
         } else {
-            self.stop_grenade_guidance(action.handle);
+            self.stop_grenade_guidance(action.handle, false);
         }
+        false
     }
 
-    fn he_guidance_action_base_valid(&self, action: GuidanceAction) -> bool {
+    fn grenade_guidance_action_base_valid(&self, action: GuidanceAction) -> bool {
+        if !self.on_game_thread() {
+            return false;
+        }
         let now = s2sdk::GetGameTime();
-        self.he_guidance_active()
-            && self.on_game_thread()
-            && action.source.kind == GrenadeKind::He
+        self.grenade_guidance_active()
+            && action.settings.grenades.contains(action.source.kind)
             && action.delta_seconds.is_finite()
             && action.delta_seconds >= 0.0
             && action.game_time.is_finite()
-            && self.controller.current_mode().and_then(|mode| mode.he_guidance) == Some(action.settings)
+            && self.controller.current_mode().and_then(|mode| mode.grenade_guidance) == Some(action.settings)
             && now.is_finite()
             && self.guidance_source_current(action.source)
             && s2sdk::IsValidEntHandle(action.handle)
             && !self.projectiles.manages_projectile(action.handle)
-            && s2sdk::GetEntityClassname(action.handle).as_str() == "hegrenade_projectile"
+            && s2sdk::GetEntityClassname(action.handle).as_str() == classname(action.source.kind)
             && thrower(action.handle) == action.source.player.pawn_handle
+            && (uses_schema_deadline(action.source.kind) || native_detonation_state(action.handle, action.source.kind) == Some(0))
             && self.proximity.grenades.get(&action.handle).is_some_and(|grenade| {
                 !grenade.claimed
                     && grenade.source == action.source
-                    && grenade.guidance_fuse == Some(action.fuse_pause)
+                    && grenade.guidance_fuse == action.fuse_pause
                     && grenade.guidance.is_some_and(|guidance| {
                         !guidance.force_retarget
-                            && guidance.target == action.target
-                            && guidance.target_task == action.target_task
-                            && guidance.last_game_time == action.game_time
+                            && guidance.matches_action(action)
                             && remaining_guidance_budget(guidance.spawned_at, now, action.settings.max_guidance_seconds).is_some()
                     })
             })
-            && {
+            && action.fuse_pause.is_none_or(|fuse_pause| {
                 let deadline = grenade_detonate_deadline(action.handle);
-                guidance_deadline_owned(action.fuse_pause, deadline, f64::from(now), action.pause_fuse)
-            }
+                guidance_deadline_owned(fuse_pause, deadline, f64::from(now), action.pause_fuse)
+            })
     }
 
-    fn he_guidance_target_valid(&self, action: GuidanceAction) -> bool {
+    fn grenade_guidance_target_valid(&self, action: GuidanceAction) -> bool {
         self.combat_task(action.target) == Some(action.target_task)
             && LivePlayer::resolve(action.target.slot) == Some(action.target)
-            && qualifies(action.source.player, action.target, GrenadeKind::He, action.handle, action.settings.range).is_ok_and(|qualifies| qualifies)
+            && qualifies(
+                action.source.player,
+                action.target,
+                action.source.kind,
+                action.handle,
+                action.settings.range,
+            )
+            .is_ok_and(|qualifies| qualifies)
     }
 
-    pub(super) fn he_guidance_action_valid(&self, action: GuidanceAction) -> bool {
-        self.he_guidance_action_base_valid(action) && self.he_guidance_target_valid(action)
+    pub(super) fn grenade_guidance_action_valid(&self, action: GuidanceAction) -> bool {
+        self.grenade_guidance_action_base_valid(action) && self.grenade_guidance_target_valid(action)
     }
 
-    pub(crate) fn confirm_he_guidance_fuse_pause(&mut self, action: GuidanceAction) -> bool {
+    pub(crate) fn confirm_grenade_guidance_fuse_pause(&mut self, action: GuidanceAction) -> bool {
+        let Some(fuse_pause) = action.fuse_pause else { return false };
         if !action.pause_fuse
-            || action.fuse_pause.confirmed
+            || fuse_pause.confirmed
             || !self.on_game_thread()
             || !s2sdk::IsValidEntHandle(action.handle)
-            || s2sdk::GetEntityClassname(action.handle).as_str() != "hegrenade_projectile"
+            || s2sdk::GetEntityClassname(action.handle).as_str() != classname(action.source.kind)
             || thrower(action.handle) != action.source.player.pawn_handle
-            || !same_fuse_deadline(grenade_detonate_deadline(action.handle), action.fuse_pause.held_deadline)
+            || !same_fuse_deadline(grenade_detonate_deadline(action.handle), fuse_pause.held_deadline)
         {
             return false;
         }
@@ -1182,10 +1480,8 @@ impl Runtime {
             return false;
         };
         if grenade.source != action.source
-            || grenade.guidance_fuse != Some(action.fuse_pause)
-            || !grenade.guidance.is_some_and(|guidance| {
-                guidance.target == action.target && guidance.target_task == action.target_task && guidance.last_game_time == action.game_time
-            })
+            || grenade.guidance_fuse != Some(fuse_pause)
+            || !grenade.guidance.is_some_and(|guidance| guidance.matches_action(action))
         {
             return false;
         }
@@ -1193,35 +1489,37 @@ impl Runtime {
         true
     }
 
-    pub(crate) fn he_guidance_fuse_restore_action_valid(&self, action: GuidanceFuseRestoreAction) -> bool {
+    pub(crate) fn grenade_guidance_fuse_restore_action_valid(&self, action: GuidanceFuseRestoreAction) -> bool {
         self.on_game_thread()
             && self.proximity.grenades.get(&action.handle).is_some_and(|grenade| {
-                grenade.source == action.source && grenade.guidance.is_none() && grenade.guidance_fuse == Some(action.fuse_pause)
+                grenade.source == action.source
+                    && grenade.guidance.is_none_or(|guidance| guidance.seeker == Seeker::Searching)
+                    && grenade.guidance_fuse == Some(action.fuse_pause)
             })
             && s2sdk::IsValidEntHandle(action.handle)
             && !self.projectiles.manages_projectile(action.handle)
-            && s2sdk::GetEntityClassname(action.handle).as_str() == "hegrenade_projectile"
-            && thrower(action.handle) == action.source.player.pawn_handle
+            && s2sdk::GetEntityClassname(action.handle).as_str() == classname(action.source.kind)
+            && (action.source.random_grenade_fuse.is_some() || thrower(action.handle) == action.source.player.pawn_handle)
     }
 
-    pub(crate) fn complete_he_guidance_fuse_restore(&mut self, action: GuidanceFuseRestoreAction) {
-        let may_discard_grenade = !self.proximity_active();
+    pub(crate) fn complete_grenade_guidance_fuse_restore(&mut self, action: GuidanceFuseRestoreAction) {
+        let keep_for_fuses = self.proximity_active() || self.random_fuse_current(action.source);
         let remove = self.proximity.grenades.get_mut(&action.handle).is_some_and(|grenade| {
             if grenade.source != action.source || grenade.guidance_fuse != Some(action.fuse_pause) {
                 return false;
             }
             grenade.guidance_fuse = None;
-            grenade.guidance.is_none() && may_discard_grenade
+            grenade.guidance.is_none() && !keep_for_fuses
         });
         if remove {
             self.proximity.grenades.remove(&action.handle);
         }
     }
 
-    pub(crate) fn take_he_guidance_fuse_restore_actions(&mut self) -> Vec<GuidanceFuseRestoreAction> {
+    pub(crate) fn take_grenade_guidance_fuse_restore_actions(&mut self) -> Vec<GuidanceFuseRestoreAction> {
         let mut actions = Vec::new();
         self.engine_actions.retain(|action| {
-            if let EngineAction::HeGuidanceFuseRestore(action) = action {
+            if let EngineAction::GrenadeGuidanceFuseRestore(action) = action {
                 actions.push(*action);
                 false
             } else {
@@ -1286,10 +1584,15 @@ impl Runtime {
                 },
             }));
         } else {
-            log(&format!(
-                "HE shockwave has no finite direction: projectile={} victim={}",
-                damage.inflictor, player.pawn_handle
-            ));
+            crate::logging::player_warning(
+                "grenade",
+                task.player,
+                "invalid_shockwave_direction",
+                &format!(
+                    "HE shockwave has no finite direction: projectile={} victim={}",
+                    damage.inflictor, player.pawn_handle
+                ),
+            );
         }
     }
 
@@ -1342,50 +1645,27 @@ pub(crate) fn execute_guidance(
     current: impl Fn(GuidanceAction) -> bool,
     confirm_fuse_pause: impl FnOnce() -> bool,
 ) -> Result<(), Fault> {
-    let fault = |reason| Fault::mechanism(Mechanism::HeGuidance, reason);
+    let fault = |reason| Fault::mechanism(Mechanism::GrenadeGuidance, reason);
     if !current(action) {
         return Ok(());
     }
-    if !s2sdk::IsValidEntHandle(action.handle)
-        || s2sdk::GetEntityClassname(action.handle).as_str() != "hegrenade_projectile"
-        || thrower(action.handle) != action.source.player.pawn_handle
-        || !action.delta_seconds.is_finite()
-        || action.delta_seconds < 0.0
+    if let Some(mut fuse_pause) = action.fuse_pause
+        && action.pause_fuse
     {
-        return Err(Fault::cancelled("HE guidance projectile or action changed before execution"));
-    }
-    let deadline = grenade_detonate_deadline(action.handle);
-    let now = s2sdk::GetGameTime();
-    if !now.is_finite() {
-        return Err(fault("HE guidance game time is unavailable before fuse ownership check"));
-    }
-    if action.pause_fuse && !action.fuse_pause.confirmed && guidance_deadline_owned(action.fuse_pause, deadline, f64::from(now), action.pause_fuse) {
-        if !current(action)
-            || !s2sdk::IsValidEntHandle(action.handle)
-            || s2sdk::GetEntityClassname(action.handle).as_str() != "hegrenade_projectile"
-            || thrower(action.handle) != action.source.player.pawn_handle
-            || !same_fuse_deadline(grenade_detonate_deadline(action.handle), action.fuse_pause.native_deadline)
-        {
+        // The entry check matched the live projectile and native deadline.
+        // Runtime confirms the new deadline against the lease that requested it.
+        set_grenade_detonate_deadline(action.handle, fuse_pause.held_deadline);
+        if !confirm_fuse_pause() {
             return Ok(());
         }
-        set_grenade_detonate_deadline(action.handle, action.fuse_pause.held_deadline);
-        let actual_deadline = grenade_detonate_deadline(action.handle);
-        if !s2sdk::IsValidEntHandle(action.handle)
-            || s2sdk::GetEntityClassname(action.handle).as_str() != "hegrenade_projectile"
-            || thrower(action.handle) != action.source.player.pawn_handle
-            || !same_fuse_deadline(actual_deadline, action.fuse_pause.held_deadline)
-        {
-            return Err(fault("HE guidance native fuse pause write/readback failed"));
-        }
-        if !confirm_fuse_pause() {
-            return Err(fault("HE guidance fuse pause lost runtime ownership before confirmation"));
-        }
-        action.fuse_pause.confirmed = true;
+        fuse_pause.confirmed = true;
+        action.fuse_pause = Some(fuse_pause);
         action.pause_fuse = false;
-    } else if !guidance_deadline_owned(action.fuse_pause, deadline, f64::from(now), action.pause_fuse) {
-        return Err(fault("HE guidance native fuse deadline changed before pause"));
+        if !current(action) {
+            return Ok(());
+        }
     }
-    if !current(action) || action.delta_seconds == 0.0 {
+    if action.delta_seconds == 0.0 {
         return Ok(());
     }
     let velocity = s2sdk::GetEntityAbsVelocity(action.handle);
@@ -1400,68 +1680,66 @@ pub(crate) fn execute_guidance(
     let direction = [target.x - origin.x, target.y - origin.y, target.z - origin.z];
     let velocity = [velocity.x, velocity.y, velocity.z];
     if velocity.iter().chain(direction.iter()).any(|value| !value.is_finite()) {
-        return Err(fault("HE guidance projectile velocity or target direction is unavailable"));
+        return Err(fault("grenade guidance projectile velocity or target direction is unavailable"));
     }
     let desired = funrounds_core::turn_projectile_velocity(velocity, direction, action.delta_seconds, action.settings)
-        .ok_or_else(|| fault("HE guidance velocity calculation rejected current motion"))?;
+        .ok_or_else(|| fault("grenade guidance velocity calculation rejected current motion"))?;
     let output = Vec3 {
         x: desired[0],
         y: desired[1],
         z: desired[2],
     };
-    if !current(action) {
-        return Ok(());
-    }
     s2sdk::SetEntityAbsVelocity(action.handle, &output);
     if !s2sdk::IsValidEntHandle(action.handle)
-        || s2sdk::GetEntityClassname(action.handle).as_str() != "hegrenade_projectile"
+        || s2sdk::GetEntityClassname(action.handle).as_str() != classname(action.source.kind)
         || thrower(action.handle) != action.source.player.pawn_handle
     {
-        return Err(fault("HE guidance projectile identity changed after velocity write"));
+        return Err(fault("grenade guidance projectile identity changed after velocity write"));
     }
     let actual = s2sdk::GetEntityAbsVelocity(action.handle);
     if ![(actual.x, output.x), (actual.y, output.y), (actual.z, output.z)]
         .iter()
         .all(|(actual, expected)| actual.is_finite() && (actual - expected).abs() <= 0.1)
     {
-        return Err(fault("HE guidance velocity write/readback failed"));
+        return Err(fault("grenade guidance velocity write/readback failed"));
     }
     Ok(())
 }
 
 pub(crate) fn execute_guidance_fuse_restore(action: GuidanceFuseRestoreAction, current: impl Fn() -> bool) -> Result<(), Fault> {
-    let fault = |reason| Fault::mechanism(Mechanism::HeGuidance, reason);
+    let fault = |reason| Fault::mechanism(Mechanism::GrenadeGuidance, reason);
     if !current() {
         return Ok(());
     }
     if !s2sdk::IsValidEntHandle(action.handle)
-        || s2sdk::GetEntityClassname(action.handle).as_str() != "hegrenade_projectile"
-        || thrower(action.handle) != action.source.player.pawn_handle
+        || s2sdk::GetEntityClassname(action.handle).as_str() != classname(action.source.kind)
+        || (action.source.random_grenade_fuse.is_none() && thrower(action.handle) != action.source.player.pawn_handle)
     {
         return Ok(());
     }
     let now = s2sdk::GetGameTime();
     if !now.is_finite() {
-        return Err(fault("HE guidance fuse restore has no finite game time"));
+        return Err(fault("grenade guidance fuse restore has no finite game time"));
     }
     let deadline = grenade_detonate_deadline(action.handle);
-    // Trust the live deadline, not confirmation bookkeeping: a setter may have
-    // landed even when its immediate readback failed. Only our held value is
-    // ours to restore; native or any other value belongs to another outcome.
+    // A randomized fuse can start with the native deadline already held.
+    // Only restore if guidance actually moved it and still owns the live value.
     if same_fuse_deadline(deadline, action.fuse_pause.native_deadline)
         || !same_fuse_deadline(deadline, action.fuse_pause.held_deadline)
         || action.fuse_pause.held_deadline <= f64::from(now)
     {
         return Ok(());
     }
-    let resume_deadline = f64::from((f64::from(now) + action.fuse_pause.remaining_seconds) as f32);
-    if !resume_deadline.is_finite() || resume_deadline <= f64::from(now) {
-        return Err(fault("HE guidance fuse remaining time cannot be represented"));
+    let resume_deadline = action
+        .restore_deadline
+        .unwrap_or_else(|| f64::from((f64::from(now) + action.fuse_pause.remaining_seconds) as f32));
+    if !resume_deadline.is_finite() || (action.restore_deadline.is_none() && resume_deadline <= f64::from(now)) {
+        return Err(fault("grenade guidance fuse remaining time cannot be represented"));
     }
     if !current()
         || !s2sdk::IsValidEntHandle(action.handle)
-        || s2sdk::GetEntityClassname(action.handle).as_str() != "hegrenade_projectile"
-        || thrower(action.handle) != action.source.player.pawn_handle
+        || s2sdk::GetEntityClassname(action.handle).as_str() != classname(action.source.kind)
+        || (action.source.random_grenade_fuse.is_none() && thrower(action.handle) != action.source.player.pawn_handle)
         || !same_fuse_deadline(grenade_detonate_deadline(action.handle), action.fuse_pause.held_deadline)
     {
         return Ok(());
@@ -1469,11 +1747,11 @@ pub(crate) fn execute_guidance_fuse_restore(action: GuidanceFuseRestoreAction, c
     set_grenade_detonate_deadline(action.handle, resume_deadline);
     let actual = grenade_detonate_deadline(action.handle);
     if !s2sdk::IsValidEntHandle(action.handle)
-        || s2sdk::GetEntityClassname(action.handle).as_str() != "hegrenade_projectile"
-        || thrower(action.handle) != action.source.player.pawn_handle
+        || s2sdk::GetEntityClassname(action.handle).as_str() != classname(action.source.kind)
+        || (action.source.random_grenade_fuse.is_none() && thrower(action.handle) != action.source.player.pawn_handle)
         || !same_fuse_deadline(actual, resume_deadline)
     {
-        return Err(fault("HE guidance native fuse restore write/readback failed"));
+        return Err(fault("grenade guidance native fuse restore write/readback failed"));
     }
     Ok(())
 }
@@ -1562,10 +1840,14 @@ fn faces_point(eyes: Vec3, angles: Vec3, point: Vec3) -> bool {
 
 pub(crate) fn execute(action: Action) -> Result<(), Fault> {
     if matches!(action.source.kind, GrenadeKind::Molotov | GrenadeKind::Incendiary) {
+        if action.source.random_grenade_fuse.is_some() {
+            random_fuse::set_native_hold(action.handle, action.source.kind, random_fuse::NativeHold::Release)?;
+        }
         return descend(action.handle, action.source.kind);
     }
-    if let Some(kind) = native_kind(action.source.kind) {
-        let Some(request) = (unsafe { crate::funrounds_native::__funrounds_native_DetonateGrenade }) else {
+    if matches!(action.source.kind, GrenadeKind::Smoke | GrenadeKind::Decoy) {
+        let kind = typed_grenade_kind(action.source.kind);
+        let Some(request) = (unsafe { crate::imomoe_native_base::__imomoe_native_base_DetonateGrenade }) else {
             return Err(Fault::mechanism(
                 Mechanism::ProximityFuse(action.source.kind),
                 "native grenade detonation unavailable",
@@ -1607,11 +1889,9 @@ pub(crate) fn execute(action: Action) -> Result<(), Fault> {
 // handling. A committed impulse is not a property lease to restore on disable.
 fn descend(handle: i32, kind: GrenadeKind) -> Result<(), Fault> {
     let fault = |reason| Fault::mechanism(Mechanism::ProximityFuse(kind), reason);
-    let query =
-        unsafe { crate::funrounds_native::__funrounds_native_GetGrenadeDetonationState }.ok_or_else(|| fault("native grenade state unavailable"))?;
-    match unsafe { query(handle, native_kind(kind).expect("fire grenade kind")) } {
-        1 => return Ok(()), // Natural collision/detonation already owns this entity.
-        0 => {}
+    match native_detonation_state(handle, kind) {
+        Some(1) => return Ok(()), // Natural collision/detonation already owns this entity.
+        Some(0) => {}
         _ => return Err(fault("native grenade state rejected")),
     }
     let previous = s2sdk::GetEntityAbsVelocity(handle);
@@ -1634,3 +1914,6 @@ fn descend(handle: i32, kind: GrenadeKind) -> Result<(), Fault> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests;

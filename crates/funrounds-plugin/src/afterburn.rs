@@ -320,3 +320,207 @@ impl Afterburns {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use funrounds_core::{Capabilities, PlayerTracker, RoundController};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    static SCHEMA_READS: AtomicUsize = AtomicUsize::new(0);
+    static SCHEMA_ELEMENT_WAS_ZERO: AtomicBool = AtomicBool::new(true);
+
+    unsafe extern "C" fn scalar_schema_handle_read(_: usize, _: &Str, _: &Str, element: i32) -> i32 {
+        if element != 0 {
+            SCHEMA_ELEMENT_WAS_ZERO.store(false, Ordering::Relaxed);
+        }
+        SCHEMA_READS.fetch_add(1, Ordering::Relaxed);
+        123
+    }
+
+    struct ResetSchemaImport;
+
+    impl Drop for ResetSchemaImport {
+        fn drop(&mut self) {
+            unsafe { s2sdk::__s2sdk_GetEntSchemaEnt2 = None };
+        }
+    }
+
+    fn task_for(round_number: u64, slot: i32, pawn_handle: u32) -> PlayerTask {
+        let mut rounds = RoundController::new(None, Capabilities::default()).unwrap();
+        for _ in 0..round_number {
+            rounds.clear_active_round();
+        }
+        let round = rounds.generation();
+        let mut players = PlayerTracker::default();
+        assert!(players.connect(slot));
+        let identity = players.spawn(slot, 1, pawn_handle).unwrap();
+        PlayerTask { round, player: identity }
+    }
+
+    fn task(round_number: u64, pawn_handle: u32) -> PlayerTask {
+        task_for(round_number, 1, pawn_handle)
+    }
+
+    fn player(pawn_handle: i32) -> LivePlayer {
+        player_for(1, pawn_handle)
+    }
+
+    fn player_for(slot: i32, pawn_handle: i32) -> LivePlayer {
+        LivePlayer {
+            slot,
+            controller_handle: 10 + slot,
+            pawn_handle,
+        }
+    }
+
+    #[test]
+    fn scalar_effect_handle_schema_reads_use_array_element_zero() {
+        let _imports = crate::NATIVE_IMPORT_TEST.lock().unwrap();
+        let _reset = ResetSchemaImport;
+        crate::test_support::init_plugify_strings();
+        SCHEMA_READS.store(0, Ordering::Relaxed);
+        SCHEMA_ELEMENT_WAS_ZERO.store(true, Ordering::Relaxed);
+        unsafe { s2sdk::__s2sdk_GetEntSchemaEnt2 = Some(scalar_schema_handle_read) };
+
+        assert_eq!(attached_effect_handle(7), 123);
+        assert_eq!(flame_owner_handle(8), 123);
+        assert_eq!(SCHEMA_READS.load(Ordering::Relaxed), 2);
+        assert!(SCHEMA_ELEMENT_WAS_ZERO.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn ground_hits_refresh_deadline_and_queue_one_ignition() {
+        let task = task(4, 20);
+        let player = player(20);
+        let mut afterburn = Afterburns::default();
+        assert!(afterburn.refresh(task, player, 3.0, 15.0));
+        assert!(afterburn.queue_ignite(task, player));
+        assert!(!afterburn.queue_ignite(task, player));
+        assert_eq!(afterburn.begin_ignite(task, player, 4.0), Some(14.0));
+        assert!(afterburn.record_flame(task, player, 30, 4.0));
+        assert!(afterburn.refresh(task, player, 8.0, 15.0));
+        assert_eq!(afterburn.entries(), [(task, player, 23.0)]);
+        assert!(afterburn.is_active(task, player, 22.0));
+        assert!(!afterburn.is_active(task, player, 23.0));
+        assert!(!afterburn.is_active(
+            task,
+            LivePlayer {
+                controller_handle: 99,
+                ..player
+            },
+            22.0
+        ));
+        assert!(!afterburn.observe_attachment(task, player, 8.0, Some(30)));
+        assert!(afterburn.owns_flame(task, player, 30));
+    }
+
+    #[test]
+    fn hot_floor_and_inferno_share_one_flame_with_independent_damage_expiry() {
+        let task = task(4, 20);
+        let player = player(20);
+        let mut afterburn = Afterburns::default();
+        let inferno = funrounds_core::AfterburnSettings {
+            duration_seconds: 15.0,
+            damage_fraction: 0.01,
+            minimum_damage: 1.0,
+        };
+        let floor = funrounds_core::AfterburnSettings {
+            duration_seconds: 5.0,
+            damage_fraction: 0.03,
+            minimum_damage: 3.0,
+        };
+        assert!(afterburn.refresh_source(task, player, 0.0, inferno, false));
+        assert!(afterburn.queue_ignite(task, player));
+        assert_eq!(afterburn.begin_ignite(task, player, 0.0), Some(15.0));
+        assert!(afterburn.record_flame(task, player, 30, 0.0));
+        assert!(afterburn.refresh_source(task, player, 1.0, floor, true));
+        assert_eq!(afterburn.entries(), [(task, player, 15.0)], "shorter floor burn cannot shorten inferno");
+        assert!(!afterburn.queue_ignite(task, player), "only one managed flame is created");
+        assert_eq!(afterburn.tick_damage(task, player, 2.0, 100), Some(3.0));
+        assert_eq!(afterburn.tick_damage(task, player, 6.0, 100), Some(1.0));
+        assert_eq!(afterburn.tick_damage(task, player, 15.0, 100), None);
+        assert!(afterburn.take_removals().is_empty());
+    }
+
+    #[test]
+    fn accepted_inferno_hit_with_delayed_damage_refreshes_before_skip_rules_replay() {
+        let task = task(4, 20);
+        let player = player(20);
+        let mut afterburn = Afterburns::default();
+
+        assert!(genuine_ground_burn(false, 8, "inferno"));
+        assert!(afterburn.refresh(task, player, 1.0, 15.0));
+        assert!(afterburn.queue_ignite(task, player));
+        assert_eq!(afterburn.entries(), [(task, player, 16.0)]);
+
+        // Another accepted ground tick refreshes even though its ignition is already queued.
+        assert!(genuine_ground_burn(false, 8, "inferno"));
+        assert!(afterburn.refresh(task, player, 5.0, 15.0));
+        assert!(!afterburn.queue_ignite(task, player));
+        assert_eq!(afterburn.entries(), [(task, player, 20.0)]);
+
+        // DelayedDamage replays with skip_plugin_rules, so it cannot be mistaken for a new inferno contact.
+        assert!(!genuine_ground_burn(true, 8, "inferno"));
+        assert_eq!(afterburn.entries(), [(task, player, 20.0)]);
+    }
+
+    #[test]
+    fn external_effect_is_left_alone_then_owned_flame_uses_remaining_duration() {
+        let task = task(4, 20);
+        let player = player(20);
+        let mut afterburn = Afterburns::default();
+        afterburn.refresh(task, player, 3.0, 15.0);
+        assert!(!afterburn.observe_attachment(task, player, 4.0, Some(50)));
+        assert!(afterburn.begin_ignite(task, player, 4.0).is_none());
+        assert!(!afterburn.observe_attachment(task, player, 10.0, Some(50)));
+        assert!(afterburn.observe_attachment(task, player, 12.0, None));
+        assert_eq!(afterburn.begin_ignite(task, player, 12.0), Some(6.0));
+        assert!(afterburn.record_flame(task, player, 30, 12.0));
+        assert!(!afterburn.observe_attachment(task, player, 14.0, Some(30)));
+        assert!(afterburn.observe_attachment(task, player, 15.0, None));
+        assert_eq!(afterburn.take_removals(), [30]);
+        assert_eq!(afterburn.begin_ignite(task, player, 15.0), Some(3.0));
+    }
+
+    #[test]
+    fn life_and_round_cleanup_remove_only_owned_flame_and_takeover_preserves_it() {
+        let old = task(4, 20);
+        let player = player(20);
+        let mut afterburn = Afterburns::default();
+        afterburn.refresh(old, player, 3.0, 15.0);
+        afterburn.queue_ignite(old, player);
+        afterburn.begin_ignite(old, player, 3.0);
+        afterburn.record_flame(old, player, 30, 3.0);
+
+        let takeover = task_for(4, 2, 20);
+        let takeover_player = player_for(2, 20);
+        afterburn.takeover_pawn(takeover, takeover_player);
+        assert!(!afterburn.is_active(old, player, 4.0));
+        assert!(afterburn.is_active(takeover, takeover_player, 4.0));
+        assert!(afterburn.owns_flame(takeover, takeover_player, 30));
+        assert_eq!(afterburn.entries(), [(takeover, takeover_player, 18.0)]);
+
+        afterburn.clear_life(takeover);
+        assert_eq!(afterburn.take_removals(), [30]);
+        afterburn.refresh(old, player, 3.0, 15.0);
+        afterburn.queue_ignite(old, player);
+        afterburn.begin_ignite(old, player, 3.0);
+        afterburn.record_flame(old, player, 31, 3.0);
+        afterburn.clear_round(task(1, 20).round);
+        assert_eq!(afterburn.take_removals(), [31]);
+        assert!(afterburn.is_clean());
+    }
+
+    #[test]
+    fn only_ground_inferno_triggers_and_entityflame_requires_its_separate_owned_tick_path() {
+        assert!(genuine_ground_burn(false, 8, "inferno"));
+        assert!(!genuine_ground_burn(false, 0, "inferno"));
+        assert!(!genuine_ground_burn(true, 8, "inferno"));
+        assert!(!genuine_ground_burn(false, 8, "entityflame"));
+
+        assert!(flame_tick_damage(false, 8, "entityflame"));
+        assert!(!flame_tick_damage(false, 8, "inferno"));
+        assert!(!flame_tick_damage(true, 8, "entityflame"));
+    }
+}

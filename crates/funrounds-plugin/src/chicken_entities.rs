@@ -9,6 +9,8 @@ use funrounds_core::{
 use plugify::{Str, Vec3};
 
 pub(crate) const EXPLOSION_PARTICLE: &str = "particles/explosions_fx/explosion_hegrenade.vpcf";
+pub(crate) const C4_MODEL: &str = "weapons/models/c4/weapon_c4.vmdl";
+pub(crate) const C4_BACK_OFFSET: Vec3 = Vec3 { x: 0.0, y: 0.0, z: 10.0 };
 
 const BASE_ENTITY: &str = "CBaseEntity";
 const EXPLOSION: &str = "CEnvExplosion";
@@ -50,13 +52,15 @@ pub(crate) fn available() -> bool {
             && std::ptr::addr_of!(s2sdk::__s2sdk_SetEntSchema2).read().is_some()
             && std::ptr::addr_of!(s2sdk::__s2sdk_GetSchemaOffset).read().is_some()
             && std::ptr::addr_of!(s2sdk::__s2sdk_GetEntityAbsOrigin).read().is_some()
+            && std::ptr::addr_of!(s2sdk::__s2sdk_GetEntSchemaVector3D2).read().is_some()
+            && std::ptr::addr_of!(s2sdk::__s2sdk_TraceLine).read().is_some()
+            && std::ptr::addr_of!(s2sdk::__s2sdk_TraceHull).read().is_some()
             && std::ptr::addr_of!(s2sdk::__s2sdk_TeleportEntity).read().is_some()
             && std::ptr::addr_of!(s2sdk::__s2sdk_AcceptEntityInput).read().is_some()
             && std::ptr::addr_of!(s2sdk::__s2sdk_SetEntSchemaFloat2).read().is_some()
             && std::ptr::addr_of!(s2sdk::__s2sdk_SetEntSchemaEnt2).read().is_some()
             && std::ptr::addr_of!(s2sdk::__s2sdk_SetEntityOwner).read().is_some()
             && std::ptr::addr_of!(s2sdk::__s2sdk_GetEntityOwner).read().is_some()
-            && std::ptr::addr_of!(s2sdk::__s2sdk_EmitSoundToClient).read().is_some()
             && std::ptr::addr_of!(s2sdk::__s2sdk_GetClientAbsOrigin).read().is_some()
             && std::ptr::addr_of!(s2sdk::__s2sdk_GetClientPawn).read().is_some()
             && std::ptr::addr_of!(s2sdk::__s2sdk_IsClientInGame).read().is_some()
@@ -74,6 +78,10 @@ pub(crate) fn available() -> bool {
 
 /// Create an ordinary chicken. Partial creations are removed before the caller reports failure.
 pub(crate) fn spawn(origin: Vec3) -> Result<i32, String> {
+    spawn_with_damageability(origin, true)
+}
+
+pub(crate) fn spawn_with_damageability(origin: Vec3, damageable: bool) -> Result<i32, String> {
     use crate::s2sdk;
 
     let handle = s2sdk::CreateEntityByName(&Str::from_str("chicken"));
@@ -89,9 +97,16 @@ pub(crate) fn spawn(origin: Vec3) -> Result<i32, String> {
         if pointer == 0 || s2sdk::EntPointerToEntHandle(pointer) != handle {
             return Err("chicken pointer unavailable after spawn".into());
         }
-        // Ensure our newly created ordinary chicken uses the normal damage/death path.
-        s2sdk::SetEntSchema2(pointer, &Str::from_str(BASE_ENTITY), &Str::from_str("m_bTakesDamage"), 1, true, 0);
-        if s2sdk::GetEntSchema2(pointer, &Str::from_str(BASE_ENTITY), &Str::from_str("m_bTakesDamage"), 0) != 1
+        let takes_damage = i64::from(damageable);
+        s2sdk::SetEntSchema2(
+            pointer,
+            &Str::from_str(BASE_ENTITY),
+            &Str::from_str("m_bTakesDamage"),
+            takes_damage,
+            true,
+            0,
+        );
+        if s2sdk::GetEntSchema2(pointer, &Str::from_str(BASE_ENTITY), &Str::from_str("m_bTakesDamage"), 0) != takes_damage
             || s2sdk::GetEntSchema2(pointer, &Str::from_str(BASE_ENTITY), &Str::from_str("m_iHealth"), 0) <= 0
             || s2sdk::GetEntSchema2(pointer, &Str::from_str(BASE_ENTITY), &Str::from_str("m_lifeState"), 0) != 0
         {
@@ -168,6 +183,11 @@ pub(crate) fn prepare_explosion(source: i32, attacker: Option<i32>, origin: Vec3
             0,
         );
         s2sdk::SetEntSchema2(pointer, &Str::from_str(EXPLOSION), &Str::from_str("m_iRadiusOverride"), radius, false, 0);
+        // env_explosion's "No Sound" flag keeps audio under Sounds control.
+        let class = Str::from_str("CBaseEntity");
+        let flags = Str::from_str("m_spawnflags");
+        let original = s2sdk::GetEntSchema2(pointer, &class, &flags, 0);
+        s2sdk::SetEntSchema2(pointer, &class, &flags, original | 64, false, 0);
         s2sdk::SetEntityOwner(effect, credited);
         // Pointer-to-handle validates the active entity list, which CreateEntityByName has not populated yet.
         s2sdk::DispatchSpawn(effect);
@@ -262,25 +282,6 @@ pub(crate) fn detonate(effect: i32, source: i32) {
     );
 }
 
-pub(crate) fn emit_blast_sound(effect: i32, origin: Vec3, radius: f32) {
-    use crate::s2sdk;
-    let recipients = (0..s2sdk::GetMaxClients())
-        .filter(|slot| s2sdk::IsClientInGame(*slot) && matches!(s2sdk::GetClientTeam(*slot) as i32, 2 | 3))
-        .filter(|slot| distance_squared(s2sdk::GetClientAbsOrigin(*slot), origin) <= radius * radius)
-        .collect::<Vec<_>>();
-    if recipients.is_empty() {
-        return;
-    }
-    s2sdk::EmitSoundToClient(effect, &plugify::Arr::from(recipients), &Str::from_str("BaseGrenade.Explode"), 1.0, 100.0);
-}
-
-fn distance_squared(left: Vec3, right: Vec3) -> f32 {
-    let x = left.x - right.x;
-    let y = left.y - right.y;
-    let z = left.z - right.z;
-    x * x + y * y + z * z
-}
-
 fn damage_can_kill(health: i64, damage: f32) -> bool {
     health > 0 && damage.is_finite() && damage >= health as f32
 }
@@ -294,7 +295,13 @@ fn same_position(left: Vec3, right: Vec3) -> bool {
         && (left.z - right.z).abs() < 0.1
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct LethalStrike {
+    pub attacker: PlayerIdentity,
+    pub damage: f32,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 struct Chicken {
     created: bool,
     round: RoundGeneration,
@@ -302,6 +309,7 @@ struct Chicken {
     blast_pending: bool,
     killer: Option<i32>,
     killer_weapon: Option<KillWeaponSource>,
+    lethal_strike: Option<LethalStrike>,
 }
 
 /// Full-handle behavior registration, separate from creation ownership.
@@ -334,6 +342,7 @@ impl Chickens {
                 blast_pending: false,
                 killer: None,
                 killer_weapon: None,
+                lethal_strike: None,
             },
         );
         true
@@ -376,6 +385,7 @@ impl Chickens {
             chicken.blast_pending = false;
             chicken.killer = None;
             chicken.killer_weapon = None;
+            chicken.lethal_strike = None;
         }
         stale.extend(self.explosions.keys().copied());
         self.explosions.clear();
@@ -400,11 +410,23 @@ impl Chickens {
     }
 
     pub(crate) fn is_chicken_explosion(&self, handle: i32, round: RoundGeneration) -> bool {
-        self.explosions.get(&handle).is_some_and(|&(generation, _)| generation == round)
-            || self
-                .explosions
-                .values()
-                .any(|&(generation, source)| generation == round && source == handle)
+        self.explosion_source(&[handle], round).is_some()
+    }
+
+    pub(crate) fn explosion_source(&self, handles: &[i32], round: RoundGeneration) -> Option<i32> {
+        handles
+            .iter()
+            .find_map(|handle| {
+                self.explosions
+                    .get(handle)
+                    .filter(|(generation, _)| *generation == round)
+                    .map(|(_, source)| *source)
+            })
+            .or_else(|| {
+                self.explosions
+                    .values()
+                    .find_map(|(generation, source)| (*generation == round && handles.contains(source)).then_some(*source))
+            })
     }
 
     /// Return true exactly once, after a readback observes the actual dead state.
@@ -421,6 +443,7 @@ impl Chickens {
         &mut self,
         damage: EntityDamageSource,
         round: RoundGeneration,
+        player: impl FnOnce() -> Option<PlayerIdentity>,
         weapon_source: impl FnOnce() -> Option<KillWeaponSource>,
     ) {
         let Some(chicken) = self
@@ -442,8 +465,18 @@ impl Chickens {
                 .then_some(damage.attacker)
         });
         chicken.killer = attacker;
+        chicken.lethal_strike = player()
+            .filter(|identity| attacker == Some(identity.pawn_handle as i32))
+            .map(|attacker| LethalStrike {
+                attacker,
+                damage: damage.damage,
+            });
         chicken.killer_weapon = weapon_source()
             .filter(|source| attacker == Some(source.attacker.pawn_handle as i32) && source.attacker.pawn_handle as i32 == damage.attacker);
+    }
+
+    pub(crate) fn lethal_strike(&self, handle: i32, round: RoundGeneration) -> Option<LethalStrike> {
+        self.chickens.get(&handle).filter(|chicken| chicken.round == round)?.lethal_strike
     }
 
     pub(crate) fn killer(&self, handle: i32, round: RoundGeneration) -> Option<i32> {
@@ -454,19 +487,7 @@ impl Chickens {
     }
 
     pub(crate) fn blast_kill_weapon_source(&self, handles: &[i32], round: RoundGeneration) -> Option<KillWeaponSource> {
-        let source = handles
-            .iter()
-            .find_map(|handle| {
-                self.explosions
-                    .get(handle)
-                    .filter(|(generation, _)| *generation == round)
-                    .map(|(_, source)| *source)
-            })
-            .or_else(|| {
-                self.explosions
-                    .values()
-                    .find_map(|(generation, source)| (*generation == round && handles.contains(source)).then_some(*source))
-            })?;
+        let source = self.explosion_source(handles, round)?;
         self.chickens
             .get(&source)
             .filter(|chicken| chicken.round == round && chicken.dead)
@@ -482,6 +503,7 @@ impl Chickens {
         chicken.blast_pending = false;
         chicken.killer = None;
         chicken.killer_weapon = None;
+        chicken.lethal_strike = None;
         true
     }
 
@@ -565,5 +587,283 @@ impl Chickens {
 
     pub(crate) fn take_blast_config(&mut self, handle: i32, round: RoundGeneration, config: ChickenBlastConfig) -> Option<ChickenBlastConfig> {
         self.take_blast(handle, round).then_some(config)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Chickens, EntityDamageSource, inflictor_matches};
+    use funrounds_core::{Capabilities, ChickenBlastConfig, ChickenDamageChainConfig, PlayerTracker, RoundController, RoundGeneration};
+    use rand::{SeedableRng, rngs::StdRng};
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    #[test]
+    fn blast_credit_requires_a_lethal_damage_callback() {
+        assert!(!super::damage_can_kill(2, 1.0));
+        assert!(super::damage_can_kill(2, 2.0));
+        assert!(super::damage_can_kill(2, 3.0));
+        assert!(!super::damage_can_kill(2, f32::NAN));
+        assert!(!super::damage_can_kill(0, 2.0));
+    }
+
+    #[test]
+    fn blast_owner_falls_back_to_chicken_when_recorded_player_is_no_longer_current() {
+        assert_eq!(super::blast_owner(40, Some(42), |_| true), 42);
+        assert_eq!(super::blast_owner(40, Some(42), |_| false), 40);
+        assert_eq!(super::blast_owner(40, None, |_| true), 40);
+    }
+
+    fn rounds() -> (RoundGeneration, RoundGeneration) {
+        let mut controller = RoundController::new(None, Capabilities::default()).unwrap();
+        let first = controller.generation();
+        let mut rng = StdRng::seed_from_u64(1);
+        assert!(controller.start_round(controller.round_key(1), true, &mut rng));
+        (first, controller.generation())
+    }
+
+    #[test]
+    fn only_owned_full_handles_and_confirmed_deaths_produce_one_blast() {
+        let (round_a, round_b) = rounds();
+        let mut chickens = Chickens::default();
+        assert!(chickens.track(-17, round_a));
+        assert!(!chickens.track(-17, round_a));
+        assert!(!chickens.contains(17, round_a));
+        assert!(!chickens.mark_dead(-17, round_b));
+        assert!(chickens.mark_dead(-17, round_a));
+        assert!(!chickens.mark_dead(-17, round_a));
+        assert_eq!(
+            chickens.take_blast_config(-17, round_a, ChickenBlastConfig::default()),
+            Some(ChickenBlastConfig::default())
+        );
+        assert_eq!(chickens.take_blast_config(-17, round_a, ChickenBlastConfig::default()), None);
+    }
+
+    #[test]
+    fn chicken_blast_retains_the_exact_weapon_source_only_for_its_round_and_handle() {
+        let (round_a, round_b) = rounds();
+        let mut players = PlayerTracker::default();
+        assert!(players.connect(2));
+        let attacker = players.spawn(2, 1, 0x8000_1100).unwrap();
+        let source = super::KillWeaponSource {
+            attacker,
+            handle: 0x8100_2200_u32 as i32,
+            classname: "weapon_sg556".into(),
+            item_definition: 39,
+        };
+        let mut chickens = Chickens::default();
+        assert!(chickens.track(40, round_a));
+        chickens.chickens.get_mut(&40).unwrap().killer_weapon = Some(source.clone());
+        assert!(chickens.mark_dead(40, round_a));
+        assert!(chickens.track_explosion(-50, round_a, 40));
+
+        assert_eq!(chickens.blast_kill_weapon_source(&[-50], round_a), Some(source.clone()));
+        assert_eq!(chickens.blast_kill_weapon_source(&[40], round_a), Some(source));
+        assert_eq!(chickens.blast_kill_weapon_source(&[-50], round_b), None);
+        assert_eq!(chickens.blast_kill_weapon_source(&[-51], round_a), None);
+
+        chickens.remove_explosion(-50, round_a);
+        assert_eq!(chickens.blast_kill_weapon_source(&[-50], round_a), None);
+        assert_eq!(chickens.blast_kill_weapon_source(&[40], round_a), None);
+    }
+
+    #[test]
+    fn living_owned_chicken_keeps_its_handle_across_rounds_while_dead_state_is_retired() {
+        let (round_a, round_b) = rounds();
+        let mut chickens = Chickens::default();
+        assert!(chickens.track(-17, round_a));
+        assert!(chickens.track(-18, round_a));
+        assert!(chickens.mark_dead(-18, round_a));
+        assert!(chickens.track_explosion(-50, round_a, -18));
+
+        let removed = chickens.advance_round(round_b, |handle| handle == -17 || handle == -18);
+
+        assert_eq!(removed, [-50, -18]);
+        assert!(chickens.contains(-17, round_b));
+        assert!(!chickens.contains(-17, round_a));
+        assert!(!chickens.contains(-18, round_b));
+        assert!(!chickens.is_chicken_explosion(-18, round_b));
+        assert_eq!(chickens.owned_handles(round_b), [-17]);
+    }
+
+    #[test]
+    fn living_chicken_is_retagged_after_cleanup_and_new_round_selection_advance_generation_twice() {
+        let mut controller = RoundController::new(None, Capabilities::default()).unwrap();
+        let first = controller.generation();
+        let mut chickens = Chickens::default();
+        assert!(chickens.track(-17, first));
+
+        // Round cleanup ends the old life generation; selecting the next round advances it again.
+        controller.clear_active_round();
+        let mut rng = StdRng::seed_from_u64(91);
+        assert!(controller.start_round(controller.round_key(2), true, &mut rng));
+        let selected_round = controller.generation();
+        assert_ne!(selected_round, first);
+
+        assert!(chickens.advance_round(selected_round, |handle| handle == -17).is_empty());
+        assert!(chickens.contains(-17, selected_round));
+        assert_eq!(chickens.owned_handles(selected_round), [-17]);
+    }
+
+    #[test]
+    fn consumed_chicken_is_reserved_without_entering_the_kill_blast_path() {
+        let (round_a, _) = rounds();
+        let mut chickens = Chickens::default();
+        assert!(chickens.track(-17, round_a));
+        assert!(chickens.mark_consumed(-17, round_a));
+        assert!(chickens.contains(-17, round_a));
+        assert!(chickens.owned_handles(round_a).is_empty());
+        assert!(!chickens.mark_dead(-17, round_a));
+        assert_eq!(chickens.take_blast_config(-17, round_a, ChickenBlastConfig::default()), None);
+        assert!(chickens.remove_chicken(-17, round_a));
+        assert!(!chickens.contains(-17, round_a));
+    }
+
+    #[test]
+    fn chain_filter_uses_registered_chickens_and_exact_source_handles() {
+        let (round_a, round_b) = rounds();
+        let mut chickens = Chickens::default();
+        chickens.track(40, round_a);
+        chickens.track_explosion(-50, round_a, -17);
+        assert!(chickens.is_chicken_explosion(-17, round_a));
+        assert!(!chickens.is_chicken_explosion(-18, round_a));
+        assert!(!chickens.is_chicken_explosion(-17, round_b));
+        let default_chain = ChickenDamageChainConfig::default();
+        let damage = |victim, attacker, inflictor, ability, damage_type| EntityDamageSource {
+            victim,
+            attacker,
+            inflictor,
+            ability,
+            damage_type,
+            damage: 1.0,
+        };
+        assert!(chickens.damage_blocked(damage(40, -1, -1, -1, 1 << 3), round_a, default_chain));
+        assert!(chickens.damage_blocked(damage(40, -1, -1, -1, 1 << 6), round_a, default_chain));
+        assert!(chickens.damage_blocked(damage(40, -1, -50, -1, 0), round_a, default_chain));
+        assert!(!chickens.damage_blocked(damage(40, -1, -1, -1, 1 << 1), round_a, default_chain));
+        assert!(!chickens.damage_blocked(damage(41, -1, -1, -1, 1 << 6), round_a, default_chain));
+        assert!(!chickens.damage_blocked(damage(40, -1, -50, -1, 0), round_b, default_chain));
+        let allow_chain = ChickenDamageChainConfig {
+            allow_fire: true,
+            allow_explosion: true,
+            allow_chicken_explosion: true,
+        };
+        assert!(!chickens.damage_blocked(damage(40, -1, -1, -1, 1 << 3), round_a, allow_chain));
+        assert!(!chickens.damage_blocked(damage(40, -1, -1, -1, 1 << 6), round_a, allow_chain));
+        assert!(!chickens.damage_blocked(damage(40, -1, -50, -1, 0), round_a, allow_chain));
+        assert!(chickens.damage_blocked(damage(40, -1, -17, -1, 0), round_a, default_chain));
+        assert!(chickens.remove_explosion(-50, round_a));
+        assert!(!chickens.is_chicken_explosion(-50, round_a));
+        assert!(!chickens.is_chicken_explosion(-17, round_a));
+    }
+
+    #[test]
+    fn cleanup_returns_only_created_handles_but_external_chickens_share_behavior() {
+        let (round_a, round_b) = rounds();
+        let mut chickens = Chickens::default();
+        assert!(chickens.track(40, round_a));
+        assert!(chickens.discover(41, round_a));
+        assert!(!chickens.track(41, round_a), "discovery cannot acquire creation ownership");
+        assert!(chickens.track_explosion(-50, round_a, 41));
+        assert_eq!(chickens.active_handles(round_a), [40, 41]);
+        assert_eq!(chickens.owned_handles(round_a), [40]);
+        assert!(chickens.mark_dead(41, round_a));
+        assert!(chickens.take_blast(41, round_a));
+        assert!(!chickens.take_blast(41, round_a));
+        assert_eq!(chickens.advance_round(round_b, |_| true), [-50]);
+        assert!(!chickens.contains(41, round_b));
+        assert!(chickens.discover(42, round_b));
+        assert!(chickens.mark_consumed(42, round_b));
+        assert!(!chickens.mark_dead(42, round_b));
+        assert!(chickens.remove_chicken(42, round_b));
+        assert!(chickens.discover(43, round_b));
+        assert_eq!(chickens.clear(), [40]);
+        assert!(chickens.clear().is_empty());
+        assert!(!chickens.contains(43, round_b));
+        // A new map can reuse even a complete handle without inheriting registration.
+        assert!(chickens.discover(40, round_b));
+        chickens.discard_map_state();
+        assert!(chickens.track(40, round_b));
+        assert_eq!(chickens.clear(), [40]);
+    }
+
+    static HANDLE_READS: AtomicU32 = AtomicU32::new(0);
+    static ENTITY_INPUTS: Mutex<Vec<(i32, String, i32, i32)>> = Mutex::new(Vec::new());
+
+    unsafe extern "C" fn record_entity_input(
+        entity: i32,
+        input: &plugify::Str,
+        activator: i32,
+        caller: i32,
+        _: &plugify::Var,
+        _: crate::s2sdk::FieldType,
+        _: i32,
+    ) {
+        ENTITY_INPUTS.lock().unwrap().push((entity, input.to_string(), activator, caller));
+    }
+
+    unsafe extern "C" fn generic_schema_read(_: usize, _: &plugify::Str, _: &plugify::Str, _: i32) -> i64 {
+        0
+    }
+
+    unsafe extern "C" fn typed_handle_read(_: usize, _: &plugify::Str, _: &plugify::Str, _: i32) -> i32 {
+        HANDLE_READS.fetch_add(1, Ordering::Relaxed);
+        123
+    }
+
+    struct ResetImports;
+
+    impl Drop for ResetImports {
+        fn drop(&mut self) {
+            unsafe {
+                crate::s2sdk::__s2sdk_GetEntSchema2 = None;
+                crate::s2sdk::__s2sdk_GetEntSchemaEnt2 = None;
+                crate::s2sdk::__s2sdk_AcceptEntityInput = None;
+            }
+        }
+    }
+
+    #[test]
+    fn chicken_blast_disables_only_its_source_collision_before_exploding() {
+        // Both inputs use an empty variant, which has no payload to release.
+        unsafe extern "C" fn destroy_empty_variant(_: *mut plugify::Var) {}
+
+        let _imports = crate::NATIVE_IMPORT_TEST.lock().unwrap();
+        let _reset = ResetImports;
+        crate::test_support::init_plugify_strings();
+        plugify::variant::init_destroy_variant(destroy_empty_variant as *const () as usize);
+        ENTITY_INPUTS.lock().unwrap().clear();
+        unsafe { crate::s2sdk::__s2sdk_AcceptEntityInput = Some(record_entity_input) };
+
+        super::detonate_blast(-50, -17, 42);
+        // Explosive bullets use the shared detonation without altering the shooter.
+        super::detonate(-60, 42);
+
+        assert_eq!(
+            *ENTITY_INPUTS.lock().unwrap(),
+            [
+                (-17, "DisableCollision".into(), -17, -17),
+                (-50, "Explode".into(), 42, 42),
+                (-60, "Explode".into(), 42, 42),
+            ]
+        );
+    }
+
+    #[test]
+    fn blast_inflictor_readback_uses_the_typed_entity_handle_getter() {
+        let _imports = crate::NATIVE_IMPORT_TEST.lock().unwrap();
+        let _reset = ResetImports;
+        crate::test_support::init_plugify_strings();
+        HANDLE_READS.store(0, Ordering::Relaxed);
+        unsafe {
+            // The generic schema getter intentionally returns an unusable value
+            // for CHandle<T>; the typed getter returns the exact entity handle.
+            crate::s2sdk::__s2sdk_GetEntSchema2 = Some(generic_schema_read);
+            crate::s2sdk::__s2sdk_GetEntSchemaEnt2 = Some(typed_handle_read);
+        }
+
+        assert!(inflictor_matches(7, 123));
+        assert!(!inflictor_matches(7, 124));
+        assert_eq!(HANDLE_READS.load(Ordering::Relaxed), 2);
     }
 }

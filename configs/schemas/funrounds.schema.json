@@ -1,0 +1,5513 @@
+{
+  "$defs": {
+    "AbilitiesInput": {
+      "additionalProperties": false,
+      "properties": {
+        "afterburn": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AfterburnInput"
+            },
+            {
+              "const": false
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Managed afterburn damage after leaving fire; `false`/`null` clears inherited defaults."
+        },
+        "big_head": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BigHeadInput"
+            },
+            {
+              "const": false
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Scale player head size by K/D ratio; `false`/`null` clears inherited defaults."
+        },
+        "body_scale": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BodyScale"
+            },
+            {
+              "const": false
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Temporarily resize the actor's model and hitboxes; does not change passage width."
+        },
+        "boss_battle": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BossModeInput2"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Boss battle mode (`true` for built-ins, object to override, `false`/`null` to disable)."
+        },
+        "boss_evolution": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BossModeInput"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Boss evolution mode (`true` for built-in threshold, object to override, `false`/`null` to disable)."
+        },
+        "chicken_aura": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ChickenAuraInput"
+            },
+            {
+              "const": false
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Healing aura around live ordinary chickens (`heal` or `heal_percent` replaces inherited healing mode)."
+        },
+        "chicken_eating": {
+          "description": "Override global chicken-eating policy for this mode (`null` returns control to global setting).",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "chicken_pose": {
+          "description": "Transform players into chicken pose for the round.",
+          "type": "boolean"
+        },
+        "chrono": {
+          "description": "Enable Zeus spatial transfer (requires `taser` and positive `combat.taser_charge`).",
+          "type": "boolean"
+        },
+        "death_explosion": {
+          "$ref": "#/$defs/DeathExplosion",
+          "description": "Per-team quota (`{ t, ct }`) of players rigged to explode on death; `{}` disables."
+        },
+        "dodgeball": {
+          "description": "Enable decoy dodgeball impact damage (requires `decoy` in `loadout.weapons`).",
+          "type": "boolean"
+        },
+        "dont_stop": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DontStopInput"
+            },
+            {
+              "const": false
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Penalize players whose horizontal speed stays below threshold; `false`/`null` clears inherited defaults."
+        },
+        "explosive_bullets": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ExplosiveBulletsInput"
+            },
+            {
+              "const": false
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Explosive bullet impact settings; set `false` or `null` to clear inherited defaults."
+        },
+        "football": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/FootballInput"
+            },
+            {
+              "const": false
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Two-goal football mode settings (`maps` replaces as a whole map); `false`/`null` clears inherited defaults."
+        },
+        "friendly_fire_heal": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/FriendlyFireHealInput"
+            },
+            {
+              "const": false
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Convert friendly-fire bullet damage into healing; switching `kind` discards incompatible `amount`/`ratio`."
+        },
+        "grenade_guidance": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GrenadeGuidanceInput"
+            },
+            {
+              "const": false
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Homing grenade guidance settings (defaults to `hegrenade`); `false`/`null` clears inherited defaults."
+        },
+        "grenade_launcher": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GrenadeLauncher"
+            },
+            {
+              "const": false
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Firearm attachment: F switches modes, primary attack fires. False or null clears inheritance."
+        },
+        "grenade_rain": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GrenadeRainInput"
+            },
+            {
+              "const": false
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Periodic grenade rain settings (defaults to `molotov`; live rounds only); `false`/`null` clears inherited defaults."
+        },
+        "hegrenade_impulse": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/HeGrenadeImpulseInput"
+            },
+            {
+              "const": false
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Outward velocity impulse applied on HE grenade detonation; `false`/`null` clears inherited defaults."
+        },
+        "hot_floor": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/HotFloorInput"
+            },
+            {
+              "const": false
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Damage and ignite players standing on the ground too long; `false`/`null` clears inherited defaults."
+        },
+        "knife_bullet_parry": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/KnifeBulletParry"
+            },
+            {
+              "const": false
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Frontal guard after a primary knife swing. The object replaces inherited settings; false or null clears them."
+        },
+        "knife_fan": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/KnifeFan"
+            },
+            {
+              "const": false
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Replace secondary knife attack with a fan for players who have throwing knives; false or null clears inheritance."
+        },
+        "long_flash": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/LongFlashInput"
+            },
+            {
+              "const": false
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Extend native flashbang blind duration; `false`/`null` clears inherited defaults."
+        },
+        "medical_smoke": {
+          "description": "Friendly smoke grenades heal teammates within 160 units.",
+          "type": "boolean"
+        },
+        "potato_mine": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PotatoMine"
+            },
+            {
+              "const": false
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Give a team the contact-triggered mine disguise. False or null clears inherited settings."
+        },
+        "proximity_fuse": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProximityFuseInput"
+            },
+            {
+              "const": false
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Enemy proximity grenade fuse settings; set `false` or `null` to clear inherited defaults."
+        },
+        "random_grenade_fuse": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RandomGrenadeFuseSettings"
+            },
+            {
+              "const": false
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Random grenade fuse and dud settings; whole object replaces inherited defaults."
+        },
+        "regeneration": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RegenerationInput"
+            },
+            {
+              "const": false
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Out-of-combat health regeneration (`heal` or `heal_percent` replaces inherited healing mode)."
+        },
+        "spatial_transfer": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SpatialTransfer"
+            },
+            {
+              "const": false
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Move relative to an enemy without moving that enemy. Set false or null to clear."
+        },
+        "suicide": {
+          "description": "Allow C4 suicide detonation (T 5s countdown on inspect, CT instant).",
+          "type": "boolean"
+        },
+        "target_control": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TargetControl"
+            },
+            {
+              "const": false
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Restrict an enemy or arm the actor’s next knife strike. Set false or null to clear."
+        },
+        "temporal_rewind": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TemporalRewind"
+            },
+            {
+              "const": false
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Restore position, velocity and lost health from the current life. Set false or null to clear."
+        },
+        "temporal_stasis": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TemporalStasisInput"
+            },
+            {
+              "const": false
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Zeus channeled temporal stasis settings; set `false` or `null` to clear inherited defaults."
+        },
+        "temporary_chicken": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TimedAbility"
+            },
+            {
+              "const": false
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Temporarily turn the target into a chicken. Set false or null to clear."
+        },
+        "temporary_team_conversion": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TimedAbility"
+            },
+            {
+              "const": false
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Temporarily move the target to the actor’s team. Set false or null to clear."
+        },
+        "throwing_knives": {
+          "description": "Enable primary-attack throwing knives (requires a knife recipient in `loadout.give_knife`).",
+          "type": "boolean"
+        },
+        "view_turn": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ViewTurn"
+            },
+            {
+              "const": false
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Turn a player's first-person view by a sampled yaw delta."
+        },
+        "visual_invisibility": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TimedAbility"
+            },
+            {
+              "const": false
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Temporarily hide the actor without changing collision or sound. Set false or null to clear."
+        },
+        "weapon_charge": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WeaponChargeInput"
+            },
+            {
+              "const": false
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Hold-to-charge single-shot firearm settings; set `false` or `null` to clear inherited defaults."
+        },
+        "weapon_mode_switch": {
+          "description": "Allow inspecting Zeus (F) to switch between spatial transfer and temporal stasis.",
+          "type": "boolean"
+        },
+        "weapon_on_fire": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WeaponOnFireInput"
+            },
+            {
+              "const": false
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Probabilistic weapon switch or drop on firearm shot; `false`/`null` clears inherited defaults."
+        },
+        "wood_build": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WoodBuild"
+            },
+            {
+              "const": false
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Hold a knife and press inspect to build public wood walls and ramps."
+        },
+        "world_chicken": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WorldChicken"
+            },
+            {
+              "const": false
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Spawn a real world chicken near the recipe target, without changing the target's pose."
+        }
+      },
+      "type": "object"
+    },
+    "AbilityGroupInput": {
+      "additionalProperties": false,
+      "properties": {
+        "autostrafe": {
+          "default": false,
+          "type": "boolean"
+        },
+        "bunnyhop": {
+          "default": false,
+          "type": "boolean"
+        },
+        "damage_multiplier": {
+          "anyOf": [
+            {
+              "format": "float",
+              "type": "number"
+            },
+            {
+              "const": false
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "explosive_bullets": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ExplosiveBulletsInput"
+            },
+            {
+              "const": false
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "ghost": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GhostInput"
+            },
+            {
+              "const": false
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "grapple": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GrappleInput"
+            },
+            {
+              "const": false
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "gravity": {
+          "default": null,
+          "format": "float",
+          "type": "number"
+        },
+        "name": {
+          "default": null,
+          "type": "string"
+        },
+        "name_key": {
+          "default": null,
+          "type": "string"
+        },
+        "speed": {
+          "default": null,
+          "format": "float",
+          "type": "number"
+        },
+        "throwing_knives": {
+          "default": false,
+          "type": "boolean"
+        },
+        "weight": {
+          "default": 1,
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "AfterburnInput": {
+      "additionalProperties": false,
+      "properties": {
+        "damage_fraction": {
+          "default": null,
+          "format": "float",
+          "type": "number"
+        },
+        "duration_seconds": {
+          "default": null,
+          "format": "float",
+          "type": "number"
+        },
+        "minimum_damage": {
+          "default": null,
+          "format": "float",
+          "type": "number"
+        }
+      },
+      "type": "object"
+    },
+    "Ammo": {
+      "enum": [
+        "inherit",
+        "reserve",
+        "clip",
+        "single_shot"
+      ],
+      "type": "string"
+    },
+    "AttributeRange": {
+      "additionalProperties": false,
+      "properties": {
+        "max": {
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "min": {
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "min",
+        "max"
+      ],
+      "type": "object"
+    },
+    "AttributeRange2": {
+      "additionalProperties": false,
+      "properties": {
+        "max": {
+          "format": "int32",
+          "type": "integer"
+        },
+        "min": {
+          "format": "int32",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "min",
+        "max"
+      ],
+      "type": "object"
+    },
+    "AttributeValue": {
+      "anyOf": [
+        {
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer"
+        },
+        {
+          "$ref": "#/$defs/AttributeRange"
+        }
+      ]
+    },
+    "AttributeValue2": {
+      "anyOf": [
+        {
+          "format": "int32",
+          "type": "integer"
+        },
+        {
+          "$ref": "#/$defs/AttributeRange2"
+        }
+      ]
+    },
+    "BigHeadInput": {
+      "additionalProperties": false,
+      "properties": {
+        "chance": {
+          "default": null,
+          "description": "One shared draw per competitive round. Warmup ignores this field.",
+          "format": "float",
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "type": "number"
+        },
+        "max_scale": {
+          "default": null,
+          "format": "float",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "min_scale": {
+          "default": null,
+          "format": "float",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "target": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BigHeadTarget"
+            }
+          ],
+          "description": "Apply K/D scaling to everyone, or choose one player with a fixed scale."
+        }
+      },
+      "type": "object"
+    },
+    "BigHeadTarget": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "all",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "solo",
+              "type": "string"
+            },
+            "scale": {
+              "exclusiveMinimum": 0,
+              "format": "float",
+              "type": "number"
+            }
+          },
+          "required": [
+            "kind",
+            "scale"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "BodyScale": {
+      "additionalProperties": false,
+      "properties": {
+        "duration_seconds": {
+          "description": "Duration in game seconds.",
+          "exclusiveMinimum": 0,
+          "format": "float",
+          "type": "number"
+        },
+        "scale": {
+          "description": "Inclusive model multiplier range in ascending order; 1.0 is the stock size.",
+          "items": {
+            "exclusiveMinimum": 0,
+            "format": "float",
+            "type": "number"
+          },
+          "maxItems": 2,
+          "minItems": 2,
+          "type": "array"
+        }
+      },
+      "required": [
+        "scale",
+        "duration_seconds"
+      ],
+      "type": "object"
+    },
+    "BombInput": {
+      "additionalProperties": false,
+      "properties": {
+        "bounce": {
+          "default": null,
+          "type": "boolean"
+        },
+        "carrier_chicken": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CarrierChickenSettings"
+            },
+            {
+              "const": false
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "defuse_kit_time": {
+          "default": null,
+          "format": "float",
+          "type": "number"
+        },
+        "defuse_time": {
+          "default": null,
+          "format": "float",
+          "type": "number"
+        },
+        "explode_time": {
+          "default": null,
+          "format": "float",
+          "type": "number"
+        },
+        "kind": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BombKind"
+            }
+          ]
+        },
+        "plant_time": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PlantTime"
+            }
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "BombKind": {
+      "enum": [
+        "native",
+        "chicken",
+        "carry"
+      ],
+      "type": "string"
+    },
+    "BossBattleSettings": {
+      "additionalProperties": false,
+      "properties": {
+        "count": {
+          "default": 1,
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "post_boss_outcome": {
+          "$ref": "#/$defs/PostBossOutcome"
+        }
+      },
+      "type": "object"
+    },
+    "BossEvolutionSettings": {
+      "additionalProperties": false,
+      "properties": {
+        "random_damage": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RandomDamageSettings"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "threshold_hp": {
+          "$ref": "#/$defs/BossThreshold"
+        }
+      },
+      "type": "object"
+    },
+    "BossModeInput": {
+      "anyOf": [
+        {
+          "type": "boolean"
+        },
+        {
+          "$ref": "#/$defs/BossEvolutionSettings"
+        }
+      ]
+    },
+    "BossModeInput2": {
+      "anyOf": [
+        {
+          "type": "boolean"
+        },
+        {
+          "$ref": "#/$defs/BossBattleSettings"
+        }
+      ]
+    },
+    "BossThreshold": {
+      "anyOf": [
+        {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "per_alive_player": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "per_alive_player"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "CarrierChickenSettings": {
+      "additionalProperties": false,
+      "properties": {
+        "on_carrier_death": {
+          "$ref": "#/$defs/CarrierDeathPolicy"
+        }
+      },
+      "required": [
+        "on_carrier_death"
+      ],
+      "type": "object"
+    },
+    "CarrierDeathOutcome": {
+      "enum": [
+        "blast",
+        "drop_instant_defuse"
+      ],
+      "type": "string"
+    },
+    "CarrierDeathPolicy": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/CarrierDeathOutcome"
+        },
+        {
+          "$ref": "#/$defs/CarrierDeathWeights"
+        }
+      ]
+    },
+    "CarrierDeathWeights": {
+      "additionalProperties": false,
+      "properties": {
+        "blast": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "drop_instant_defuse": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "blast",
+        "drop_instant_defuse"
+      ],
+      "type": "object"
+    },
+    "CashPrices": {
+      "additionalProperties": false,
+      "properties": {
+        "c4_cash": {
+          "default": 10000,
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "chicken_cash": {
+          "default": 1,
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "healthshot_cash": {
+          "default": 4000,
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "ChickenAuraInput": {
+      "additionalProperties": false,
+      "properties": {
+        "heal": {
+          "default": null,
+          "format": "int32",
+          "type": "integer"
+        },
+        "heal_percent": {
+          "default": null,
+          "format": "float",
+          "type": "number"
+        },
+        "interval_seconds": {
+          "default": null,
+          "format": "float",
+          "type": "number"
+        },
+        "radius": {
+          "default": null,
+          "format": "float",
+          "type": "number"
+        }
+      },
+      "type": "object"
+    },
+    "ChickenBlastInput": {
+      "additionalProperties": false,
+      "properties": {
+        "damage": {
+          "default": null,
+          "format": "float",
+          "type": "number"
+        },
+        "radius": {
+          "default": null,
+          "format": "float",
+          "type": "number"
+        }
+      },
+      "type": "object"
+    },
+    "ChickenDamageChainInput": {
+      "additionalProperties": false,
+      "properties": {
+        "allow_chicken_explosion": {
+          "default": null,
+          "type": "boolean"
+        },
+        "allow_explosion": {
+          "default": null,
+          "type": "boolean"
+        },
+        "allow_fire": {
+          "default": null,
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "ChickenDamageInput": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "basis": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ChickenHealthBasis"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "kind": {
+              "const": "percent",
+              "type": "string"
+            },
+            "max": {
+              "format": "float",
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "min": {
+              "format": "float",
+              "type": [
+                "number",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "amount": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "kind": {
+              "const": "fixed",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "ChickenEatingInput": {
+      "additionalProperties": false,
+      "properties": {
+        "damage": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ChickenDamageInput"
+            }
+          ]
+        },
+        "digestion_seconds": {
+          "default": null,
+          "format": "float",
+          "type": "number"
+        },
+        "enabled": {
+          "default": null,
+          "type": "boolean"
+        },
+        "heal": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ChickenHealInput"
+            }
+          ]
+        },
+        "risk_offset": {
+          "default": null,
+          "format": "int32",
+          "type": "integer"
+        },
+        "risk_per_undigested": {
+          "default": null,
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "ChickenHealInput": {
+      "additionalProperties": false,
+      "properties": {
+        "basis": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ChickenHealthBasis"
+            }
+          ]
+        },
+        "max": {
+          "default": null,
+          "format": "float",
+          "type": "number"
+        },
+        "min": {
+          "default": null,
+          "format": "float",
+          "type": "number"
+        },
+        "minimum_health": {
+          "default": null,
+          "format": "int32",
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "ChickenHealthBasis": {
+      "enum": [
+        "current",
+        "base"
+      ],
+      "type": "string"
+    },
+    "ChickenInput": {
+      "additionalProperties": false,
+      "properties": {
+        "damage_chain": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ChickenDamageChainInput"
+            }
+          ]
+        },
+        "eating": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ChickenEatingInput"
+            }
+          ]
+        },
+        "kill_blast": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ChickenBlastInput"
+            }
+          ]
+        },
+        "revenge": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ChickenRevengeInput"
+            }
+          ]
+        },
+        "risk_blast": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ChickenBlastInput"
+            }
+          ]
+        },
+        "spawn": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ChickenSpawnInput"
+            }
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "ChickenRevengeC4": {
+      "additionalProperties": false,
+      "description": "An opt-in population of invulnerable, decorative-C4 revenge chickens.",
+      "properties": {
+        "damage": {
+          "default": 200.0,
+          "format": "float",
+          "type": "number"
+        },
+        "grudge": {
+          "default": 3,
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_alive": {
+          "default": 1,
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "radius": {
+          "default": 1200.0,
+          "format": "float",
+          "type": "number"
+        }
+      },
+      "type": "object"
+    },
+    "ChickenRevengeInput": {
+      "additionalProperties": false,
+      "properties": {
+        "c4": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ChickenRevengeC4"
+            }
+          ]
+        },
+        "eating_risk_per_grudge": {
+          "default": null,
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "enabled": {
+          "default": null,
+          "type": "boolean"
+        },
+        "kill_chance_per_grudge": {
+          "default": null,
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "ChickenSpawnInput": {
+      "additionalProperties": false,
+      "properties": {
+        "minimum": {
+          "default": null,
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "per_player": {
+          "default": null,
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "CombatInput": {
+      "additionalProperties": false,
+      "properties": {
+        "damage": {
+          "$ref": "#/$defs/DamageInput",
+          "description": "Global, weapon-specific and weighted random damage rules."
+        },
+        "delayed_damage": {
+          "description": "Defer incoming damage by 3 seconds before applying it.",
+          "type": "boolean"
+        },
+        "energy_shield": {
+          "description": "Turn armor into a regenerating energy shield that absorbs whole hits.",
+          "type": "boolean"
+        },
+        "fall_damage_scale": {
+          "description": "Fall damage multiplier (nonnegative; `0` disables fall damage; `null` leaves host value unchanged).",
+          "format": "float",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "fire_rate": {
+          "anyOf": [
+            {
+              "format": "double",
+              "type": "number"
+            },
+            {
+              "const": false
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Positive finite primary fire rate multiplier for regular full-auto firearms (1, false or null keeps native).",
+          "exclusiveMinimum": 0
+        },
+        "friendly_fire_scale": {
+          "description": "Native friendly-fire damage reduction ConVar scale (nonnegative; `null` leaves host value unchanged).",
+          "format": "float",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "headshots": {
+          "$ref": "#/$defs/Headshots",
+          "description": "Headshot damage policy (`normal`, `only`, or `disabled`)."
+        },
+        "helmet_headshot_block_percent": {
+          "description": "Whole-percent chance to block a head hit while wearing a helmet. Zero disables it.",
+          "format": "uint8",
+          "maximum": 100,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "inferno_damage": {
+          "anyOf": [
+            {
+              "format": "float",
+              "type": "number"
+            },
+            {
+              "const": false
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Native `inferno_damage` ConVar override (nonnegative; `0` disables fire damage; `false`/`null` clears)."
+        },
+        "kill_protection": {
+          "description": "Grant 0.5s invulnerability after a kill.",
+          "type": "boolean"
+        },
+        "lifesteal": {
+          "description": "Restore health (and armor when not using energy shield) on enemy hit.",
+          "type": "boolean"
+        },
+        "no_scope": {
+          "description": "Disable weapon scoping on sniper rifles and scoped firearms.",
+          "type": "boolean"
+        },
+        "no_team_flash": {
+          "description": "Prevent teammates' flashbangs from blinding allies (preserves existing enemy flashes, self-flashes, and FFA).",
+          "type": "boolean"
+        },
+        "recoil": {
+          "$ref": "#/$defs/RecoilInput",
+          "description": "Weapon spread and recoil controls."
+        },
+        "reflect_damage": {
+          "anyOf": [
+            {
+              "format": "float",
+              "type": "number"
+            },
+            {
+              "const": false
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Fraction of incoming damage reflected back to the attacker (nonnegative); `false`/`null` clears."
+        },
+        "self_damage": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SelfDamageInput"
+            },
+            {
+              "const": false
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Self-damage rule on fire (`miss_penalty` or `native` with `amount`); switching `kind` discards inherited `amount`."
+        },
+        "shoot_dropped_grenades": {
+          "description": "Override `mp_shoot_dropped_grenades` (`null` leaves host value unchanged).",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "spawn_protection": {
+          "description": "Grant 0.5s invulnerability after spawning.",
+          "type": "boolean"
+        },
+        "taser_charge": {
+          "anyOf": [
+            {
+              "format": "float",
+              "type": "number"
+            },
+            {
+              "const": false
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Zeus recharge time in seconds (nonnegative; requires `taser` in `loadout.weapons`)."
+        },
+        "teamkill_limit": {
+          "anyOf": [
+            {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "const": false
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Execute a player with a visual blast after this many unique teamkills in one life (positive integer)."
+        }
+      },
+      "type": "object"
+    },
+    "ControlEffect": {
+      "enum": [
+        "hold",
+        "arm_knife_strike"
+      ],
+      "type": "string"
+    },
+    "DamageInput": {
+      "additionalProperties": false,
+      "properties": {
+        "multiplier": {
+          "anyOf": [
+            {
+              "format": "float",
+              "type": "number"
+            },
+            {
+              "const": false
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Global PvP multiplier. False or null resets to 1; negative effective damage heals."
+        },
+        "random": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RandomDamageSettings"
+            },
+            {
+              "const": false
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Weighted random tiers. False or null clears the table."
+        },
+        "weapons": {
+          "additionalProperties": {
+            "format": "float",
+            "type": "number"
+          },
+          "description": "Per-item multipliers; merge by ID, or use null to clear the map.",
+          "type": [
+            "object",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "DamageTier": {
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "$ref": "#/$defs/TierKind"
+        },
+        "max": {
+          "format": "float",
+          "type": "number"
+        },
+        "min": {
+          "format": "float",
+          "type": "number"
+        },
+        "weight": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "weight",
+        "kind",
+        "min",
+        "max"
+      ],
+      "type": "object"
+    },
+    "DeathExplosion": {
+      "additionalProperties": false,
+      "properties": {
+        "ct": {
+          "default": 0,
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "t": {
+          "default": 0,
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "DefaultsInput": {
+      "additionalProperties": false,
+      "properties": {
+        "abilities": {
+          "$ref": "#/$defs/AbilitiesInput"
+        },
+        "combat": {
+          "$ref": "#/$defs/CombatInput"
+        },
+        "economy": {
+          "$ref": "#/$defs/EconomyInput"
+        },
+        "loadout": {
+          "$ref": "#/$defs/LoadoutInput"
+        },
+        "movement": {
+          "$ref": "#/$defs/MovementInput"
+        },
+        "mutators": {
+          "$ref": "#/$defs/MutatorsInput"
+        },
+        "recipes": {
+          "anyOf": [
+            {
+              "additionalProperties": {
+                "items": {
+                  "$ref": "#/$defs/RecipeBranch"
+                },
+                "minItems": 1,
+                "type": "array"
+              },
+              "propertyNames": {
+                "pattern": "^[A-Za-z0-9_-]+$"
+              },
+              "type": "object"
+            },
+            {
+              "const": false
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Named recipes, each with one or more selectable branches. Set false or null to clear inherited settings."
+        },
+        "round_bgm_cue": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "const": false
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "rules": {
+          "$ref": "#/$defs/RulesInput"
+        },
+        "stats": {
+          "$ref": "#/$defs/StatsInput"
+        },
+        "triggers": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Triggers"
+            },
+            {
+              "const": false
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Events that run recipes and track cooldowns and uses per life. Set false or null to clear inherited settings."
+        },
+        "visual": {
+          "$ref": "#/$defs/VisualInput"
+        }
+      },
+      "type": "object"
+    },
+    "Deflect": {
+      "additionalProperties": false,
+      "properties": {
+        "chance_percent": {
+          "description": "Chance to return a shot inside the precision window, as a whole percent.",
+          "format": "uint8",
+          "maximum": 100,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "damage_scale": {
+          "description": "Fraction of the blocked damage to return before the shooter's armor.",
+          "exclusiveMinimum": 0,
+          "format": "float",
+          "maximum": 1.0,
+          "type": "number"
+        },
+        "precision_seconds": {
+          "description": "Initial part of the guard in which a shot can be returned, in seconds. Must not exceed the guard duration.",
+          "exclusiveMinimum": 0,
+          "format": "float",
+          "maximum": 0.3,
+          "type": "number"
+        }
+      },
+      "required": [
+        "precision_seconds",
+        "chance_percent",
+        "damage_scale"
+      ],
+      "type": "object"
+    },
+    "DontStopInput": {
+      "additionalProperties": false,
+      "properties": {
+        "damage": {
+          "default": null,
+          "format": "int32",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "damage_interval_seconds": {
+          "default": null,
+          "format": "float",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "grace_seconds": {
+          "default": null,
+          "format": "float",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "minimum_horizontal_speed": {
+          "default": null,
+          "format": "float",
+          "type": [
+            "number",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "DrawValue": {
+      "anyOf": [
+        {
+          "format": "float",
+          "minimum": 0,
+          "type": "number"
+        },
+        {
+          "items": {
+            "$ref": "#/$defs/WeightedRange"
+          },
+          "minItems": 1,
+          "type": "array"
+        }
+      ]
+    },
+    "EconomyInput": {
+      "additionalProperties": false,
+      "properties": {
+        "buy_access": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TeamFilter"
+            },
+            {
+              "const": false
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Teams allowed to use standard buy menu (`none` disables buying; `false`/`null` clears override)."
+        },
+        "buy_anywhere": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TeamFilter"
+            },
+            {
+              "const": false
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Teams allowed to buy anywhere on the map (`none` disables; `false`/`null` clears override)."
+        },
+        "buy_limit": {
+          "description": "Maximum cash limit `mp_maxmoney` (unsigned integer; `null` leaves host value unchanged).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "buy_time": {
+          "description": "Buy time limit in seconds (nonnegative; `null` leaves host value unchanged).",
+          "format": "float",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "c4_buy": {
+          "description": "Allow Ts to buy C4 via `fr_c4` / `!c4`.",
+          "type": "boolean"
+        },
+        "money_income": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/MoneyIncome"
+            },
+            {
+              "const": false
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Periodic passive cash grant `{ interval, amount }` for alive players; whole object replaces."
+        },
+        "round_money_floor": {
+          "anyOf": [
+            {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "const": false
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Minimum cash granted to playing teams at round preparation; `false`/`null` clears."
+        }
+      },
+      "type": "object"
+    },
+    "EnemyTarget": {
+      "enum": [
+        "enemy"
+      ],
+      "type": "string"
+    },
+    "EventLifeLimit": {
+      "anyOf": [
+        {
+          "format": "uint32",
+          "minimum": 1,
+          "type": "integer"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "ExplosiveBulletsInput": {
+      "additionalProperties": false,
+      "properties": {
+        "cooldown_seconds": {
+          "default": null,
+          "format": "float",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "damage": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AttributeValue"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "radius": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AttributeValue"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "FireTrigger": {
+      "additionalProperties": false,
+      "properties": {
+        "chance_percent": {
+          "format": "uint8",
+          "maximum": 100,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "cooldown_seconds": {
+          "format": "float",
+          "minimum": 0.0,
+          "type": "number"
+        },
+        "recipe": {
+          "type": "string"
+        },
+        "uses_per_life": {
+          "$ref": "#/$defs/EventLifeLimit"
+        }
+      },
+      "required": [
+        "recipe",
+        "chance_percent",
+        "cooldown_seconds",
+        "uses_per_life"
+      ],
+      "type": "object"
+    },
+    "FootballField": {
+      "additionalProperties": false,
+      "properties": {
+        "ct_goal": {
+          "$ref": "#/$defs/FootballGoal"
+        },
+        "kickoff": {
+          "items": {
+            "format": "float",
+            "type": "number"
+          },
+          "maxItems": 3,
+          "minItems": 3,
+          "type": "array"
+        },
+        "t_goal": {
+          "$ref": "#/$defs/FootballGoal"
+        }
+      },
+      "required": [
+        "kickoff",
+        "ct_goal",
+        "t_goal"
+      ],
+      "type": "object"
+    },
+    "FootballGoal": {
+      "additionalProperties": false,
+      "properties": {
+        "max": {
+          "items": {
+            "format": "float",
+            "type": "number"
+          },
+          "maxItems": 3,
+          "minItems": 3,
+          "type": "array"
+        },
+        "min": {
+          "items": {
+            "format": "float",
+            "type": "number"
+          },
+          "maxItems": 3,
+          "minItems": 3,
+          "type": "array"
+        }
+      },
+      "required": [
+        "min",
+        "max"
+      ],
+      "type": "object"
+    },
+    "FootballInput": {
+      "additionalProperties": false,
+      "properties": {
+        "auto": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/FootballSite"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "goal_grace_seconds": {
+          "default": null,
+          "format": "double",
+          "type": "number"
+        },
+        "maps": {
+          "additionalProperties": {
+            "$ref": "#/$defs/FootballField"
+          },
+          "type": "object"
+        },
+        "reset_drop_height": {
+          "default": null,
+          "format": "float",
+          "type": "number"
+        }
+      },
+      "type": "object"
+    },
+    "FootballSite": {
+      "enum": [
+        "a",
+        "b",
+        "random_t"
+      ],
+      "type": "string"
+    },
+    "FriendlyFireHealInput": {
+      "additionalProperties": false,
+      "properties": {
+        "amount": {
+          "default": null,
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "kind": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/FriendlyFireHealKindInput"
+            }
+          ]
+        },
+        "ratio": {
+          "default": null,
+          "format": "float",
+          "type": "number"
+        }
+      },
+      "type": "object"
+    },
+    "FriendlyFireHealKindInput": {
+      "enum": [
+        "fixed",
+        "damage_ratio"
+      ],
+      "type": "string"
+    },
+    "GhostInput": {
+      "additionalProperties": false,
+      "properties": {
+        "breath_distance": {
+          "default": null,
+          "format": "float",
+          "type": "number"
+        },
+        "breath_interval": {
+          "default": null,
+          "format": "float",
+          "type": "number"
+        },
+        "crouch_alpha": {
+          "default": null,
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "normal_alpha": {
+          "default": null,
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "reveal_delay": {
+          "default": null,
+          "format": "float",
+          "type": "number"
+        },
+        "slow_walk_alpha": {
+          "default": null,
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "speed_multiplier": {
+          "default": null,
+          "format": "float",
+          "type": "number"
+        },
+        "speed_reveal_full": {
+          "default": null,
+          "format": "float",
+          "type": "number"
+        },
+        "speed_reveal_start": {
+          "default": null,
+          "format": "float",
+          "type": "number"
+        },
+        "team": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TeamFilter"
+            }
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "GrappleInput": {
+      "additionalProperties": false,
+      "properties": {
+        "max_distance": {
+          "default": null,
+          "format": "float",
+          "type": "number"
+        },
+        "max_speed": {
+          "default": null,
+          "format": "float",
+          "type": "number"
+        },
+        "pull_gain": {
+          "default": null,
+          "format": "float",
+          "type": "number"
+        }
+      },
+      "type": "object"
+    },
+    "GrenadeGuidanceInput": {
+      "additionalProperties": false,
+      "properties": {
+        "grenades": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GrenadeSet"
+            }
+          ]
+        },
+        "max_guidance_seconds": {
+          "default": null,
+          "format": "float",
+          "type": "number"
+        },
+        "max_speed": {
+          "default": null,
+          "format": "float",
+          "type": "number"
+        },
+        "range": {
+          "default": null,
+          "format": "float",
+          "type": "number"
+        },
+        "turn_rate_degrees_per_second": {
+          "default": null,
+          "format": "float",
+          "type": "number"
+        }
+      },
+      "type": "object"
+    },
+    "GrenadeKind": {
+      "enum": [
+        "hegrenade",
+        "flashbang",
+        "smokegrenade",
+        "decoy",
+        "molotov",
+        "incgrenade"
+      ],
+      "type": "string"
+    },
+    "GrenadeLauncher": {
+      "additionalProperties": false,
+      "description": "F switches a compatible firearm to the attachment; primary attack fires one random payload.",
+      "properties": {
+        "cooldown_seconds": {
+          "format": "float",
+          "minimum": 0,
+          "type": "number"
+        },
+        "payloads": {
+          "items": {
+            "$ref": "#/$defs/LauncherPayload"
+          },
+          "type": "array"
+        },
+        "projectile_speed": {
+          "default": 650.0,
+          "description": "Initial speed along the crosshair (units/second).",
+          "format": "float",
+          "minimum": 1,
+          "type": "number"
+        },
+        "shots_per_life": {
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "weapons": {
+          "default": [],
+          "description": "Canonical firearm item IDs. Empty or omitted means any supported firearm.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "shots_per_life",
+        "cooldown_seconds",
+        "payloads"
+      ],
+      "type": "object"
+    },
+    "GrenadeRainAttribution": {
+      "enum": [
+        "world",
+        "self"
+      ],
+      "type": "string"
+    },
+    "GrenadeRainInput": {
+      "additionalProperties": false,
+      "properties": {
+        "attribution": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GrenadeRainAttribution"
+            }
+          ]
+        },
+        "fall_speed": {
+          "default": null,
+          "description": "Downward launch speed in units/second (default 100).",
+          "format": "float",
+          "minimum": 1,
+          "type": "number"
+        },
+        "force_self_damage": {
+          "default": null,
+          "type": "boolean"
+        },
+        "grenades": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GrenadeSet"
+            }
+          ],
+          "description": "Select grenade types to draw uniformly per target (default: molotov)."
+        },
+        "interval_seconds": {
+          "default": null,
+          "format": "float",
+          "type": "number"
+        },
+        "targets": {
+          "default": null,
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "GrenadeSet": {
+      "items": {
+        "$ref": "#/$defs/GrenadeKind"
+      },
+      "minItems": 1,
+      "type": "array",
+      "uniqueItems": true
+    },
+    "HeGrenadeImpulseInput": {
+      "additionalProperties": false,
+      "properties": {
+        "impulse": {
+          "default": null,
+          "format": "float",
+          "type": "number"
+        }
+      },
+      "type": "object"
+    },
+    "Headshots": {
+      "enum": [
+        "normal",
+        "only",
+        "disabled"
+      ],
+      "type": "string"
+    },
+    "HealthBand": {
+      "additionalProperties": false,
+      "properties": {
+        "below_percent": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "damage": {
+          "format": "float",
+          "type": "number"
+        },
+        "speed": {
+          "format": "float",
+          "type": "number"
+        }
+      },
+      "required": [
+        "below_percent",
+        "damage",
+        "speed"
+      ],
+      "type": "object"
+    },
+    "HealthCurveInput": {
+      "additionalProperties": false,
+      "properties": {
+        "bands": {
+          "items": {
+            "$ref": "#/$defs/HealthBand"
+          },
+          "type": "array"
+        },
+        "damage_cap": {
+          "default": null,
+          "format": "float",
+          "type": "number"
+        },
+        "damage_increment": {
+          "default": null,
+          "format": "float",
+          "type": "number"
+        },
+        "growth_step_percent": {
+          "default": null,
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "high_damage": {
+          "default": null,
+          "format": "float",
+          "type": "number"
+        },
+        "high_speed": {
+          "default": null,
+          "format": "float",
+          "type": "number"
+        },
+        "speed_cap": {
+          "default": null,
+          "format": "float",
+          "type": "number"
+        },
+        "speed_increment": {
+          "default": null,
+          "format": "float",
+          "type": "number"
+        }
+      },
+      "type": "object"
+    },
+    "HealthDecayInput": {
+      "additionalProperties": false,
+      "properties": {
+        "floor_percent": {
+          "default": null,
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "interval": {
+          "default": null,
+          "format": "float",
+          "type": "number"
+        },
+        "percent": {
+          "default": null,
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "HealthshotInput": {
+      "additionalProperties": false,
+      "properties": {
+        "cap_base_multiple": {
+          "default": null,
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "heal_base_fraction": {
+          "default": null,
+          "format": "float",
+          "type": "number"
+        }
+      },
+      "type": "object"
+    },
+    "HelmetValue": {
+      "anyOf": [
+        {
+          "type": "boolean"
+        },
+        {
+          "$ref": "#/$defs/RandomHelmet"
+        }
+      ]
+    },
+    "HitTrigger": {
+      "additionalProperties": false,
+      "properties": {
+        "chance_percent": {
+          "format": "uint8",
+          "maximum": 100,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "cooldown_seconds": {
+          "format": "float",
+          "minimum": 0.0,
+          "type": "number"
+        },
+        "recipe": {
+          "type": "string"
+        },
+        "source": {
+          "$ref": "#/$defs/HurtSource"
+        },
+        "uses_per_life": {
+          "$ref": "#/$defs/EventLifeLimit"
+        }
+      },
+      "required": [
+        "source",
+        "recipe",
+        "chance_percent",
+        "cooldown_seconds",
+        "uses_per_life"
+      ],
+      "type": "object"
+    },
+    "Hold": {
+      "additionalProperties": false,
+      "anyOf": [
+        {
+          "properties": {
+            "movement": {
+              "const": true
+            }
+          }
+        },
+        {
+          "properties": {
+            "fire": {
+              "const": true
+            }
+          }
+        }
+      ],
+      "properties": {
+        "duration_seconds": {
+          "description": "How long the restrictions last.",
+          "format": "float",
+          "maximum": 10.0,
+          "minimum": 0.1,
+          "type": "number"
+        },
+        "fire": {
+          "description": "Prevent the target from firing.",
+          "type": "boolean"
+        },
+        "movement": {
+          "description": "Prevent the target from moving.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "duration_seconds",
+        "movement",
+        "fire"
+      ],
+      "type": "object"
+    },
+    "HotFloorInput": {
+      "additionalProperties": false,
+      "properties": {
+        "burn_damage_fraction": {
+          "default": null,
+          "format": "float",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "burn_duration_seconds": {
+          "default": null,
+          "format": "float",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "burn_minimum_damage": {
+          "default": null,
+          "format": "float",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "damage": {
+          "default": null,
+          "format": "int32",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "damage_interval_seconds": {
+          "default": null,
+          "format": "float",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "grounded_seconds": {
+          "default": null,
+          "format": "float",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "ignite_after_seconds": {
+          "default": null,
+          "format": "float",
+          "type": [
+            "number",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "HudElement": {
+      "enum": [
+        "all",
+        "radar",
+        "crosshair"
+      ],
+      "type": "string"
+    },
+    "HurtSource": {
+      "enum": [
+        "direct_firearm",
+        "enemy_damage"
+      ],
+      "type": "string"
+    },
+    "HurtTrigger": {
+      "additionalProperties": false,
+      "properties": {
+        "chance_percent": {
+          "description": "Probability of activating the recipe after a qualifying hit.",
+          "format": "uint8",
+          "maximum": 100,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "cooldown_seconds": {
+          "description": "Time after a successful recipe before this trigger can run again.",
+          "format": "float",
+          "maximum": 300.0,
+          "minimum": 0.0,
+          "type": "number"
+        },
+        "recipe": {
+          "description": "The recipe to run.",
+          "type": "string"
+        },
+        "source": {
+          "$ref": "#/$defs/HurtSource",
+          "description": "Which enemy damage can activate the trigger."
+        },
+        "uses_per_life": {
+          "$ref": "#/$defs/LifeLimit",
+          "description": "Successful uses allowed per life. Null means unlimited."
+        }
+      },
+      "required": [
+        "source",
+        "chance_percent",
+        "recipe",
+        "cooldown_seconds",
+        "uses_per_life"
+      ],
+      "type": "object"
+    },
+    "I18nInput": {
+      "additionalProperties": false,
+      "properties": {
+        "default_language": {
+          "default": "zh-CN",
+          "pattern": "^[A-Za-z][A-Za-z0-9]*([-_][A-Za-z0-9]+)*$",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "ImpactLanding": {
+      "additionalProperties": false,
+      "properties": {
+        "floor_probe_units": {
+          "description": "How far below the arrival candidate to look for support.",
+          "exclusiveMinimum": 0,
+          "format": "float",
+          "type": "number"
+        },
+        "max_distance_units": {
+          "description": "Maximum distance from the original muzzle to the impact.",
+          "exclusiveMinimum": 0,
+          "format": "float",
+          "type": "number"
+        }
+      },
+      "required": [
+        "max_distance_units",
+        "floor_probe_units"
+      ],
+      "type": "object"
+    },
+    "InspectTrigger": {
+      "additionalProperties": false,
+      "properties": {
+        "cooldown_seconds": {
+          "description": "Time after a successful recipe before this trigger can run again.",
+          "format": "float",
+          "maximum": 300.0,
+          "minimum": 0.0,
+          "type": "number"
+        },
+        "recipe": {
+          "description": "The recipe to run.",
+          "type": "string"
+        },
+        "uses_per_life": {
+          "$ref": "#/$defs/LifeLimit",
+          "description": "Successful uses allowed per life. Null means unlimited."
+        },
+        "with": {
+          "$ref": "#/$defs/InspectWeapon",
+          "description": "Which equipped weapon can activate the trigger."
+        }
+      },
+      "required": [
+        "with",
+        "recipe",
+        "cooldown_seconds",
+        "uses_per_life"
+      ],
+      "type": "object"
+    },
+    "InspectWeapon": {
+      "enum": [
+        "knife",
+        "any_weapon"
+      ],
+      "type": "string"
+    },
+    "IntervalTrigger": {
+      "additionalProperties": false,
+      "properties": {
+        "cooldown_seconds": {
+          "format": "float",
+          "minimum": 0.0,
+          "type": "number"
+        },
+        "interval_seconds": {
+          "exclusiveMinimum": 0,
+          "format": "float",
+          "type": "number"
+        },
+        "recipe": {
+          "type": "string"
+        },
+        "team_relation": {
+          "$ref": "#/$defs/TeamRelation"
+        },
+        "uses_per_life": {
+          "$ref": "#/$defs/EventLifeLimit"
+        }
+      },
+      "required": [
+        "recipe",
+        "interval_seconds",
+        "team_relation",
+        "cooldown_seconds",
+        "uses_per_life"
+      ],
+      "type": "object"
+    },
+    "KillLoadoutInput": {
+      "additionalProperties": false,
+      "properties": {
+        "weapons": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WeaponPool"
+            }
+          ],
+          "description": "Dedicated upgrade pool; omit to use the spawn loadout candidates."
+        }
+      },
+      "type": "object"
+    },
+    "KnifeBulletParry": {
+      "additionalProperties": false,
+      "properties": {
+        "deflect": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Deflect"
+            },
+            {
+              "const": false
+            }
+          ],
+          "description": "Optional return damage. Omit or set to false to block without returning damage."
+        },
+        "fumble": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ParryFumble"
+            },
+            {
+              "const": false
+            }
+          ],
+          "description": "Optional penalty. Omit or set to false to disable it."
+        },
+        "half_angle_degrees": {
+          "description": "Horizontal angle on either side of the defender's facing.",
+          "format": "float",
+          "maximum": 90.0,
+          "minimum": 1.0,
+          "type": "number"
+        },
+        "window_seconds": {
+          "description": "Duration of the frontal guard after a primary knife swing, in seconds.",
+          "format": "float",
+          "maximum": 0.3,
+          "minimum": 0.05,
+          "type": "number"
+        }
+      },
+      "required": [
+        "window_seconds",
+        "half_angle_degrees"
+      ],
+      "type": "object"
+    },
+    "KnifeCounts": {
+      "additionalProperties": false,
+      "properties": {
+        "all": {
+          "default": null,
+          "format": "uint8",
+          "maximum": 8,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "ct": {
+          "default": null,
+          "format": "uint8",
+          "maximum": 8,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "t": {
+          "default": null,
+          "format": "uint8",
+          "maximum": 8,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "KnifeFan": {
+      "additionalProperties": false,
+      "properties": {
+        "cooldown_seconds": {
+          "description": "Seconds before a new right-button press can fire another fan.",
+          "format": "float",
+          "minimum": 0,
+          "type": "number"
+        },
+        "knives": {
+          "description": "Number of evenly spaced knives in the ring; the targeted knife is additional.",
+          "format": "uint8",
+          "maximum": 16,
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "knives",
+        "cooldown_seconds"
+      ],
+      "type": "object"
+    },
+    "KnifeInput": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/TeamFilter"
+        },
+        {
+          "$ref": "#/$defs/KnifeCounts"
+        }
+      ]
+    },
+    "LauncherPayload": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "description": "Fires a native HE grenade with its standard fuse.",
+          "properties": {
+            "kind": {
+              "const": "he",
+              "type": "string"
+            },
+            "weight": {
+              "format": "uint16",
+              "maximum": 65535,
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "kind",
+            "weight"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Fires a native smoke grenade that opens normally after landing.",
+          "properties": {
+            "kind": {
+              "const": "smoke",
+              "type": "string"
+            },
+            "weight": {
+              "format": "uint16",
+              "maximum": 65535,
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "kind",
+            "weight"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Fires a native Molotov without rain's special self-damage policy.",
+          "properties": {
+            "kind": {
+              "const": "fire",
+              "type": "string"
+            },
+            "weight": {
+              "format": "uint16",
+              "maximum": 65535,
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "kind",
+            "weight"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Fires once using this stock weapon's real pellet count, spread and damage.",
+          "properties": {
+            "kind": {
+              "const": "native_shot",
+              "type": "string"
+            },
+            "weapon": {
+              "$ref": "#/$defs/StockFirearm"
+            },
+            "weight": {
+              "format": "uint16",
+              "maximum": 65535,
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "kind",
+            "weight",
+            "weapon"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "A visible projectile freezes enemies near its landing point once.",
+          "properties": {
+            "duration_seconds": {
+              "format": "float",
+              "type": "number"
+            },
+            "kind": {
+              "const": "ice",
+              "type": "string"
+            },
+            "radius": {
+              "default": 160.0,
+              "format": "float",
+              "minimum": 1,
+              "type": "number"
+            },
+            "range": {
+              "format": "float",
+              "type": "number"
+            },
+            "weight": {
+              "format": "uint16",
+              "maximum": 65535,
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "kind",
+            "weight",
+            "range",
+            "duration_seconds"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "LethalSource": {
+      "enum": [
+        "enemy_damage",
+        "fall",
+        "burn"
+      ],
+      "type": "string"
+    },
+    "LethalTrigger": {
+      "additionalProperties": false,
+      "properties": {
+        "cooldown_seconds": {
+          "exclusiveMinimum": 0,
+          "format": "float",
+          "type": "number"
+        },
+        "recipe": {
+          "type": "string"
+        },
+        "sources": {
+          "items": {
+            "$ref": "#/$defs/LethalSource"
+          },
+          "minItems": 1,
+          "type": "array",
+          "uniqueItems": true
+        },
+        "uses_per_life": {
+          "format": "uint32",
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "recipe",
+        "sources",
+        "cooldown_seconds",
+        "uses_per_life"
+      ],
+      "type": "object"
+    },
+    "LifeLimit": {
+      "anyOf": [
+        {
+          "format": "uint8",
+          "maximum": 100,
+          "minimum": 1,
+          "type": "integer"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "LoadoutInput": {
+      "additionalProperties": false,
+      "properties": {
+        "allow_full_magazine_reload": {
+          "description": "Allow manual reload when the magazine is already full.",
+          "type": "boolean"
+        },
+        "ammo": {
+          "$ref": "#/$defs/Ammo",
+          "description": "Ammo rule (`inherit`, `reserve`, `clip`, or `single_shot`)."
+        },
+        "clear_weapons": {
+          "$ref": "#/$defs/TeamFilter",
+          "description": "Teams whose existing equipment is cleared on spawn."
+        },
+        "drop_grenades": {
+          "description": "Control grenade dropping on death (`null` leaves host value unchanged).",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "drop_weapons": {
+          "description": "Control weapon dropping on death (`null` leaves host value unchanged).",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "fast_switch": {
+          "description": "Remove weapon switch deploy delay.",
+          "type": "boolean"
+        },
+        "give_knife": {
+          "$ref": "#/$defs/KnifeInput",
+          "description": "Melee knife allocation: team filter or per-team counts (`{ all }`, `{ t, ct }`); whole value replaces."
+        },
+        "give_weapons": {
+          "$ref": "#/$defs/TeamFilter",
+          "description": "Teams granted equipment from `weapons`."
+        },
+        "kill_loadout": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/KillLoadoutInput"
+            },
+            {
+              "const": false
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Upgrade on kill; false or null clears the inherited upgrade."
+        },
+        "reload_sync": {
+          "description": "Forward an accepted manual reload to other alive players once.",
+          "type": "boolean"
+        },
+        "replenish": {
+          "description": "Canonical grenade IDs replenished after throwing (each must be in effective `weapons`).",
+          "items": {
+            "$ref": "#/$defs/GrenadeKind"
+          },
+          "type": "array"
+        },
+        "weapons": {
+          "$ref": "#/$defs/WeaponLoadoutInput",
+          "description": "Per-slot shorthand or explicit equipment plan; replaces the whole inherited plan."
+        }
+      },
+      "type": "object"
+    },
+    "LogLevel": {
+      "enum": [
+        "debug",
+        "info",
+        "warn",
+        "error",
+        "critical"
+      ],
+      "type": "string"
+    },
+    "LoggingConfig": {
+      "additionalProperties": false,
+      "properties": {
+        "console_level": {
+          "$ref": "#/$defs/LogLevel",
+          "default": "warn",
+          "description": "Minimum console severity. The selected mode is also shown once at round start."
+        },
+        "file_level": {
+          "$ref": "#/$defs/LogLevel",
+          "default": "info",
+          "description": "Minimum severity written to the daily file. Management audits are always recorded."
+        },
+        "retention_days": {
+          "default": 30,
+          "description": "Calendar days to retain, including today.",
+          "format": "uint32",
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "LongFlashInput": {
+      "additionalProperties": false,
+      "properties": {
+        "duration_cap_seconds": {
+          "default": null,
+          "format": "float",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "duration_multiplier": {
+          "default": null,
+          "format": "float",
+          "type": [
+            "number",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "ModeInput": {
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "anyOf": [
+            {
+              "required": [
+                "name"
+              ]
+            },
+            {
+              "required": [
+                "name_key"
+              ]
+            }
+          ]
+        },
+        {
+          "anyOf": [
+            {
+              "required": [
+                "description"
+              ]
+            },
+            {
+              "required": [
+                "description_key"
+              ]
+            }
+          ]
+        }
+      ],
+      "properties": {
+        "abilities": {
+          "$ref": "#/$defs/AbilitiesInput"
+        },
+        "combat": {
+          "$ref": "#/$defs/CombatInput"
+        },
+        "description": {
+          "type": "string"
+        },
+        "description_key": {
+          "type": "string"
+        },
+        "economy": {
+          "$ref": "#/$defs/EconomyInput"
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "id": {
+          "pattern": "^[A-Za-z0-9_-]+$",
+          "type": "string"
+        },
+        "loadout": {
+          "$ref": "#/$defs/LoadoutInput"
+        },
+        "movement": {
+          "$ref": "#/$defs/MovementInput"
+        },
+        "mutators": {
+          "$ref": "#/$defs/MutatorsInput"
+        },
+        "name": {
+          "type": "string"
+        },
+        "name_key": {
+          "type": "string"
+        },
+        "recipes": {
+          "anyOf": [
+            {
+              "additionalProperties": {
+                "items": {
+                  "$ref": "#/$defs/RecipeBranch"
+                },
+                "minItems": 1,
+                "type": "array"
+              },
+              "propertyNames": {
+                "pattern": "^[A-Za-z0-9_-]+$"
+              },
+              "type": "object"
+            },
+            {
+              "const": false
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Named recipes, each with one or more selectable branches. Set false or null to clear inherited settings."
+        },
+        "round_bgm_cue": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "const": false
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "rules": {
+          "$ref": "#/$defs/RulesInput"
+        },
+        "stats": {
+          "$ref": "#/$defs/StatsInput"
+        },
+        "triggers": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Triggers"
+            },
+            {
+              "const": false
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Events that run recipes and track cooldowns and uses per life. Set false or null to clear inherited settings."
+        },
+        "visual": {
+          "$ref": "#/$defs/VisualInput"
+        }
+      },
+      "required": [
+        "id",
+        "enabled"
+      ],
+      "type": "object"
+    },
+    "MoneyIncome": {
+      "additionalProperties": false,
+      "properties": {
+        "amount": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "interval": {
+          "format": "float",
+          "type": "number"
+        }
+      },
+      "required": [
+        "interval",
+        "amount"
+      ],
+      "type": "object"
+    },
+    "MovementInput": {
+      "additionalProperties": false,
+      "properties": {
+        "autostrafe": {
+          "description": "Enable air-steering assist when airborne without directional keys held.",
+          "type": "boolean"
+        },
+        "bounce": {
+          "anyOf": [
+            {
+              "format": "float",
+              "type": "number"
+            },
+            {
+              "const": false
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Override physics collision bounce `sv_bounce` (finite number; distinct from `rules.bomb.bounce`)."
+        },
+        "bunnyhop": {
+          "description": "Enable automatic bunnyhopping (`null` leaves host value unchanged).",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "friction": {
+          "anyOf": [
+            {
+              "format": "float",
+              "type": "number"
+            },
+            {
+              "const": false
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Ground friction `sv_friction` override (nonnegative; `false`/`null` clears)."
+        },
+        "grapple": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GrappleInput"
+            },
+            {
+              "const": false
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Grappling hook settings (aim at world surface and hold E); `false`/`null` clears inherited defaults."
+        },
+        "gravity": {
+          "description": "Gravity multiplier in `(0, 10]` (`1.0` is native gravity).",
+          "exclusiveMinimum": 0,
+          "format": "float",
+          "maximum": 10,
+          "type": "number"
+        },
+        "ground_acceleration": {
+          "anyOf": [
+            {
+              "format": "float",
+              "type": "number"
+            },
+            {
+              "const": false
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Ground acceleration `sv_accelerate` override (nonnegative; `false`/`null` clears)."
+        },
+        "ground_reverse": {
+          "anyOf": [
+            {
+              "format": "float",
+              "type": "number"
+            },
+            {
+              "const": false
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Reverse ground movement acceleration (positive; requires cleared or zero `ground_acceleration`)."
+        },
+        "periodic_gravity": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PeriodicSettingInput"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Periodic gravity changes (`true` for built-in 10s cycle, custom object, or `false`/`null` to disable)."
+        },
+        "periodic_speed": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PeriodicSettingInput"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Periodic speed changes (`true` for built-in 10s cycle, custom object, or `false`/`null` to disable)."
+        },
+        "player_ground_as_world": {
+          "description": "Treat standing on an alive player's head as world ground.",
+          "type": "boolean"
+        },
+        "self_push": {
+          "$ref": "#/$defs/SelfPush",
+          "description": "Firearm firing knockback: false disables, true follows fr_knock, and \"forced\" ignores the preference."
+        },
+        "speed": {
+          "description": "Movement speed multiplier in `(0, 10]` (`1.0` is native speed).",
+          "exclusiveMinimum": 0,
+          "format": "float",
+          "maximum": 10,
+          "type": "number"
+        },
+        "time_scale": {
+          "anyOf": [
+            {
+              "format": "float",
+              "type": "number"
+            },
+            {
+              "const": false
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Global game clock multiplier `host_timescale` (positive; `false`/`null` clears)."
+        },
+        "trampoline": {
+          "description": "Automatically place a hidden map trampoline launch pad when a safe spot exists.",
+          "type": "boolean"
+        },
+        "wall_hang": {
+          "description": "Hold Jump while airborne against a world wall to hang in place.",
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "Mutator": {
+      "enum": [
+        "big_head",
+        "self_push",
+        "ground_acceleration",
+        "friction",
+        "speed",
+        "gravity"
+      ],
+      "type": "string"
+    },
+    "MutatorsInput": {
+      "additionalProperties": false,
+      "properties": {
+        "all": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RuleInput"
+            },
+            {
+              "const": false
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "solo": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RuleInput"
+            },
+            {
+              "const": false
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "not": {
+            "required": [
+              "friction"
+            ],
+            "type": "object"
+          }
+        }
+      },
+      "type": "object"
+    },
+    "NightVisionInput": {
+      "anyOf": [
+        {
+          "const": false,
+          "type": "boolean"
+        },
+        {
+          "$ref": "#/$defs/NightVisionSettings"
+        }
+      ]
+    },
+    "NightVisionSettings": {
+      "additionalProperties": false,
+      "properties": {
+        "cooldown_seconds": {
+          "default": 0.0,
+          "description": "Time between successful toggles, in seconds.",
+          "format": "double",
+          "maximum": 3.0,
+          "minimum": 0.0,
+          "type": "number"
+        },
+        "cue_off": {
+          "default": null,
+          "description": "Optional sound cue played only to the player on deactivation.",
+          "pattern": "\\S",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "cue_on": {
+          "default": null,
+          "description": "Optional sound cue played only to the player on activation.",
+          "pattern": "\\S",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "exposure_max": {
+          "default": 1.5,
+          "description": "Maximum exposure.",
+          "format": "double",
+          "maximum": 2.0,
+          "minimum": 0.5,
+          "type": "number"
+        },
+        "exposure_min": {
+          "default": 1.5,
+          "description": "Minimum exposure.",
+          "format": "double",
+          "maximum": 2.0,
+          "minimum": 0.5,
+          "type": "number"
+        },
+        "fade_seconds": {
+          "default": 0.0,
+          "description": "Exposure transition time in seconds.",
+          "format": "double",
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "type": "number"
+        }
+      },
+      "type": "object"
+    },
+    "ParryFumble": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "description": "Let the shot through and drop the equipped knife on a failed guard.",
+          "properties": {
+            "chance_percent": {
+              "description": "Chance of failing the guard against an eligible shot, as a whole percent.",
+              "format": "uint8",
+              "maximum": 100,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "kind": {
+              "const": "disarm",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "chance_percent"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Delay the next guard after a window expires without blocking damage.",
+          "properties": {
+            "kind": {
+              "const": "empty_swing_recovery",
+              "type": "string"
+            },
+            "recovery_seconds": {
+              "description": "Time after an empty window expires during which swings cannot open a guard.",
+              "format": "float",
+              "maximum": 0.5,
+              "minimum": 0.05,
+              "type": "number"
+            }
+          },
+          "required": [
+            "kind",
+            "recovery_seconds"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "PeriodicSettingFields": {
+      "additionalProperties": false,
+      "oneOf": [
+        {
+          "properties": {
+            "max": false,
+            "min": false
+          },
+          "required": [
+            "values"
+          ]
+        },
+        {
+          "properties": {
+            "values": false
+          },
+          "required": [
+            "min",
+            "max"
+          ]
+        }
+      ],
+      "properties": {
+        "interval_seconds": {
+          "default": null,
+          "format": "float",
+          "type": "number"
+        },
+        "max": {
+          "default": null,
+          "format": "float",
+          "type": "number"
+        },
+        "min": {
+          "default": null,
+          "format": "float",
+          "type": "number"
+        },
+        "values": {
+          "default": null,
+          "items": {
+            "format": "float",
+            "type": "number"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "interval_seconds"
+      ],
+      "type": "object"
+    },
+    "PeriodicSettingInput": {
+      "anyOf": [
+        {
+          "type": "boolean"
+        },
+        {
+          "$ref": "#/$defs/PeriodicSettingFields"
+        }
+      ]
+    },
+    "PlantTime": {
+      "anyOf": [
+        {
+          "enum": [
+            "random"
+          ],
+          "type": "string"
+        },
+        {
+          "format": "float",
+          "type": "number"
+        }
+      ]
+    },
+    "PostBossOutcome": {
+      "enum": [
+        "ffa",
+        "ct_win"
+      ],
+      "type": "string"
+    },
+    "PotatoMine": {
+      "additionalProperties": false,
+      "description": "A player roots as a mine by inspecting a knife during live play.",
+      "properties": {
+        "arm_seconds": {
+          "description": "Seconds after rooting before contact can trigger the blast.",
+          "format": "float",
+          "minimum": 0,
+          "type": "number"
+        },
+        "damage": {
+          "description": "Point-blank damage, falling to zero at the radius.",
+          "format": "float",
+          "minimum": 1,
+          "type": "number"
+        },
+        "radius": {
+          "description": "Radius of the blast in game units.",
+          "format": "float",
+          "minimum": 1,
+          "type": "number"
+        },
+        "team": {
+          "$ref": "#/$defs/TeamFilter"
+        },
+        "trigger_teammates": {
+          "default": false,
+          "description": "Allow friendly players to trigger the mine on contact.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "team",
+        "arm_seconds",
+        "radius",
+        "damage"
+      ],
+      "type": "object"
+    },
+    "ProximityFuseInput": {
+      "additionalProperties": false,
+      "properties": {
+        "delay_seconds": {
+          "default": null,
+          "format": "float",
+          "type": "number"
+        },
+        "grenades": {
+          "default": null,
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "radius": {
+          "default": null,
+          "format": "float",
+          "type": "number"
+        }
+      },
+      "type": "object"
+    },
+    "RandomDamageSettings": {
+      "additionalProperties": false,
+      "properties": {
+        "tiers": {
+          "items": {
+            "$ref": "#/$defs/DamageTier"
+          },
+          "minItems": 1,
+          "type": "array"
+        }
+      },
+      "required": [
+        "tiers"
+      ],
+      "type": "object"
+    },
+    "RandomGrenadeFuseSettings": {
+      "additionalProperties": false,
+      "description": "Random fuse choices for a configured grenade projectile. One entry is sampled uniformly\nfrom the combined short and long lists at throw time.",
+      "properties": {
+        "dud_after_landing_seconds": {
+          "default": 5.0,
+          "format": "float",
+          "type": "number"
+        },
+        "grenades": {
+          "$ref": "#/$defs/GrenadeSet"
+        },
+        "guidance_first": {
+          "default": true,
+          "type": "boolean"
+        },
+        "long_seconds": {
+          "default": [],
+          "items": {
+            "format": "float",
+            "type": "number"
+          },
+          "type": "array"
+        },
+        "short_seconds": {
+          "default": [],
+          "items": {
+            "format": "float",
+            "type": "number"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "RandomHelmet": {
+      "enum": [
+        "random"
+      ],
+      "type": "string"
+    },
+    "RecipeBranch": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "description": "A unique branch ID within this recipe.",
+          "pattern": "^[A-Za-z0-9_-]+$",
+          "type": "string"
+        },
+        "steps": {
+          "description": "Steps in execution order.",
+          "items": {
+            "$ref": "#/$defs/RecipeStep"
+          },
+          "minItems": 1,
+          "type": "array"
+        },
+        "weight": {
+          "description": "Relative selection weight among the branches that can run.",
+          "format": "uint8",
+          "maximum": 100,
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "id",
+        "weight",
+        "steps"
+      ],
+      "type": "object"
+    },
+    "RecipeStep": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "ability": {
+              "const": "temporal_rewind",
+              "type": "string"
+            },
+            "target": {
+              "$ref": "#/$defs/SelfTarget"
+            }
+          },
+          "required": [
+            "ability",
+            "target"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "ability": {
+              "const": "spatial_transfer",
+              "type": "string"
+            },
+            "route": {
+              "$ref": "#/$defs/SpatialRoute"
+            },
+            "target": {
+              "$ref": "#/$defs/SpatialTarget"
+            }
+          },
+          "required": [
+            "ability",
+            "target"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "ability": {
+              "const": "target_control",
+              "type": "string"
+            },
+            "effect": {
+              "$ref": "#/$defs/ControlEffect"
+            },
+            "target": {
+              "$ref": "#/$defs/EnemyTarget"
+            }
+          },
+          "required": [
+            "ability",
+            "target",
+            "effect"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "ability": {
+              "const": "temporary_chicken",
+              "type": "string"
+            },
+            "target": {
+              "$ref": "#/$defs/EnemyTarget"
+            }
+          },
+          "required": [
+            "ability",
+            "target"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "ability": {
+              "const": "world_chicken",
+              "type": "string"
+            },
+            "target": {
+              "$ref": "#/$defs/EnemyTarget"
+            }
+          },
+          "required": [
+            "ability",
+            "target"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "ability": {
+              "const": "body_scale",
+              "type": "string"
+            },
+            "target": {
+              "$ref": "#/$defs/SelfTarget"
+            }
+          },
+          "required": [
+            "ability",
+            "target"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "ability": {
+              "const": "view_turn",
+              "type": "string"
+            },
+            "target": {
+              "$ref": "#/$defs/ViewTurnTarget"
+            }
+          },
+          "required": [
+            "ability",
+            "target"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "ability": {
+              "const": "temporary_team_conversion",
+              "type": "string"
+            },
+            "target": {
+              "$ref": "#/$defs/EnemyTarget"
+            }
+          },
+          "required": [
+            "ability",
+            "target"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "ability": {
+              "const": "visual_invisibility",
+              "type": "string"
+            },
+            "target": {
+              "$ref": "#/$defs/SelfTarget"
+            }
+          },
+          "required": [
+            "ability",
+            "target"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "RecoilInput": {
+      "additionalProperties": false,
+      "properties": {
+        "impulse_scale": {
+          "anyOf": [
+            {
+              "format": "float",
+              "type": "number"
+            },
+            {
+              "const": false
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Scale new live-fire recoil impulses (finite multiplier; negative reverses, 0 adds no impulse, 1 keeps native).\nFalse or null clears the default."
+        },
+        "no_spread": {
+          "description": "Remove weapon shooting spread (`null` leaves host value unchanged).",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "view_punch_decay": {
+          "anyOf": [
+            {
+              "format": "float",
+              "type": "number"
+            },
+            {
+              "const": false
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "View-punch decay rate (nonnegative); `false`/`null` clears inherited defaults."
+        },
+        "view_scale": {
+          "anyOf": [
+            {
+              "format": "float",
+              "type": "number"
+            },
+            {
+              "const": false
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "View-recoil kick scale (nonnegative; `false`/`null` clears).",
+          "minimum": 0
+        }
+      },
+      "type": "object"
+    },
+    "RegenerationInput": {
+      "additionalProperties": false,
+      "properties": {
+        "delay_seconds": {
+          "default": null,
+          "format": "float",
+          "type": "number"
+        },
+        "heal": {
+          "default": null,
+          "format": "int32",
+          "type": "integer"
+        },
+        "heal_percent": {
+          "default": null,
+          "format": "float",
+          "type": "number"
+        },
+        "interval_seconds": {
+          "default": null,
+          "format": "float",
+          "type": "number"
+        }
+      },
+      "type": "object"
+    },
+    "RespawnInput": {
+      "additionalProperties": false,
+      "not": {
+        "required": [
+          "delay_seconds",
+          "wave_seconds"
+        ]
+      },
+      "properties": {
+        "delay_seconds": {
+          "default": null,
+          "format": "float",
+          "type": "number"
+        },
+        "team": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TeamFilter"
+            }
+          ]
+        },
+        "wave_seconds": {
+          "default": null,
+          "format": "float",
+          "type": "number"
+        }
+      },
+      "type": "object"
+    },
+    "RingLanding": {
+      "additionalProperties": false,
+      "properties": {
+        "candidate_count": {
+          "description": "Maximum points to check. Each can perform multiple native sweeps and\nan occupancy scan in one game tick; 32 bounds that synchronous work.",
+          "format": "uint8",
+          "maximum": 32,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "floor_probe_units": {
+          "exclusiveMinimum": 0,
+          "format": "float",
+          "type": "number"
+        },
+        "radius_units": {
+          "description": "Inclusive horizontal radius range in game units, in ascending order.",
+          "items": {
+            "exclusiveMinimum": 0,
+            "format": "float",
+            "type": "number"
+          },
+          "maxItems": 2,
+          "minItems": 2,
+          "type": "array"
+        }
+      },
+      "required": [
+        "radius_units",
+        "floor_probe_units",
+        "candidate_count"
+      ],
+      "type": "object"
+    },
+    "RoundRespawn": {
+      "enum": [
+        "disabled",
+        "dead",
+        "all"
+      ],
+      "type": "string"
+    },
+    "RuleInput": {
+      "additionalProperties": false,
+      "properties": {
+        "chance": {
+          "format": "double",
+          "maximum": 1,
+          "minimum": 0,
+          "type": "number"
+        },
+        "count": {
+          "format": "uint32",
+          "minimum": 1,
+          "type": "integer"
+        },
+        "friction": {
+          "$ref": "#/$defs/DrawValue",
+          "description": "Absolute server ground friction; all-player rules only."
+        },
+        "gravity": {
+          "$ref": "#/$defs/DrawValue"
+        },
+        "pool": {
+          "type": "string"
+        },
+        "speed": {
+          "$ref": "#/$defs/DrawValue"
+        }
+      },
+      "type": "object"
+    },
+    "RulesInput": {
+      "additionalProperties": false,
+      "properties": {
+        "block_c4_plant": {
+          "description": "Block native C4 planting while still allowing holding, buying, and suicide detonation.",
+          "type": "boolean"
+        },
+        "bomb": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BombInput"
+            },
+            {
+              "const": false
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Special bomb mode (`native`, `chicken`, or `carry`); changing `kind` resets inherited timers and `bounce`."
+        },
+        "c4_count": {
+          "anyOf": [
+            {
+              "format": "uint8",
+              "maximum": 255,
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "const": false
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Number of standard C4s granted to alive Ts at round start (`0..=255`; `false`/`null` clears)."
+        },
+        "ordinary_chickens": {
+          "description": "Maintain ordinary chicken population in this mode (default `true`; requires global `chicken` config).",
+          "type": "boolean"
+        },
+        "random_spawn": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TeamFilter"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Teams spawned at random deathmatch spawn points (`null` leaves host value unchanged)."
+        },
+        "respawn": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RespawnInput"
+            },
+            {
+              "const": false
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Post-death respawn team and timing (`delay_seconds` or `wave_seconds`); explicit clear suppresses Boss fallback."
+        },
+        "round_respawn": {
+          "$ref": "#/$defs/RoundRespawn",
+          "description": "Round-start respawn policy (`disabled`, `dead`, or `all`)."
+        },
+        "teammates_as_enemies": {
+          "description": "Override `mp_teammates_are_enemies` (`null` leaves host value unchanged).",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "win_condition": {
+          "$ref": "#/$defs/WinCondition",
+          "description": "Round win condition (`native` or `team_deathmatch`)."
+        }
+      },
+      "type": "object"
+    },
+    "SelfDamageInput": {
+      "additionalProperties": false,
+      "properties": {
+        "amount": {
+          "default": null,
+          "format": "float",
+          "type": "number"
+        },
+        "kind": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SelfDamageKind"
+            }
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "SelfDamageKind": {
+      "enum": [
+        "miss_penalty",
+        "native"
+      ],
+      "type": "string"
+    },
+    "SelfPush": {
+      "anyOf": [
+        {
+          "enum": [
+            "forced"
+          ],
+          "type": "string"
+        },
+        {
+          "type": "boolean"
+        }
+      ]
+    },
+    "SelfTarget": {
+      "enum": [
+        "self"
+      ],
+      "type": "string"
+    },
+    "SpatialRoute": {
+      "enum": [
+        "behind_target",
+        "bullet_impact",
+        "near_origin",
+        "near_player",
+        "swap"
+      ],
+      "type": "string"
+    },
+    "SpatialTarget": {
+      "enum": [
+        "self",
+        "enemy",
+        "other"
+      ],
+      "type": "string"
+    },
+    "SpatialTransfer": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "description": "Move behind the target without moving the target.",
+          "properties": {
+            "kind": {
+              "const": "behind_target",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Choose a relocation route in each recipe branch.",
+          "properties": {
+            "bullet_impact": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ImpactLanding"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "kind": {
+              "const": "routes",
+              "type": "string"
+            },
+            "near_origin": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/RingLanding"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "near_player": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/RingLanding"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "StatsInput": {
+      "additionalProperties": false,
+      "properties": {
+        "armor": {
+          "$ref": "#/$defs/AttributeValue2",
+          "allOf": [
+            {
+              "maximum": 100000000,
+              "minimum": 0,
+              "properties": {
+                "max": {
+                  "maximum": 100000000,
+                  "minimum": 0
+                },
+                "min": {
+                  "maximum": 100000000,
+                  "minimum": 0
+                }
+              }
+            }
+          ],
+          "description": "Spawn armor: fixed integer or `{ min, max }` range in `0..=100000000`; shield modes store this as initial shield balance."
+        },
+        "healing_cap_base_multiple": {
+          "description": "Maximum healing cap as a positive multiple of spawn base health (default `1.0`).",
+          "format": "float",
+          "type": "number"
+        },
+        "health": {
+          "$ref": "#/$defs/AttributeValue2",
+          "allOf": [
+            {
+              "maximum": 16777216,
+              "minimum": 1,
+              "properties": {
+                "max": {
+                  "maximum": 16777216,
+                  "minimum": 1
+                },
+                "min": {
+                  "maximum": 16777216,
+                  "minimum": 1
+                }
+              }
+            }
+          ],
+          "description": "Spawn health: fixed integer or `{ min, max }` range in `1..=16777216`."
+        },
+        "health_curve": {
+          "$ref": "#/$defs/HealthCurveInput",
+          "description": "Curve parameters for `health_damage` and `health_speed` (patched per child; disable via the booleans)."
+        },
+        "health_damage": {
+          "description": "Scale outgoing damage according to current health relative to spawn health.",
+          "type": "boolean"
+        },
+        "health_decay": {
+          "description": "Periodically decay health above spawn base health.",
+          "type": "boolean"
+        },
+        "health_decay_settings": {
+          "$ref": "#/$defs/HealthDecayInput",
+          "description": "Decay rate and floor for `health_decay` (patched per child; disable via `health_decay: false`)."
+        },
+        "health_speed": {
+          "description": "Scale movement speed according to current health relative to spawn health.",
+          "type": "boolean"
+        },
+        "helmet": {
+          "$ref": "#/$defs/HelmetValue",
+          "description": "Spawn helmet (`true`, `false`, or `\"random\"`; when omitted, enabled whenever spawned armor > 0)."
+        }
+      },
+      "type": "object"
+    },
+    "StockFirearm": {
+      "description": "A stock hitscan weapon profile, independent of the player's held weapon.",
+      "type": "string"
+    },
+    "TargetControl": {
+      "additionalProperties": false,
+      "anyOf": [
+        {
+          "required": [
+            "hold"
+          ]
+        },
+        {
+          "required": [
+            "strike_window_seconds"
+          ]
+        }
+      ],
+      "properties": {
+        "hold": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Hold"
+            }
+          ],
+          "description": "Movement and fire restrictions that a hold step can apply."
+        },
+        "strike_window_seconds": {
+          "default": null,
+          "description": "Time allowed for the actor's next physical knife hit against the target.",
+          "format": "float",
+          "maximum": 10.0,
+          "minimum": 0.1,
+          "type": "number"
+        }
+      },
+      "type": "object"
+    },
+    "TeamFilter": {
+      "enum": [
+        "none",
+        "all",
+        "terrorists",
+        "counter_terrorists"
+      ],
+      "type": "string"
+    },
+    "TeamRelation": {
+      "enum": [
+        "any",
+        "ally",
+        "enemy"
+      ],
+      "type": "string"
+    },
+    "TemporalRewind": {
+      "additionalProperties": false,
+      "properties": {
+        "leave_chicken": {
+          "default": false,
+          "description": "Leave a world chicken at the starting point after a successful move.",
+          "type": "boolean"
+        },
+        "seconds_ago": {
+          "description": "How far back to look within the player's current life.",
+          "exclusiveMinimum": 0,
+          "format": "double",
+          "maximum": 10.0,
+          "type": "number"
+        }
+      },
+      "required": [
+        "seconds_ago"
+      ],
+      "type": "object"
+    },
+    "TemporalStasisInput": {
+      "additionalProperties": false,
+      "properties": {
+        "caster_speed_multiplier": {
+          "default": null,
+          "format": "float",
+          "type": "number"
+        },
+        "max_distance": {
+          "default": null,
+          "format": "float",
+          "type": "number"
+        },
+        "max_duration": {
+          "default": null,
+          "format": "double",
+          "type": "number"
+        },
+        "min_duration": {
+          "default": null,
+          "format": "double",
+          "type": "number"
+        }
+      },
+      "type": "object"
+    },
+    "ThirdPersonInput": {
+      "additionalProperties": false,
+      "properties": {
+        "clip_camera_offset": {
+          "default": null,
+          "type": "boolean"
+        },
+        "distance": {
+          "default": null,
+          "format": "float",
+          "type": "number"
+        },
+        "follow_eyes": {
+          "default": null,
+          "type": "boolean"
+        },
+        "return_strength": {
+          "default": null,
+          "format": "float",
+          "type": "number"
+        }
+      },
+      "type": "object"
+    },
+    "TierKind": {
+      "enum": [
+        "multiplier",
+        "attacker_heal",
+        "target_health_multiplier",
+        "target_health"
+      ],
+      "type": "string"
+    },
+    "TimedAbility": {
+      "additionalProperties": false,
+      "properties": {
+        "duration_seconds": {
+          "description": "How long the effect lasts.",
+          "format": "float",
+          "maximum": 10.0,
+          "minimum": 0.1,
+          "type": "number"
+        }
+      },
+      "required": [
+        "duration_seconds"
+      ],
+      "type": "object"
+    },
+    "Triggers": {
+      "additionalProperties": false,
+      "properties": {
+        "inspect": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/InspectTrigger"
+            }
+          ],
+          "description": "Run a recipe when the player presses Inspect with a matching weapon."
+        },
+        "interval": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/IntervalTrigger"
+            }
+          ],
+          "description": "Periodically choose a living pair for a recipe."
+        },
+        "on_fire": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/FireTrigger"
+            }
+          ],
+          "description": "After one real firearm discharge."
+        },
+        "on_hit": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/HitTrigger"
+            }
+          ],
+          "description": "Roll after actual health loss to an enemy that survives."
+        },
+        "on_hurt": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/HurtTrigger"
+            }
+          ],
+          "description": "Roll for a recipe after the player loses health and survives."
+        },
+        "on_lethal": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/LethalTrigger"
+            }
+          ],
+          "description": "Save the actor from a lethal hit and run an available recipe."
+        }
+      },
+      "type": "object"
+    },
+    "ViewTurn": {
+      "additionalProperties": false,
+      "properties": {
+        "yaw_delta_degrees": {
+          "description": "Inclusive signed yaw delta range in degrees. Pitch is unchanged.",
+          "items": {
+            "format": "float",
+            "maximum": 180,
+            "minimum": -180,
+            "type": "number"
+          },
+          "maxItems": 2,
+          "minItems": 2,
+          "type": "array"
+        }
+      },
+      "required": [
+        "yaw_delta_degrees"
+      ],
+      "type": "object"
+    },
+    "ViewTurnTarget": {
+      "enum": [
+        "self",
+        "enemy",
+        "both"
+      ],
+      "type": "string"
+    },
+    "VisualInput": {
+      "additionalProperties": false,
+      "properties": {
+        "color": {
+          "anyOf": [
+            {
+              "items": {
+                "format": "uint8",
+                "maximum": 255,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "maxItems": 3,
+              "minItems": 3,
+              "type": "array"
+            },
+            {
+              "const": false
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Player model RGB render tint `[R, G, B]` (`0..=255`); `false`/`null` clears inherited defaults."
+        },
+        "fov": {
+          "anyOf": [
+            {
+              "format": "int32",
+              "type": "integer"
+            },
+            {
+              "const": false
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Player field of view (`1..=179`); `false`/`null` clears inherited defaults.",
+          "maximum": 179,
+          "minimum": 1
+        },
+        "ghost": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GhostInput"
+            },
+            {
+              "const": false
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Speed-based ghost invisibility settings; `false`/`null` clears inherited defaults."
+        },
+        "hide_hud": {
+          "description": "HUD elements to hide (`all`, `radar`, `crosshair`); whole list replaces (`[]` clears).",
+          "items": {
+            "$ref": "#/$defs/HudElement"
+          },
+          "type": "array"
+        },
+        "hide_player_identification": {
+          "description": "Hide player target identification and overhead team markers (`null` leaves host value unchanged).",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "third_person": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ThirdPersonInput"
+            },
+            {
+              "const": false
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Centered third-person camera settings; `false`/`null` clears inherited defaults."
+        },
+        "translucent": {
+          "description": "Render player models semi-transparently.",
+          "type": "boolean"
+        },
+        "world_scale": {
+          "$ref": "#/$defs/WorldScaleInput",
+          "description": "World item scale policies. Omitted leaves inherit; false or null disables scaling."
+        }
+      },
+      "type": "object"
+    },
+    "WarmupInput": {
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "properties": {
+            "abilities": {
+              "properties": {
+                "boss_battle": false,
+                "boss_evolution": false,
+                "chrono": {
+                  "const": false
+                },
+                "death_explosion": {
+                  "properties": {
+                    "ct": {
+                      "const": 0
+                    },
+                    "t": {
+                      "const": 0
+                    }
+                  }
+                },
+                "football": {
+                  "enum": [
+                    false,
+                    null
+                  ]
+                },
+                "grenade_rain": {
+                  "enum": [
+                    false,
+                    null
+                  ]
+                },
+                "knife_bullet_parry": {
+                  "enum": [
+                    false,
+                    null
+                  ]
+                },
+                "spatial_transfer": {
+                  "enum": [
+                    false,
+                    null
+                  ]
+                },
+                "target_control": {
+                  "enum": [
+                    false,
+                    null
+                  ]
+                },
+                "temporal_rewind": {
+                  "enum": [
+                    false,
+                    null
+                  ]
+                },
+                "temporal_stasis": {
+                  "enum": [
+                    false,
+                    null
+                  ]
+                },
+                "temporary_chicken": {
+                  "enum": [
+                    false,
+                    null
+                  ]
+                },
+                "temporary_team_conversion": {
+                  "enum": [
+                    false,
+                    null
+                  ]
+                },
+                "visual_invisibility": {
+                  "enum": [
+                    false,
+                    null
+                  ]
+                },
+                "weapon_charge": {
+                  "enum": [
+                    false,
+                    null
+                  ]
+                },
+                "weapon_mode_switch": {
+                  "const": false
+                }
+              }
+            },
+            "recipes": {
+              "enum": [
+                false,
+                null
+              ]
+            },
+            "rules": {
+              "properties": {
+                "round_respawn": {
+                  "const": "disabled"
+                },
+                "win_condition": {
+                  "const": "native"
+                }
+              }
+            },
+            "triggers": {
+              "enum": [
+                false,
+                null
+              ]
+            }
+          }
+        }
+      ],
+      "properties": {
+        "abilities": {
+          "$ref": "#/$defs/AbilitiesInput"
+        },
+        "combat": {
+          "$ref": "#/$defs/CombatInput"
+        },
+        "economy": {
+          "$ref": "#/$defs/EconomyInput"
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "loadout": {
+          "$ref": "#/$defs/LoadoutInput"
+        },
+        "movement": {
+          "$ref": "#/$defs/MovementInput"
+        },
+        "recipes": {
+          "anyOf": [
+            {
+              "additionalProperties": {
+                "items": {
+                  "$ref": "#/$defs/RecipeBranch"
+                },
+                "minItems": 1,
+                "type": "array"
+              },
+              "propertyNames": {
+                "pattern": "^[A-Za-z0-9_-]+$"
+              },
+              "type": "object"
+            },
+            {
+              "const": false
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Named recipes, each with one or more selectable branches. Set false or null to clear inherited settings."
+        },
+        "round_bgm_cue": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "const": false
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "rules": {
+          "$ref": "#/$defs/RulesInput"
+        },
+        "stats": {
+          "$ref": "#/$defs/StatsInput"
+        },
+        "triggers": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Triggers"
+            },
+            {
+              "const": false
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Events that run recipes and track cooldowns and uses per life. Set false or null to clear inherited settings."
+        },
+        "visual": {
+          "$ref": "#/$defs/VisualInput"
+        }
+      },
+      "type": "object"
+    },
+    "WeaponChargeInput": {
+      "additionalProperties": false,
+      "properties": {
+        "charge_particle": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "const": false
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Relative `.vpcf` particle attached to the muzzle while charging (`false`/`null` disables; defaults to stock taser glow)."
+        },
+        "charge_particle_interval": {
+          "default": null,
+          "description": "Charge particle re-emit interval in seconds (`>= 0`; `0` spawns once per charge without re-emission; default `0.1`).",
+          "format": "float",
+          "minimum": 0,
+          "type": "number"
+        },
+        "charge_sound_cue": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "const": false
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Spatial sound-provider cue (`funrounds.tactical.<name>` or `funrounds.flavor.<name>`) played while charging (`false`/`null` silences; default `funrounds.tactical.weapon_charge_start`)."
+        },
+        "fire_particle": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "const": false
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Relative `.vpcf` tracer particle spawned on charged fire (`false`/`null` disables; defaults to stock taser tracer)."
+        },
+        "fire_sound_cue": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "const": false
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Spatial sound-provider cue (`funrounds.tactical.<name>` or `funrounds.flavor.<name>`) played on charged fire (`false`/`null` silences; default `funrounds.tactical.weapon_charge_fire`)."
+        },
+        "hold_seconds": {
+          "default": null,
+          "description": "Hold duration in seconds before opening a single native shot, in `(0, 10]`.",
+          "format": "float",
+          "type": "number"
+        },
+        "particle_feedback": {
+          "default": null,
+          "description": "Enable muzzle charge and shot tracer particle feedback (`false` disables both particles).",
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "WeaponLoadoutFields": {
+      "additionalProperties": false,
+      "properties": {
+        "give": {
+          "default": [],
+          "description": "Exact canonical equipment IDs granted together.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "per_spawn": {
+          "default": false,
+          "description": "Roll on each spawn rather than sharing a round draw.",
+          "type": "boolean"
+        },
+        "pick": {
+          "description": "Independent draws applied after give.",
+          "items": {
+            "$ref": "#/$defs/WeaponPickInput"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "WeaponLoadoutInput": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/WeaponPool"
+        },
+        {
+          "$ref": "#/$defs/WeaponLoadoutFields"
+        }
+      ]
+    },
+    "WeaponOnFireInput": {
+      "additionalProperties": false,
+      "properties": {
+        "chance": {
+          "default": null,
+          "format": "float",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "cooldown_seconds": {
+          "default": null,
+          "format": "float",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "drop_weight": {
+          "default": null,
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "switch_weight": {
+          "default": null,
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "WeaponPickInput": {
+      "additionalProperties": false,
+      "properties": {
+        "count": {
+          "default": null,
+          "format": "uint",
+          "maximum": 16,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "distinct_slots": {
+          "default": false,
+          "type": "boolean"
+        },
+        "from": {
+          "$ref": "#/$defs/WeaponPool"
+        },
+        "per_slot": {
+          "default": false,
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "from"
+      ],
+      "type": "object"
+    },
+    "WeaponPool": {
+      "anyOf": [
+        {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        {
+          "pattern": "^@.+$",
+          "type": "string"
+        }
+      ]
+    },
+    "WeightedRange": {
+      "additionalProperties": false,
+      "properties": {
+        "max": {
+          "format": "float",
+          "minimum": 0,
+          "type": "number"
+        },
+        "min": {
+          "format": "float",
+          "minimum": 0,
+          "type": "number"
+        },
+        "weight": {
+          "default": 1,
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "min",
+        "max"
+      ],
+      "type": "object"
+    },
+    "WinCondition": {
+      "enum": [
+        "native",
+        "team_deathmatch"
+      ],
+      "type": "string"
+    },
+    "WoodBuild": {
+      "additionalProperties": false,
+      "properties": {
+        "placements_per_round": {
+          "description": "Successful placements available to each player per round or warmup, shared across respawns.",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "placements_per_round"
+      ],
+      "type": "object"
+    },
+    "WorldChicken": {
+      "additionalProperties": false,
+      "properties": {
+        "max_owned": {
+          "description": "Maximum owned chickens; cannot exceed max_total_world.",
+          "format": "uint32",
+          "minimum": 1,
+          "type": "integer"
+        },
+        "max_total_world": {
+          "format": "uint32",
+          "minimum": 1,
+          "type": "integer"
+        },
+        "placement": {
+          "$ref": "#/$defs/RingLanding"
+        },
+        "ttl_seconds": {
+          "exclusiveMinimum": 0,
+          "format": "float",
+          "type": "number"
+        }
+      },
+      "required": [
+        "placement",
+        "ttl_seconds",
+        "max_owned",
+        "max_total_world"
+      ],
+      "type": "object"
+    },
+    "WorldScaleInput": {
+      "additionalProperties": false,
+      "properties": {
+        "c4_chicken": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WorldScaleValue"
+            },
+            {
+              "const": false
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Scale multiplier for the chicken and its attached C4."
+        },
+        "dropped_weapon": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WorldScaleValue"
+            },
+            {
+              "const": false
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Absolute model scale for dropped weapons."
+        },
+        "planted_c4": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WorldScaleValue"
+            },
+            {
+              "const": false
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Absolute model scale for a normally planted C4."
+        }
+      },
+      "type": "object"
+    },
+    "WorldScalePreset": {
+      "enum": [
+        "legacy"
+      ],
+      "type": "string"
+    },
+    "WorldScaleRange": {
+      "additionalProperties": false,
+      "properties": {
+        "max": {
+          "format": "double",
+          "maximum": 15.0,
+          "minimum": 0.5,
+          "type": "number"
+        },
+        "min": {
+          "format": "double",
+          "maximum": 15.0,
+          "minimum": 0.5,
+          "type": "number"
+        }
+      },
+      "required": [
+        "min",
+        "max"
+      ],
+      "type": "object"
+    },
+    "WorldScaleValue": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/WorldScalePreset"
+        },
+        {
+          "format": "double",
+          "maximum": 15.0,
+          "minimum": 0.5,
+          "type": "number"
+        },
+        {
+          "$ref": "#/$defs/WorldScaleRange"
+        }
+      ]
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "$schema": {
+      "type": "string"
+    },
+    "boss_abilities": {
+      "additionalProperties": {
+        "$ref": "#/$defs/AbilityGroupInput"
+      },
+      "type": [
+        "object",
+        "null"
+      ]
+    },
+    "chicken": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ChickenInput"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "defaults": {
+      "$ref": "#/$defs/DefaultsInput"
+    },
+    "healthshot": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/HealthshotInput"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "hostage_rescue_compat": {
+      "type": "boolean"
+    },
+    "i18n": {
+      "$ref": "#/$defs/I18nInput"
+    },
+    "logging": {
+      "$ref": "#/$defs/LoggingConfig",
+      "default": {
+        "console_level": "warn",
+        "file_level": "info",
+        "retention_days": 30
+      }
+    },
+    "modes": {
+      "items": {
+        "$ref": "#/$defs/ModeInput"
+      },
+      "type": "array"
+    },
+    "mutator_pools": {
+      "additionalProperties": {
+        "items": {
+          "$ref": "#/$defs/Mutator"
+        },
+        "type": "array",
+        "uniqueItems": true
+      },
+      "description": "Named pools of distinct round mutators.",
+      "type": "object"
+    },
+    "night_vision": {
+      "$ref": "#/$defs/NightVisionInput",
+      "description": "Settings for the personal night vision command, or false to disable it."
+    },
+    "prices": {
+      "$ref": "#/$defs/CashPrices"
+    },
+    "warmup": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/WarmupInput"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "weapon_groups": {
+      "additionalProperties": {
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
+      },
+      "default": {},
+      "type": "object"
+    }
+  },
+  "title": "MainInput",
+  "type": "object"
+}

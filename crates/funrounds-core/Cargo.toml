@@ -8,5 +8,26 @@ license.workspace = true
 
 [dependencies]
 serde.workspace = true
-toml.workspace = true
+jsonc-parser = { version = "0.34.0", features = ["serde"] }
+serde_json.workspace = true
+serde_path_to_error = "0.1.20"
+schemars = { version = "1.2.2", optional = true }
 rand.workspace = true
+# Match the last runtime reader; this parser is only for the offline converter.
+toml = { version = "=1.2.1", optional = true }
+
+[features]
+legacy-preferences = ["dep:toml"]
+schema = ["dep:schemars"]
+
+[[bin]]
+name = "generate-config-schema"
+required-features = ["schema"]
+
+[[bin]]
+name = "migrate-player-preferences"
+required-features = ["legacy-preferences"]
+
+[[test]]
+name = "migrate-player-preferences"
+required-features = ["legacy-preferences"]

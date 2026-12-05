@@ -2,17 +2,46 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 use super::__s2sdk_GetWeaponItemDefinition;
-use super::recoil::is_firearm;
 use crate::{
     capability::{Probe, imports},
-    fault::{Fault, Mechanism},
-    game::LivePlayer,
+    fault::{Fault, PlayerFailure},
+    game::{LivePlayer, engine_removal_acknowledged, live_entity_pointer},
     s2sdk,
 };
 pub use funrounds_core::GrenadeKind;
 use funrounds_core::{Mode, PlayerTask, TeamFilter, WeaponSlot, item_classname, item_id, weapon_slot};
 use plugify::Str;
 use std::collections::{HashMap, HashSet};
+
+pub(crate) const CT_KNIFE_DEFINITION: u16 = 42;
+pub(crate) const T_KNIFE_DEFINITION: u16 = 59;
+pub(crate) const HE_GRENADE_DEFINITION: u16 = 44;
+
+#[derive(Clone, Copy)]
+pub(crate) struct GroundKnives {
+    pub map_epoch: u64,
+    pub task: PlayerTask,
+    pub player: LivePlayer,
+    pub definition: u16,
+    pub origin: plugify::Vec3,
+    pub extra: u8,
+}
+
+impl GroundKnives {
+    pub fn positions(self) -> impl Iterator<Item = plugify::Vec3> {
+        (0..self.extra).map(move |index| {
+            let angle = std::f32::consts::TAU * f32::from(index) / f32::from(self.extra);
+            let (sin, cos) = angle.sin_cos();
+            // Stay inside the occupied horizontal player hull at spawn.
+            let radius = if self.extra == 1 { 0.0 } else { 12.0 };
+            plugify::Vec3 {
+                x: self.origin.x + radius * cos,
+                y: self.origin.y + radius * sin,
+                z: self.origin.z + 16.0,
+            }
+        })
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Refill {
@@ -23,13 +52,40 @@ pub struct Refill {
     pub player: LivePlayer,
     pub kind: GrenadeKind,
     spent: Option<i32>,
-    diagnostics: bool,
+    stage: RefillStage,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RefillStage {
+    RemoveSpent,
+    Grant(RefillSelection),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RefillSelection {
+    active_after_remove: i32,
+    preserve_active: Option<i32>,
+}
+
+impl RefillSelection {
+    fn preserve(self, active: i32, owned: impl Fn(i32) -> bool) -> Option<i32> {
+        if active != self.active_after_remove && owned(active) {
+            Some(active)
+        } else {
+            self.preserve_active.filter(|handle| owned(*handle))
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
     Refill(Refill),
-    Remove { map_epoch: u64, action_id: u64, handle: i32 },
+    Remove {
+        map_epoch: u64,
+        action_id: u64,
+        handle: i32,
+        unowned_only: bool,
+    },
 }
 
 struct Transaction {
@@ -39,21 +95,25 @@ struct Transaction {
 }
 
 #[derive(Default)]
-pub struct Refills {
+pub struct EquipmentLifecycle {
+    pub(crate) ammo_recovery: super::weapon_rules::AmmoRecovery,
     next_id: u64,
     next_action_id: u64,
     map_epoch: u64,
     transactions: HashMap<u64, Transaction>,
+    aborted_births: HashMap<i32, PlayerTask>,
     retiring: HashSet<i32>,
+    world_drops: HashSet<i32>,
+    retiring_world_drops: HashSet<i32>,
+    ground_knife_slots: HashSet<i32>,
     removing: HashMap<i32, u64>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
 enum Outcome {
-    Waiting,
+    RemovedSpent(RefillSelection),
     Completed,
-    Cancelled,
-    Failed(crate::fault::Scope),
+    Rejected(PlayerFailure),
 }
 
 pub struct RefillResult {
@@ -69,27 +129,24 @@ pub enum ActionResult {
 
 #[derive(Default)]
 pub struct Completion {
-    pub retry: Option<(PlayerTask, u64)>,
+    pub applied_refill: Option<(PlayerTask, GrenadeKind)>,
+    pub next_tick: Option<(PlayerTask, u64)>,
     pub diagnostic: Option<String>,
 }
 
-impl Refills {
-    pub fn queue(&mut self, task: PlayerTask, player: LivePlayer, kind: GrenadeKind, diagnostics: bool) -> (u64, Option<i32>) {
+impl EquipmentLifecycle {
+    pub fn queue(&mut self, task: PlayerTask, player: LivePlayer, kind: GrenadeKind) -> (u64, Option<i32>) {
         let classname = kind.classname();
         let spent = s2sdk::GetClientWeapons(player.slot)
             .iter()
             .copied()
             .find(|handle| s2sdk::IsValidEntHandle(*handle) && s2sdk::GetEntityClassname(*handle).to_string() == classname);
-        (self.queue_recorded(task, player, kind, spent, diagnostics), spent)
+        (self.queue_recorded(task, player, kind, spent), spent)
     }
 
-    fn queue_recorded(&mut self, task: PlayerTask, player: LivePlayer, kind: GrenadeKind, spent: Option<i32>, diagnostics: bool) -> u64 {
+    fn queue_recorded(&mut self, task: PlayerTask, player: LivePlayer, kind: GrenadeKind, spent: Option<i32>) -> u64 {
         if let Some(transaction) = self.transactions.values().find(|transaction| {
-            !transaction.cancelled
-                && transaction.refill.task == task
-                && transaction.refill.player == player
-                && transaction.refill.kind == kind
-                && transaction.refill.spent == spent
+            !transaction.cancelled && transaction.refill.task == task && transaction.refill.player == player && transaction.refill.kind == kind
         }) {
             return transaction.refill.id;
         }
@@ -102,7 +159,7 @@ impl Refills {
             player,
             kind,
             spent,
-            diagnostics,
+            stage: RefillStage::RemoveSpent,
         };
         self.transactions.insert(
             refill.id,
@@ -139,7 +196,12 @@ impl Refills {
                 map_epoch,
                 action_id,
                 handle,
-            } => map_epoch == self.map_epoch && self.retiring.contains(&handle) && self.removing.get(&handle) == Some(&action_id),
+                unowned_only,
+            } => {
+                map_epoch == self.map_epoch
+                    && (if unowned_only { &self.retiring_world_drops } else { &self.retiring }).contains(&handle)
+                    && self.removing.get(&handle) == Some(&action_id)
+            }
         }
     }
 
@@ -164,12 +226,42 @@ impl Refills {
         }
     }
 
+    pub(crate) fn abort_birth(&mut self, task: PlayerTask) {
+        self.aborted_births.insert(task.player.slot, task);
+    }
+
+    pub(crate) fn birth_aborted(&self, task: PlayerTask) -> bool {
+        self.aborted_births.get(&task.player.slot) == Some(&task)
+    }
+
     pub fn cancel_player(&mut self, slot: i32) {
+        self.aborted_births.remove(&slot);
         self.cancel_matching(|refill| refill.task.player.slot == slot);
     }
 
     pub fn cancel_all(&mut self) {
+        self.aborted_births.clear();
         self.cancel_matching(|_| true);
+        self.retiring_world_drops.extend(self.world_drops.drain());
+        self.ground_knife_slots.clear();
+    }
+
+    pub fn claim_ground_knife_spawn(&mut self, slot: i32) -> bool {
+        self.ground_knife_slots.insert(slot)
+    }
+
+    pub fn map_epoch(&self) -> u64 {
+        self.map_epoch
+    }
+
+    pub fn record_world_drop(&mut self, map_epoch: u64, handle: i32, current_round: bool) {
+        if self.map_epoch == map_epoch {
+            if current_round {
+                self.world_drops.insert(handle);
+            } else {
+                self.retiring_world_drops.insert(handle);
+            }
+        }
     }
 
     fn cancel_matching(&mut self, matches: impl Fn(&Refill) -> bool) {
@@ -183,9 +275,14 @@ impl Refills {
     }
 
     pub fn discard_map_state(&mut self) {
+        self.ammo_recovery = Default::default();
         self.map_epoch = self.map_epoch.checked_add(1).expect("grenade refill map epoch exhausted");
         self.transactions.clear();
+        self.aborted_births.clear();
         self.retiring.clear();
+        self.world_drops.clear();
+        self.retiring_world_drops.clear();
+        self.ground_knife_slots.clear();
         self.removing.clear();
     }
 
@@ -203,39 +300,42 @@ impl Refills {
                     return Ok(Completion::default());
                 }
                 let mut transaction = self.transactions.remove(&refill.id).expect("matching refill exists");
-                if transaction.cancelled && !matches!(result.outcome, Outcome::Cancelled | Outcome::Failed(crate::fault::Scope::Global)) {
-                    result.outcome = Outcome::Cancelled;
-                    result.diagnostic = "transaction cancelled during native action".into();
+                if transaction.cancelled && matches!(result.outcome, Outcome::Completed | Outcome::RemovedSpent(_)) {
+                    result.outcome = Outcome::Rejected(PlayerFailure::stale("transaction cancelled during native action"));
                 }
-                if result.outcome == Outcome::Waiting {
-                    transaction.in_flight = false;
-                    self.transactions.insert(refill.id, transaction);
-                    return Ok(Completion {
-                        retry: Some((refill.task, refill.id)),
-                        diagnostic: None,
-                    });
-                }
-                if result.outcome != Outcome::Completed {
-                    self.retiring.extend(result.created);
-                    result.diagnostic = format!(
-                        "grenade refill {:?} slot={} weapon={} spent_handle={:?} transaction={} action={}: {}",
-                        result.outcome,
-                        refill.player.slot,
-                        refill.kind.classname(),
-                        refill.spent,
-                        refill.id,
-                        refill.action_id,
-                        result.diagnostic,
-                    );
-                }
-                if let Outcome::Failed(scope) = result.outcome {
-                    return Err(match scope {
-                        crate::fault::Scope::Mechanism(mechanism) => Fault::mechanism(mechanism, result.diagnostic),
-                        _ => Fault::global(result.diagnostic),
-                    });
-                }
+                let applied_refill = match result.outcome {
+                    Outcome::RemovedSpent(selection) => {
+                        transaction.refill.stage = RefillStage::Grant(selection);
+                        transaction.in_flight = false;
+                        self.transactions.insert(refill.id, transaction);
+                        return Ok(Completion {
+                            next_tick: Some((refill.task, refill.id)),
+                            ..Completion::default()
+                        });
+                    }
+                    Outcome::Rejected(error) => {
+                        self.retiring.extend(result.created);
+                        let stale = matches!(error, PlayerFailure::Stale(_));
+                        let fault = error.into_fault(refill.task.player).with_grenade(refill.kind).context(format!(
+                            "grenade refill round={:?} weapon={} spent_handle={:?} transaction={} action={}",
+                            refill.task.round,
+                            refill.kind.classname(),
+                            refill.spent,
+                            refill.id,
+                            refill.action_id,
+                        ));
+                        if !stale {
+                            return Err(fault);
+                        }
+                        result.diagnostic = fault.to_string();
+                        None
+                    }
+                    Outcome::Completed => Some((refill.task, refill.kind)),
+                };
+
                 Ok(Completion {
-                    retry: None,
+                    applied_refill,
+                    next_tick: None,
                     diagnostic: (!result.diagnostic.is_empty()).then_some(result.diagnostic),
                 })
             }
@@ -244,19 +344,58 @@ impl Refills {
                     map_epoch,
                     action_id,
                     handle,
+                    unowned_only,
                 },
                 ActionResult::Removed(gone),
             ) => {
                 if map_epoch == self.map_epoch && self.removing.get(&handle) == Some(&action_id) {
                     self.removing.remove(&handle);
                     if gone {
-                        self.retiring.remove(&handle);
+                        (if unowned_only {
+                            &mut self.retiring_world_drops
+                        } else {
+                            &mut self.retiring
+                        })
+                        .remove(&handle);
                     }
                 }
                 Ok(Completion::default())
             }
-            _ => Err(Fault::global("equipment engine action returned an unexpected result")),
+            (Action::Refill(refill), ActionResult::Removed(_)) => {
+                if refill.map_epoch != self.map_epoch
+                    || !self
+                        .transactions
+                        .get(&refill.id)
+                        .is_some_and(|transaction| transaction.refill == refill && transaction.in_flight)
+                {
+                    return Ok(Completion::default());
+                }
+                self.transactions.remove(&refill.id);
+                Err(Fault::operation_for_slot(
+                    "grenade_refill.completion",
+                    refill.player.slot,
+                    format!("pawn={} spent={:?}: unexpected removal result", refill.player.pawn_handle, refill.spent),
+                ))
+            }
+            (Action::Remove { handle, .. }, ActionResult::Refilled(result)) => {
+                if !self.current(action) {
+                    return Ok(Completion::default());
+                }
+                self.removing.remove(&handle);
+                self.retiring.extend(result.created);
+                Err(Fault::operation(
+                    "equipment.removal",
+                    format!(
+                        "handle={handle} created={:?}: unexpected refill result: {}",
+                        result.created, result.diagnostic
+                    ),
+                ))
+            }
         }
+    }
+
+    pub(crate) fn retire_created(&mut self, handle: i32) {
+        self.retiring.insert(handle);
     }
 
     pub fn cleanup_actions(&mut self) -> Vec<Action> {
@@ -265,9 +404,16 @@ impl Refills {
 
     fn cleanup_actions_with(&mut self, mut valid: impl FnMut(i32) -> bool) -> Vec<Action> {
         self.retiring.retain(|handle| valid(*handle));
-        self.removing.retain(|handle, _| self.retiring.contains(handle));
+        self.retiring_world_drops.retain(|handle| valid(*handle));
+        self.removing
+            .retain(|handle, _| self.retiring.contains(handle) || self.retiring_world_drops.contains(handle));
         let mut actions = Vec::new();
-        for handle in self.retiring.iter().copied() {
+        for (handle, unowned_only) in self
+            .retiring
+            .iter()
+            .map(|handle| (*handle, false))
+            .chain(self.retiring_world_drops.iter().map(|handle| (*handle, true)))
+        {
             if self.removing.contains_key(&handle) {
                 continue;
             }
@@ -277,13 +423,14 @@ impl Refills {
                 map_epoch: self.map_epoch,
                 action_id: self.next_action_id,
                 handle,
+                unowned_only,
             });
         }
         actions
     }
 
     pub fn is_clean(&self) -> bool {
-        self.transactions.is_empty() && self.retiring.is_empty() && self.removing.is_empty()
+        self.transactions.is_empty() && self.retiring.is_empty() && self.retiring_world_drops.is_empty() && self.removing.is_empty()
     }
 }
 
@@ -293,21 +440,23 @@ pub fn refill_probe(grenade_event: bool) -> Probe {
     imports!(probe;
         __s2sdk_GetClientWeapons, __s2sdk_GetClientActiveWeapon, __s2sdk_GetEntityClassname,
         __s2sdk_IsValidEntHandle, __s2sdk_RemoveWeapon, __s2sdk_RemoveEntity, __s2sdk_GiveNamedItem,
-        __s2sdk_SelectWeapon, __s2sdk_EntHandleToEntPointer, __s2sdk_GetEntSchema2,
+        __s2sdk_SelectWeapon, __s2sdk_GetEntityOwner, __s2sdk_EntHandleToEntPointer, __s2sdk_GetEntSchemaEnt2,
     );
-    probe.schema("CBaseCSGrenade", "m_bThrowAnimating");
-    probe.schema("CBaseCSGrenade", "m_bRedraw");
+    probe.schema("CBaseCSGrenade", "m_hSwitchToWeaponAfterThrow");
     probe
 }
 
 pub fn execute(action: Action, mut current: impl FnMut() -> bool) -> ActionResult {
     match action {
         Action::Refill(refill) => ActionResult::Refilled(execute_refill(refill, current)),
-        Action::Remove { handle, .. } => {
-            if current() && s2sdk::IsValidEntHandle(handle) {
+        Action::Remove { handle, unowned_only, .. } => {
+            if !s2sdk::IsValidEntHandle(handle) || (unowned_only && s2sdk::GetEntityOwner(handle) != -1) {
+                return ActionResult::Removed(true);
+            }
+            if current() {
                 s2sdk::RemoveEntity(handle);
             }
-            ActionResult::Removed(!s2sdk::IsValidEntHandle(handle))
+            ActionResult::Removed(engine_removal_acknowledged(handle))
         }
     }
 }
@@ -320,142 +469,121 @@ fn execute_refill(refill: Refill, mut current: impl FnMut() -> bool) -> RefillRe
         created,
         diagnostic: diagnostic.into(),
     };
+    let reject = |error, created| result(Outcome::Rejected(error), created, "");
     let mut valid = || current() && LivePlayer::resolve(player.slot) == Some(player);
     if !valid() {
-        return result(Outcome::Cancelled, None, "player or task changed before refill");
+        return reject(PlayerFailure::stale("player or task changed before refill"), None);
     }
     let inventory = s2sdk::GetClientWeapons(player.slot).iter().copied().collect::<Vec<_>>();
-    let handle = spent_grenade_owned(spent, inventory.iter().copied())
-        .filter(|handle| s2sdk::IsValidEntHandle(*handle) && s2sdk::GetEntityClassname(*handle).to_string() == classname);
     let active_before = s2sdk::GetClientActiveWeapon(player.slot);
-    let preserve_active = refill_selection_to_preserve(
-        active_before,
-        handle,
-        inventory.contains(&active_before) && s2sdk::IsValidEntHandle(active_before),
-    );
-    let mut redraw_state = None;
-    if let Some(handle) = handle {
-        let weapon = s2sdk::EntHandleToEntPointer(handle);
-        if weapon == 0 {
-            return result(Outcome::Cancelled, None, "spent weapon entity unavailable");
-        }
-        let throw_animating = s2sdk::GetEntSchema2(weapon, &Str::from_str("CBaseCSGrenade"), &Str::from_str("m_bThrowAnimating"), 0);
-        let redraw = s2sdk::GetEntSchema2(weapon, &Str::from_str("CBaseCSGrenade"), &Str::from_str("m_bRedraw"), 0);
-        redraw_state = Some((throw_animating, redraw));
-        match grenade_throw_safe_to_refill(throw_animating, redraw, preserve_active.is_some()) {
-            Some(false) => return result(Outcome::Waiting, None, ""),
-            None => {
+    let owned = |handle| inventory.contains(&handle) && s2sdk::IsValidEntHandle(handle);
+    let selection = match refill.stage {
+        RefillStage::RemoveSpent => {
+            let handle = spent_grenade_owned(spent, inventory.iter().copied())
+                .filter(|handle| s2sdk::IsValidEntHandle(*handle) && s2sdk::GetEntityClassname(*handle).as_str() == classname);
+            if let Some(handle) = handle {
+                let preserve_active = if active_before != handle {
+                    owned(active_before).then_some(active_before)
+                } else {
+                    // SelectItem may have queued the player's switch on the grenade
+                    // instead of changing the active handle during the throw.
+                    let weapon = s2sdk::EntHandleToEntPointer(handle);
+                    let target = s2sdk::GetEntSchemaEnt2(weapon, &Str::from_str("CBaseCSGrenade"), &Str::from_str("m_hSwitchToWeaponAfterThrow"), 0);
+                    (target != handle && owned(target)).then_some(target)
+                };
+                s2sdk::RemoveWeapon(player.slot, handle);
+                if !valid() {
+                    return reject(PlayerFailure::stale("task changed during spent weapon removal"), None);
+                }
+                if s2sdk::GetClientWeapons(player.slot).iter().any(|current| *current == handle) {
+                    return reject(
+                        PlayerFailure::observed("grenade_refill", "spent_removal_failed", "spent item remained in inventory after removal"),
+                        None,
+                    );
+                }
+                // Grant in a later game tick. The engine must finish the old
+                // grenade's throw/holster before we hand it a replacement.
+                let active_after_remove = s2sdk::GetClientActiveWeapon(player.slot);
                 return result(
-                    Outcome::Failed(crate::fault::Scope::Mechanism(Mechanism::GrenadeRefill)),
+                    Outcome::RemovedSpent(RefillSelection {
+                        active_after_remove,
+                        preserve_active,
+                    }),
                     None,
-                    &format!("invalid native throw-redraw state throw_animating={throw_animating} redraw={redraw}"),
+                    "",
                 );
             }
-            Some(true) => {}
+            // The native path already took away the spent grenade. This work
+            // was dispatched after the throw, so there is nothing to detach.
+            RefillSelection {
+                active_after_remove: active_before,
+                preserve_active: Some(active_before),
+            }
         }
-        if !valid() {
-            return result(Outcome::Cancelled, None, "task changed before removing spent weapon");
-        }
-        s2sdk::RemoveWeapon(player.slot, handle);
-        if !valid() {
-            return result(Outcome::Cancelled, None, "task changed during spent weapon removal");
-        }
-        if s2sdk::GetClientWeapons(player.slot).iter().any(|current| *current == handle) {
-            return result(
-                Outcome::Failed(crate::fault::Scope::Mechanism(Mechanism::GrenadeRefill)),
-                None,
-                "spent item remained in inventory after removal",
-            );
-        }
-    }
-    if !valid() {
-        return result(Outcome::Cancelled, None, "task changed before replacement grant");
-    }
-    let inventory_before = s2sdk::GetClientWeapons(player.slot).iter().copied().collect::<Vec<_>>();
+        RefillStage::Grant(selection) => selection,
+    };
+    let preserve = selection.preserve(active_before, owned);
     let replacement = s2sdk::GiveNamedItem(player.slot, &Str::from_str(classname));
-    let replacement_valid = s2sdk::IsValidEntHandle(replacement);
-    let returned_class = replacement_valid.then(|| s2sdk::GetEntityClassname(replacement).to_string());
+    let returned_class = grant_class(player, replacement);
     let mut created = Vec::new();
-    let previous_handles = handle.into_iter().collect::<Vec<_>>();
-    track_created_weapon(&mut created, &previous_handles, &inventory_before, replacement, returned_class.as_deref());
+    track_created_weapon(&mut created, spent.as_slice(), &inventory, replacement, returned_class.as_deref());
     let created = created.first().map(|(handle, _)| *handle);
     if !valid() {
-        return result(Outcome::Cancelled, created, "task changed during replacement grant");
+        return reject(PlayerFailure::stale("task changed during replacement grant"), created);
     }
     if created != Some(replacement)
         || !s2sdk::GetClientWeapons(player.slot).iter().any(|current| *current == replacement)
         || returned_class.as_deref() != Some(classname)
     {
-        return result(
-            Outcome::Failed(crate::fault::Scope::Mechanism(Mechanism::GrenadeRefill)),
+        return reject(
+            PlayerFailure::observed(
+                "grenade_refill",
+                "invalid_item_handle",
+                format!("GiveNamedItem returned unusable handle={replacement}"),
+            ),
             created,
-            &format!("GiveNamedItem returned unusable handle={replacement}"),
         );
     }
     let selected_after_give = s2sdk::GetClientActiveWeapon(player.slot);
-    let selected_after_refill = preserve_active.unwrap_or(replacement);
+    let selected_after_refill = preserve.unwrap_or(replacement);
     if selected_after_give != selected_after_refill {
         s2sdk::SelectWeapon(player.slot, selected_after_refill);
     }
     if !valid() {
-        return result(Outcome::Cancelled, created, "task changed during replacement selection");
+        return reject(PlayerFailure::stale("task changed during replacement selection"), created);
     }
     let active_after = s2sdk::GetClientActiveWeapon(player.slot);
     if active_after != selected_after_refill {
-        return result(
-            Outcome::Failed(crate::fault::Scope::Mechanism(Mechanism::GrenadeRefill)),
+        return reject(
+            PlayerFailure::observed(
+                "grenade_refill",
+                "active_weapon_mismatch",
+                format!("active weapon remained {active_after}, expected {selected_after_refill}"),
+            ),
             created,
-            &format!("active weapon remained {active_after}, expected {selected_after_refill}"),
         );
     }
-    if handle.is_some_and(|handle| s2sdk::GetClientWeapons(player.slot).iter().any(|current| *current == handle)) {
-        return result(
-            Outcome::Failed(crate::fault::Scope::Mechanism(Mechanism::GrenadeRefill)),
+    if spent.is_some_and(|handle| s2sdk::GetClientWeapons(player.slot).iter().any(|current| *current == handle)) {
+        return reject(
+            PlayerFailure::observed("grenade_refill", "spent_item_present", "spent item remained in inventory"),
             created,
-            "spent item remained in inventory",
         );
     }
-    let replacement_weapon = s2sdk::EntHandleToEntPointer(replacement);
-    if replacement_weapon == 0 {
-        return result(
-            Outcome::Failed(crate::fault::Scope::Mechanism(Mechanism::GrenadeRefill)),
-            created,
-            "replacement entity unavailable",
-        );
-    }
-    if !refill.diagnostics {
+    if !crate::logging::debug_enabled() {
         return result(Outcome::Completed, created, "");
     }
-    let new_throw_animating = s2sdk::GetEntSchema2(
-        replacement_weapon,
-        &Str::from_str("CBaseCSGrenade"),
-        &Str::from_str("m_bThrowAnimating"),
-        0,
-    );
-    let new_redraw = s2sdk::GetEntSchema2(replacement_weapon, &Str::from_str("CBaseCSGrenade"), &Str::from_str("m_bRedraw"), 0);
     result(
         Outcome::Completed,
         created,
         &format!(
-            "grenade replenished slot={} weapon={classname} old_handle={handle:?} new_handle={replacement} active_before={active_before} active_after_give={selected_after_give} active_after={active_after} completed_throw_redraw={redraw_state:?} new_throw_animating={new_throw_animating} new_redraw={new_redraw} transaction={} action={}",
+            "grenade replenished slot={} weapon={classname} old_handle={spent:?} new_handle={replacement} active_before={active_before} active_after_give={selected_after_give} active_after={active_after} transaction={} action={}",
             player.slot, refill.id, refill.action_id,
         ),
     )
 }
 
-fn refill_selection_to_preserve(active_before: i32, spent: Option<i32>, still_owned: bool) -> Option<i32> {
-    (still_owned && spent != Some(active_before)).then_some(active_before)
-}
-
 fn spent_grenade_owned(thrown: Option<i32>, mut inventory: impl Iterator<Item = i32>) -> Option<i32> {
     thrown.filter(|handle| inventory.any(|current| current == *handle))
-}
-
-fn grenade_throw_safe_to_refill(throw_animating: i64, redraw: i64, switched_weapon: bool) -> Option<bool> {
-    match (throw_animating, redraw) {
-        (0 | 1, 0 | 1) => Some(throw_animating == 0 && (redraw == 1 || switched_weapon)),
-        _ => None,
-    }
 }
 
 fn shared_item_definition(requested: &str) -> Option<u16> {
@@ -538,11 +666,15 @@ struct WeaponSnapshot {
     give_name: String,
 }
 
-fn weapon_snapshot(handle: i32, classname: String, item_definition_reader: unsafe extern "C" fn(i32) -> u16) -> Result<WeaponSnapshot, Fault> {
+fn weapon_snapshot(
+    handle: i32,
+    classname: String,
+    item_definition_reader: unsafe extern "C" fn(i32) -> u16,
+) -> Result<WeaponSnapshot, PlayerFailure> {
     let item_definition = unsafe { item_definition_reader(handle) };
     let Some(give_name) = give_name_for_original(&classname, item_definition) else {
-        return Err(Fault::mechanism(
-            Mechanism::KillLoadout,
+        return Err(PlayerFailure::failed(
+            "loadout.snapshot",
             format!("cannot restore shared-class weapon {classname} with item definition {item_definition}"),
         ));
     };
@@ -638,11 +770,17 @@ enum EquipmentGrantOutcome {
 }
 
 impl super::Effect {
-    pub(super) fn replace_equipment_inner(&mut self, equipment: &[String], mode: &Mode, current: &impl Fn() -> bool) -> Result<(), Fault> {
+    pub(super) fn replace_equipment_inner(&mut self, equipment: &[String], mode: &Mode, current: &impl Fn() -> bool) -> Result<(), PlayerFailure> {
         self.replace_equipment_targets(equipment, mode, None, current)
     }
 
-    pub(super) fn replace_weapon_inner(&mut self, target: i32, equipment: &[String], mode: &Mode, current: &impl Fn() -> bool) -> Result<(), Fault> {
+    pub(super) fn replace_weapon_inner(
+        &mut self,
+        target: i32,
+        equipment: &[String],
+        mode: &Mode,
+        current: &impl Fn() -> bool,
+    ) -> Result<(), PlayerFailure> {
         self.replace_equipment_targets(equipment, mode, Some(target), current)
     }
 
@@ -652,14 +790,14 @@ impl super::Effect {
         mode: &Mode,
         target: Option<i32>,
         current: &impl Fn() -> bool,
-    ) -> Result<(), Fault> {
+    ) -> Result<(), PlayerFailure> {
         if LivePlayer::resolve(self.player.slot) != Some(self.player) {
-            return Err(Fault::cancelled("player identity changed before replacing equipment"));
+            return Err(PlayerFailure::stale("player identity changed before replacing equipment"));
         }
         let team = s2sdk::GetClientTeam(self.player.slot);
         let clear_weapons = target.is_some() || team_filter_matches(mode.clear_weapons, team);
         let give_weapons = target.is_some() || team_filter_matches(mode.give_weapons, team);
-        let give_knife = target.is_none() && team_filter_matches(mode.give_knife, team);
+        let give_knife = target.is_none() && team_filter_matches(mode.give_knife.recipients(), team);
         let inventory = s2sdk::GetClientWeapons(self.player.slot)
             .iter()
             .copied()
@@ -683,22 +821,22 @@ impl super::Effect {
             .map(|item| {
                 item_classname(&item)
                     .map(str::to_owned)
-                    .ok_or_else(|| Fault::round(format!("validated equipment item has no engine classname: {item}")))
+                    .ok_or_else(|| PlayerFailure::failed("loadout.prepare", format!("validated equipment item has no engine classname: {item}")))
             })
             .collect::<Result<Vec<_>, _>>()?;
         let previous_targets = if let Some(target) = target {
             let Some(requested) = equipment_to_give.first() else {
-                return Err(Fault::cancelled("upgrade has no replacement weapon"));
+                return Err(PlayerFailure::stale("upgrade has no replacement weapon"));
             };
             upgrade_replacement_targets(&inventory, target, team_weapon(requested, team))
-                .ok_or_else(|| Fault::cancelled("upgrade target is no longer a valid owned weapon"))?
+                .ok_or_else(|| PlayerFailure::stale("upgrade target is no longer a valid owned weapon"))?
         } else if clear_weapons {
             replacement_targets(inventory.clone(), preserve_knife)
         } else {
             Vec::new()
         };
         if self.replacement.is_some() {
-            return Err(Fault::global("previous loadout replacement remains unsettled"));
+            return Err(PlayerFailure::failed("loadout.grant", "previous loadout replacement remains unsettled"));
         }
         let item_definition_reader = unsafe { __s2sdk_GetWeaponItemDefinition }.expect("required native ABI checked at startup");
         let previous = previous_targets
@@ -724,37 +862,37 @@ impl super::Effect {
         for original in previous {
             super::run_equipment_action(current, || s2sdk::RemoveWeapon(self.player.slot, original.handle))?;
             if LivePlayer::resolve(self.player.slot) != Some(self.player) {
-                return Err(Fault::cancelled("player changed during loadout removal"));
+                return Err(PlayerFailure::stale("player changed during loadout removal"));
             }
             if s2sdk::GetClientWeapons(self.player.slot)
                 .iter()
                 .any(|current| *current == original.handle)
             {
-                return Err(Fault::round("engine did not remove the previous loadout"));
+                return Err(PlayerFailure::failed("loadout.remove", "engine did not remove the previous loadout"));
             }
         }
-        let requests = equipment_to_give.into_iter().enumerate().collect::<Vec<_>>();
+        let requests = equipment_requests(equipment_to_give);
         self.grant_equipment_items(&requests, mode, target, team, current)?;
         Ok(())
     }
 
     pub(super) fn grant_equipment_items(
         &mut self,
-        requests: &[(usize, String)],
+        requests: &[EquipmentRequest],
         mode: &Mode,
         target: Option<i32>,
         team: s2sdk::CSTeam,
         current: &impl Fn() -> bool,
-    ) -> Result<(), Fault> {
+    ) -> Result<(), PlayerFailure> {
         let item_definition_reader = unsafe { __s2sdk_GetWeaponItemDefinition }.expect("required native ABI checked at startup");
-        for (position, (equipment_index, requested)) in requests.iter().enumerate() {
-            let equipment_index = *equipment_index;
-            let requested = requested.as_str();
+        for (position, request) in requests.iter().enumerate() {
+            let equipment_index = request.index;
+            let requested = request.classname.as_str();
             let name = team_weapon(requested, team);
-            let is_random_draw = mode.random_loadout && equipment_index < 2;
+            let allow_collision = request.allow_collision;
             let verify_upgrade_identity = target.is_some();
             let expected_definition = shared_item_definition(name);
-            let definition_reader = if (is_random_draw || verify_upgrade_identity) && expected_definition.is_some() {
+            let definition_reader = if (allow_collision || verify_upgrade_identity) && expected_definition.is_some() {
                 Some(item_definition_reader)
             } else {
                 None
@@ -765,33 +903,40 @@ impl super::Effect {
                 inventory_before,
                 current,
                 || s2sdk::GiveNamedItem(self.player.slot, &Str::from_str(name)),
-                |handle| s2sdk::IsValidEntHandle(handle).then(|| s2sdk::GetEntityClassname(handle).to_string()),
+                |handle| grant_class(self.player, handle),
             )?;
             let handle_valid = returned_class.is_some();
             if LivePlayer::resolve(self.player.slot) != Some(self.player) {
-                return Err(Fault::cancelled("player changed during loadout grant"));
+                return Err(PlayerFailure::stale("player changed during loadout grant"));
             }
             let actual_definition = if handle_valid {
                 definition_reader.map(|read| unsafe { read(handle) })
             } else {
                 None
             };
-            let actual_definition_label = item_definition_diagnostic(actual_definition);
-            let requested_item_matches = if is_random_draw || verify_upgrade_identity {
+            let requested_item_matches = if allow_collision || verify_upgrade_identity {
                 granted_item_matches(name, returned_class.as_deref(), actual_definition)
             } else {
                 returned_class.as_deref() == Some(name)
             };
-            let grant_name = if is_random_draw || verify_upgrade_identity {
+            let grant_name = if allow_collision || verify_upgrade_identity {
                 requested_item_matches.then_some(name)
             } else {
                 returned_class.as_deref()
             };
             let inventory = s2sdk::GetClientWeapons(self.player.slot);
+            let observed_inventory = || {
+                inventory
+                    .iter()
+                    .copied()
+                    .filter(|current| s2sdk::IsValidEntHandle(*current))
+                    .map(|current| (current, s2sdk::GetEntityClassname(current).to_string()))
+                    .collect::<Vec<_>>()
+            };
             let handle_in_inventory = handle_valid && inventory.iter().any(|current| *current == handle);
             let matching_inventory_handle = inventory.iter().copied().find(|current| {
                 s2sdk::IsValidEntHandle(*current)
-                    && if is_random_draw {
+                    && if allow_collision {
                         let definition = definition_reader.map_or(0, |read| unsafe { read(*current) });
                         item_identity_matches(name, Some(&s2sdk::GetEntityClassname(*current).to_string()), definition)
                     } else {
@@ -800,12 +945,14 @@ impl super::Effect {
             });
             let returned_class_matches = returned_class_matches_requested(name, returned_class.as_deref())
                 || shared_item_classname(name).is_some_and(|classname| returned_class.as_deref() == Some(classname));
-            if !is_random_draw && !verify_upgrade_identity && handle_valid && !handle_in_inventory && returned_class_matches {
+            if !allow_collision && !verify_upgrade_identity && handle_valid && !handle_in_inventory && returned_class_matches {
                 let issued_tick = s2sdk::GetGameTickCount();
                 if issued_tick < 0 {
-                    return Err(Fault::global(format!(
-                        "cannot defer equipment confirmation at invalid tick {issued_tick}"
-                    )));
+                    return Err(PlayerFailure::observed(
+                        "loadout.grant",
+                        "invalid_confirmation_tick",
+                        format!("item={name} handle={handle}: cannot defer equipment confirmation at invalid tick {issued_tick}"),
+                    ));
                 }
                 self.replacement.as_mut().expect("loadout transaction exists").pending_confirmation = Some(PendingEquipmentGrant {
                     handle,
@@ -814,18 +961,15 @@ impl super::Effect {
                     team: team as i32,
                     issued_tick,
                 });
-                let current_weapons = inventory
-                    .iter()
-                    .copied()
-                    .filter(|current| s2sdk::IsValidEntHandle(*current))
-                    .map(|current| (current, s2sdk::GetEntityClassname(current).to_string()))
-                    .collect::<Vec<_>>();
-                s2sdk::PrintToServer(&Str::from_str(&format!(
-                    "[FunRounds] loadout grant deferred slot={} mode={} equipment[{equipment_index}] requested={name} handle={handle} returned_class={} expected_definition={expected_definition:?} actual_definition=not-read inventory={current_weapons:?} tick={issued_tick}",
+                crate::logging::emit!(
+                    Debug,
+                    "equipment",
+                    "loadout grant deferred slot={} mode={} equipment[{equipment_index}] requested={name} handle={handle} returned_class={} expected_definition={expected_definition:?} actual_definition=not-read inventory={current_weapons:?} tick={issued_tick}",
                     self.player.slot,
                     mode.id,
                     returned_class.as_deref().unwrap_or("<invalid-handle>"),
-                )));
+                    current_weapons = observed_inventory(),
+                );
                 self.pending_loadout = Some(super::PendingLoadout {
                     mode: mode.clone(),
                     team,
@@ -834,49 +978,36 @@ impl super::Effect {
                 return Ok(());
             }
             let outcome = equipment_grant_outcome(
-                    is_random_draw || (verify_upgrade_identity && handle_valid && requested_item_matches),
-                    handle_valid,
-                    grant_name,
-                    name,
-                    handle_in_inventory,
-                    matching_inventory_handle.is_some(),
-                )
-                .map_err(|reason| {
-                    let current_weapons = inventory
-                        .iter()
-                        .copied()
-                        .filter(|current| s2sdk::IsValidEntHandle(*current))
-                        .map(|current| (current, s2sdk::GetEntityClassname(current).to_string()))
-                        .collect::<Vec<_>>();
-                    format!(
-                        "loadout grant failed slot={} mode={} equipment[{equipment_index}] requested={name} handle={handle} returned_class={} expected_definition={expected_definition:?} actual_definition={actual_definition_label} current_weapons={current_weapons:?}: {reason}",
-                        self.player.slot,
-                        mode.id,
-                        returned_class.as_deref().unwrap_or("<invalid-handle>"),
-                    )
-                })
-                .map_err(Fault::round)?;
+                allow_collision || (verify_upgrade_identity && handle_valid && requested_item_matches),
+                handle_valid,
+                grant_name,
+                name,
+                handle_in_inventory,
+                matching_inventory_handle.is_some(),
+            )
+            .map_err(|reason| {
+                let detail = format!(
+                    "loadout grant failed mode={} equipment[{equipment_index}] requested={name} handle={handle} returned_class={} expected_definition={expected_definition:?} actual_definition={} current_weapons={:?}: {reason}",
+                    mode.id,
+                    returned_class.as_deref().unwrap_or("<invalid-handle>"),
+                    item_definition_diagnostic(actual_definition),
+                    observed_inventory(),
+                );
+                PlayerFailure::observed("loadout.grant", reason, detail)
+            })?;
             self.replacement.as_mut().expect("loadout transaction exists").last_grant = Some((handle, outcome, requested_item_matches));
-            if self.diagnostics && (outcome != EquipmentGrantOutcome::InInventory || (is_random_draw && returned_class.as_deref() != Some(name))) {
-                let current_weapons = inventory
-                    .iter()
-                    .copied()
-                    .filter(|current| s2sdk::IsValidEntHandle(*current))
-                    .map(|current| (current, s2sdk::GetEntityClassname(current).to_string()))
-                    .collect::<Vec<_>>();
-                s2sdk::PrintToServer(&Str::from_str(&format!(
-                    "[FunRounds] random loadout grant slot={} mode={} draw={} requested={name} handle={handle} returned_class={} expected_definition={expected_definition:?} actual_definition={actual_definition_label} outcome={outcome:?} inventory={current_weapons:?}",
+            if outcome != EquipmentGrantOutcome::InInventory || (allow_collision && returned_class.as_deref() != Some(name)) {
+                crate::logging::emit!(
+                    Debug,
+                    "equipment",
+                    "loadout grant slot={} mode={} draw={} requested={name} handle={handle} returned_class={} expected_definition={expected_definition:?} actual_definition={actual_definition_label} outcome={outcome:?} inventory={current_weapons:?}",
                     self.player.slot,
                     mode.id,
                     equipment_index + 1,
                     returned_class.as_deref().unwrap_or("<invalid-handle>"),
-                )));
-            }
-            if mode.no_recoil
-                && is_firearm(name)
-                && let Some(recoil_handle) = matching_inventory_handle.or_else(|| handle_in_inventory.then_some(handle))
-            {
-                self.capture_weapon_recoil(recoil_handle)?;
+                    actual_definition_label = item_definition_diagnostic(actual_definition),
+                    current_weapons = observed_inventory(),
+                );
             }
             if target.is_some() && is_loadout_firearm(name) {
                 select_upgrade_firearm(
@@ -895,7 +1026,7 @@ impl super::Effect {
                 let inventory = s2sdk::GetClientWeapons(self.player.slot).iter().copied().collect::<Vec<_>>();
                 let active = s2sdk::GetClientActiveWeapon(self.player.slot);
                 if LivePlayer::resolve(self.player.slot) != Some(self.player) {
-                    return Err(Fault::cancelled("player changed during upgrade weapon readback"));
+                    return Err(PlayerFailure::stale("player changed during upgrade weapon readback"));
                 }
                 super::ensure_equipment_action_current(current)?;
                 let readback = UpgradeWeaponReadback {
@@ -909,8 +1040,8 @@ impl super::Effect {
                     active,
                 };
                 if !upgrade_weapon_readback_matches(name, readback) {
-                    return Err(Fault::mechanism(
-                        Mechanism::KillLoadout,
+                    return Err(PlayerFailure::failed(
+                        "loadout.upgrade",
                         format!(
                             "upgrade weapon readback failed: requested={name} handle={handle} valid={valid} owner={owner} pawn={} in_inventory={} classname={} item_definition={item_definition} active={active}",
                             self.player.pawn_handle,
@@ -924,20 +1055,29 @@ impl super::Effect {
         Ok(())
     }
 
-    pub(super) fn restore_failed_equipment(&mut self, refills: &mut Refills, restore_inventory: bool) -> Result<(), String> {
+    pub(crate) fn cancel_loadout(&mut self, refills: &mut EquipmentLifecycle, restore_inventory: bool) {
         self.pending_loadout = None;
-        let Some(replacement) = self.replacement.as_mut() else { return Ok(()) };
-        replacement.account_grant();
+        self.ground_knife_origin = None;
+        let Some(replacement) = self.replacement.as_mut() else { return };
+        replacement.account_grant(self.player);
         replacement.retire_created(refills);
-        if !replacement.removals_complete(refills) {
-            return Ok(());
+        replacement.rollback_ready = false;
+        if replacement.removals_complete(refills) {
+            if restore_inventory && LivePlayer::resolve(self.player.slot) == Some(self.player) {
+                replacement.rollback_ready = true;
+            } else {
+                self.replacement = None;
+            }
         }
-        if !restore_inventory || LivePlayer::resolve(self.player.slot) != Some(self.player) {
-            self.replacement = None;
-            return Ok(());
+    }
+
+    pub(crate) fn advance_loadout_rollback(&mut self, refills: &EquipmentLifecycle) {
+        if let Some(replacement) = self.replacement.as_mut()
+            && !replacement.retiring.is_empty()
+            && replacement.removals_complete(refills)
+        {
+            replacement.rollback_ready = true;
         }
-        replacement.rollback_ready = true;
-        Ok(())
     }
 }
 
@@ -953,7 +1093,15 @@ fn inventory_has_knife(inventory: &[(i32, String)]) -> bool {
     inventory.iter().any(|(_, name)| is_knife_classname(name))
 }
 
-fn is_knife_classname(name: &str) -> bool {
+pub(crate) fn active_knife(player: LivePlayer) -> Option<i32> {
+    let handle = s2sdk::GetClientActiveWeapon(player.slot);
+    (live_entity_pointer(handle).is_some()
+        && s2sdk::GetEntityOwner(handle) == player.pawn_handle
+        && is_knife_classname(s2sdk::GetEntityClassname(handle).as_str()))
+    .then_some(handle)
+}
+
+pub(crate) fn is_knife_classname(name: &str) -> bool {
     item_id(name) == Some("knife")
 }
 
@@ -991,6 +1139,16 @@ fn upgrade_replacement_targets(weapons: &[(i32, String)], target: i32, requested
             }
         }
     }
+    // Healthshot purchases permit one owned item; replace an existing one before
+    // granting the new reward so the upgrade can track its own entity.
+    if item_id(requested) == Some("healthshot") {
+        removed.extend(
+            weapons
+                .iter()
+                .filter(|(handle, name)| *handle != target.0 && item_id(name) == Some("healthshot"))
+                .cloned(),
+        );
+    }
     Some(removed)
 }
 
@@ -1010,22 +1168,30 @@ fn select_upgrade_firearm(
     player_current: impl Fn() -> bool,
     select_weapon: impl FnOnce(i32, i32),
     active_weapon: impl FnOnce(i32) -> i32,
-) -> Result<(), Fault> {
+) -> Result<(), PlayerFailure> {
     if !is_loadout_firearm(name) {
         return Ok(());
     }
     super::run_equipment_action(current, || select_weapon(slot, handle))?;
     if !player_current() {
-        return Err(Fault::cancelled("player changed during upgrade weapon selection"));
+        return Err(PlayerFailure::stale("player changed during upgrade weapon selection"));
     }
     let active = active_weapon(slot);
     if active != handle {
-        return Err(Fault::mechanism(
-            Mechanism::KillLoadout,
+        return Err(PlayerFailure::failed(
+            "loadout.upgrade",
             format!("upgrade weapon selection failed: active={active} expected={handle} weapon={name}"),
         ));
     }
     Ok(())
+}
+
+// A receipt from GiveNamedItem must not claim another pawn's existing weapon.
+fn grant_class(player: LivePlayer, handle: i32) -> Option<String> {
+    if !s2sdk::IsValidEntHandle(handle) || !matches!(s2sdk::GetEntityOwner(handle), owner if owner == -1 || owner == player.pawn_handle) {
+        return None;
+    }
+    Some(s2sdk::GetEntityClassname(handle).to_string())
 }
 
 fn track_created_weapon(
@@ -1050,15 +1216,51 @@ fn track_created_weapon(
     true
 }
 
+#[derive(Clone)]
+pub(super) struct EquipmentRequest {
+    index: usize,
+    classname: String,
+    allow_collision: bool,
+}
+
+fn equipment_requests(classnames: Vec<String>) -> Vec<EquipmentRequest> {
+    let slots: Vec<_> = classnames
+        .iter()
+        .map(|name| funrounds_core::item_id(name).and_then(funrounds_core::weapon_slot))
+        .collect();
+    let collisions: Vec<_> = classnames
+        .iter()
+        .enumerate()
+        .map(|(index, name)| {
+            let slot = slots[index];
+            classnames.iter().enumerate().any(|(other, other_name)| {
+                other != index
+                    && (matches!(slot, Some(funrounds_core::WeaponSlot::Primary | funrounds_core::WeaponSlot::Secondary)) && slots[other] == slot
+                        || slot == Some(funrounds_core::WeaponSlot::Extra) && name == other_name)
+            })
+        })
+        .collect();
+    classnames
+        .into_iter()
+        .zip(collisions)
+        .enumerate()
+        .map(|(index, (classname, allow_collision))| EquipmentRequest {
+            index,
+            classname,
+            allow_collision,
+        })
+        .collect()
+}
+
 fn equipment_grant_outcome(
-    random_draw: bool,
+    allow_collision: bool,
     handle_valid: bool,
     returned_class: Option<&str>,
     requested: &str,
     handle_in_inventory: bool,
     matching_inventory_item: bool,
 ) -> Result<EquipmentGrantOutcome, &'static str> {
-    if random_draw {
+    if allow_collision {
         if !handle_valid {
             return if matching_inventory_item {
                 Ok(EquipmentGrantOutcome::Duplicate)
@@ -1116,8 +1318,8 @@ impl EquipmentReplacement {
         (*requested_item_matches && self.created.iter().any(|(created, _)| created == handle)).then_some(*handle)
     }
 
-    fn account_grant(&mut self) -> Option<String> {
-        self.account_grant_with(|handle| s2sdk::IsValidEntHandle(handle).then(|| s2sdk::GetEntityClassname(handle).to_string()))
+    fn account_grant(&mut self, player: LivePlayer) -> Option<String> {
+        self.account_grant_with(|handle| grant_class(player, handle))
     }
 
     fn account_grant_with(&mut self, classname: impl FnOnce(i32) -> Option<String>) -> Option<String> {
@@ -1135,7 +1337,7 @@ impl EquipmentReplacement {
         inventory_before: Vec<i32>,
         classname: impl FnOnce(i32) -> Option<String>,
         current: &impl Fn() -> bool,
-    ) -> Result<(i32, Option<String>), Fault> {
+    ) -> Result<(i32, Option<String>), PlayerFailure> {
         self.pending_grant = Some((handle, inventory_before));
         let returned_class = self.account_grant_with(classname);
         super::ensure_equipment_action_current(current)?;
@@ -1148,20 +1350,20 @@ impl EquipmentReplacement {
         current: &impl Fn() -> bool,
         give: impl FnOnce() -> i32,
         classname: impl FnOnce(i32) -> Option<String>,
-    ) -> Result<(i32, Option<String>), Fault> {
+    ) -> Result<(i32, Option<String>), PlayerFailure> {
         super::ensure_equipment_action_current(current)?;
         let handle = give();
         self.record_grant(handle, inventory_before, classname, current)
     }
 
-    fn retire_created(&mut self, refills: &mut Refills) {
+    fn retire_created(&mut self, refills: &mut EquipmentLifecycle) {
         refills.retiring.extend(self.created.iter().map(|(handle, _)| *handle));
         self.retiring.extend(self.created.iter().map(|(handle, _)| *handle));
         self.created.clear();
         self.pending_confirmation = None;
     }
 
-    fn removals_complete(&mut self, refills: &Refills) -> bool {
+    fn removals_complete(&mut self, refills: &EquipmentLifecycle) -> bool {
         self.retiring.retain(|handle| refills.retiring.contains(handle));
         self.retiring.is_empty()
     }
@@ -1179,9 +1381,9 @@ impl EquipmentReplacement {
         true
     }
 
-    pub(super) fn restore_previous(&mut self, player: LivePlayer, current: &impl Fn() -> bool) -> Result<(), Fault> {
+    pub(super) fn restore_previous(&mut self, player: LivePlayer, current: &impl Fn() -> bool) -> Result<(), PlayerFailure> {
         if !self.rollback_ready {
-            return Err(Fault::cancelled("equipment rollback is not staged"));
+            return Err(PlayerFailure::stale("equipment rollback is not staged"));
         }
         let item_definition_reader = unsafe { __s2sdk_GetWeaponItemDefinition }.expect("required native ABI checked at startup");
         while let Some(snapshot) = self.previous.last().cloned() {
@@ -1209,8 +1411,8 @@ impl EquipmentReplacement {
                         },
                     )
                 {
-                    return Err(Fault::mechanism(
-                        Mechanism::KillLoadout,
+                    return Err(PlayerFailure::failed(
+                        "loadout.rollback",
                         format!(
                             "existing rollback item no longer matches {}/{}",
                             snapshot.classname, snapshot.item_definition
@@ -1224,15 +1426,15 @@ impl EquipmentReplacement {
                     inventory_before,
                     current,
                     || s2sdk::GiveNamedItem(player.slot, &Str::from_str(&snapshot.give_name)),
-                    |handle| s2sdk::IsValidEntHandle(handle).then(|| s2sdk::GetEntityClassname(handle).to_string()),
+                    |handle| grant_class(player, handle),
                 )?;
                 if LivePlayer::resolve(player.slot) != Some(player) {
-                    return Err(Fault::cancelled("player changed during equipment rollback"));
+                    return Err(PlayerFailure::stale("player changed during equipment rollback"));
                 }
                 let is_valid = s2sdk::IsValidEntHandle(restored);
                 if !is_valid {
-                    return Err(Fault::mechanism(
-                        Mechanism::KillLoadout,
+                    return Err(PlayerFailure::failed(
+                        "loadout.rollback",
                         format!("GiveNamedItem returned invalid rollback handle for {}", snapshot.give_name),
                     ));
                 }
@@ -1253,8 +1455,8 @@ impl EquipmentReplacement {
                         player_owner: player.pawn_handle,
                     },
                 ) {
-                    return Err(Fault::mechanism(
-                        Mechanism::KillLoadout,
+                    return Err(PlayerFailure::failed(
+                        "loadout.rollback",
                         format!(
                             "rollback item did not match exact original {}/{}",
                             snapshot.classname, snapshot.item_definition
@@ -1281,12 +1483,12 @@ mod tests {
     use super::*;
     use funrounds_core::{Capabilities, PlayerTracker, RoundController};
 
-    fn original_rifle() -> WeaponSnapshot {
+    fn original_weapon(handle: i32, classname: &str) -> WeaponSnapshot {
         WeaponSnapshot {
-            handle: 12,
-            classname: "weapon_ak47".into(),
-            item_definition: 7,
-            give_name: "weapon_ak47".into(),
+            handle,
+            classname: classname.to_owned(),
+            item_definition: 0,
+            give_name: classname.to_owned(),
         }
     }
 
@@ -1294,7 +1496,7 @@ mod tests {
     fn failed_loadout_keeps_unverified_and_created_grants_through_panic_and_delayed_deletion() {
         let handle = 0x81003040u32 as i32;
         let mut replacement = EquipmentReplacement {
-            previous: vec![original_rifle()],
+            previous: vec![original_weapon(12, "weapon_ak47")],
             created: Vec::new(),
             retiring: Vec::new(),
             pending_grant: Some((handle, vec![11])),
@@ -1319,14 +1521,14 @@ mod tests {
             .is_err()
         );
 
-        let mut refills = Refills::default();
+        let mut refills = EquipmentLifecycle::default();
         replacement.retire_created(&mut refills);
         assert!(!replacement.removals_complete(&refills));
         assert!(!refills.is_clean());
         let remove = refills.cleanup_actions_with(|candidate| candidate == handle)[0];
         refills.finish(remove, ActionResult::Removed(false)).unwrap();
         assert!(!replacement.removals_complete(&refills));
-        assert_eq!(replacement.previous, [original_rifle()]);
+        assert_eq!(replacement.previous, [original_weapon(12, "weapon_ak47")]);
         let retry = refills.cleanup_actions_with(|_| true)[0];
         refills.finish(retry, ActionResult::Removed(true)).unwrap();
         assert!(replacement.removals_complete(&refills));
@@ -1334,9 +1536,147 @@ mod tests {
     }
 
     #[test]
+    fn grant_is_recorded_before_stale_current_cancels_the_batch() {
+        let handle = 0x81003040u32 as i32;
+        use std::cell::Cell;
+
+        let mut replacement = EquipmentReplacement {
+            previous: vec![original_weapon(12, "weapon_ak47")],
+            created: Vec::new(),
+            retiring: Vec::new(),
+            pending_grant: None,
+            pending_confirmation: None,
+            last_grant: None,
+            rollback_ready: false,
+        };
+
+        let called = Cell::new(false);
+        let before_result = replacement.give_and_record(
+            vec![12],
+            &|| false,
+            || {
+                called.set(true);
+                handle
+            },
+            |_| Some("weapon_mag7".into()),
+        );
+        assert!(matches!(before_result, Err(PlayerFailure::Stale(_))));
+        assert!(!called.get());
+        assert!(replacement.pending_grant.is_none());
+
+        let current = Cell::new(true);
+        let after_result = replacement.give_and_record(
+            vec![12],
+            &|| current.get(),
+            || {
+                current.set(false);
+                handle
+            },
+            |_| Some("weapon_mag7".into()),
+        );
+
+        assert!(matches!(after_result, Err(PlayerFailure::Stale(_))));
+        assert!(replacement.pending_grant.is_none());
+        assert_eq!(replacement.created, [(handle, "weapon_mag7".into())]);
+    }
+
+    #[test]
+    fn ground_item_receipts_survive_round_end_but_not_map_change() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static REMOVED: AtomicBool = AtomicBool::new(false);
+        unsafe extern "C" fn valid(handle: i32) -> bool {
+            handle == 22 || (handle == 21 && !REMOVED.load(Ordering::Relaxed))
+        }
+        unsafe extern "C" fn owner(handle: i32) -> i32 {
+            if handle == 22 { 71 } else { -1 }
+        }
+        unsafe extern "C" fn remove(handle: i32) {
+            REMOVED.store(handle == 21, Ordering::Relaxed);
+        }
+        let _guard = crate::NATIVE_IMPORT_TEST.lock().unwrap();
+        let mut equipment = EquipmentLifecycle::default();
+        let old_map = equipment.map_epoch();
+        equipment.record_world_drop(old_map, 21, true);
+        equipment.record_world_drop(old_map, 22, true);
+        assert!(equipment.cleanup_actions_with(|_| true).is_empty());
+
+        equipment.cancel_all();
+        let cleanup = equipment.cleanup_actions_with(|_| true);
+        assert_eq!(cleanup.len(), 2);
+        assert!(cleanup.iter().all(|action| matches!(action, Action::Remove { unowned_only: true, .. })));
+        let previous = unsafe {
+            (
+                s2sdk::__s2sdk_IsValidEntHandle,
+                s2sdk::__s2sdk_GetEntityOwner,
+                s2sdk::__s2sdk_RemoveEntity,
+            )
+        };
+        REMOVED.store(false, Ordering::Relaxed);
+        unsafe {
+            s2sdk::__s2sdk_IsValidEntHandle = Some(valid);
+            s2sdk::__s2sdk_GetEntityOwner = Some(owner);
+            s2sdk::__s2sdk_RemoveEntity = Some(remove);
+        }
+        let actions = cleanup
+            .iter()
+            .map(|action| (*action, execute(*action, || equipment.current(*action))))
+            .collect::<Vec<_>>();
+        unsafe {
+            s2sdk::__s2sdk_IsValidEntHandle = previous.0;
+            s2sdk::__s2sdk_GetEntityOwner = previous.1;
+            s2sdk::__s2sdk_RemoveEntity = previous.2;
+        }
+        for (action, result) in actions {
+            equipment.finish(action, result).unwrap();
+        }
+        assert!(REMOVED.load(Ordering::Relaxed));
+        assert!(equipment.is_clean());
+
+        equipment.discard_map_state();
+        equipment.record_world_drop(old_map, 21, false);
+        assert!(cleanup.iter().all(|action| !equipment.current(*action)));
+        assert!(equipment.cleanup_actions_with(|_| true).is_empty());
+    }
+
+    #[test]
+    fn rollback_waits_for_failed_grant_retirement_before_retry() {
+        let handle = 0x81003040u32 as i32;
+        let mut replacement = EquipmentReplacement {
+            previous: vec![original_weapon(12, "weapon_ak47")],
+            created: vec![(handle, "weapon_mag7".into())],
+            retiring: Vec::new(),
+            pending_grant: None,
+            pending_confirmation: None,
+            last_grant: None,
+            rollback_ready: true,
+        };
+        let mut refills = EquipmentLifecycle::default();
+
+        replacement.retire_created(&mut refills);
+        assert!(!replacement.rollback_ready());
+        assert!(!replacement.removals_complete(&refills));
+
+        let remove = refills.cleanup_actions_with(|candidate| candidate == handle)[0];
+        refills.finish(remove, ActionResult::Removed(true)).unwrap();
+        assert!(replacement.removals_complete(&refills));
+        assert!(replacement.rollback_ready());
+    }
+
+    #[test]
+    fn unexpected_refill_completion_releases_the_cancelled_transaction() {
+        let (mut refills, _, _, id) = sample_refill();
+        let action = refills.start(id).unwrap();
+        refills.cancel_action(action);
+        let error = refills.finish(action, ActionResult::Removed(false)).err().unwrap();
+        assert_eq!(error.scope, crate::fault::Scope::Operation("grenade_refill.completion"));
+        assert!(error.to_string().contains(&format!("spent=Some({})", 0x81001010_u32 as i32)));
+        assert!(refills.is_clean());
+    }
+
+    #[test]
     fn failed_loadout_never_claims_c4_or_a_preexisting_grant() {
         let mut replacement = EquipmentReplacement {
-            previous: vec![original_rifle()],
+            previous: vec![original_weapon(12, "weapon_ak47")],
             created: Vec::new(),
             retiring: Vec::new(),
             pending_grant: Some((11, vec![11])),
@@ -1347,32 +1687,85 @@ mod tests {
         replacement.account_grant_with(|_| Some("weapon_mag7".into()));
         replacement.pending_grant = Some((13, vec![11]));
         replacement.account_grant_with(|_| Some("weapon_c4".into()));
-        let mut refills = Refills::default();
+        let mut refills = EquipmentLifecycle::default();
         replacement.retire_created(&mut refills);
         assert!(replacement.removals_complete(&refills));
         assert!(refills.is_clean());
     }
 
     #[test]
-    fn cancelled_current_refill_preserves_global_failure_and_cleanup() {
+    fn retiring_a_deferred_grant_cancels_confirmation_but_keeps_rollback_cleanup() {
+        let handle = 0x8100_3040u32 as i32;
+        let mut replacement = EquipmentReplacement {
+            previous: vec![original_weapon(12, "weapon_ak47")],
+            created: vec![(handle, "weapon_mp7".into())],
+            retiring: Vec::new(),
+            pending_grant: None,
+            pending_confirmation: Some(PendingEquipmentGrant {
+                handle,
+                requested: "weapon_mp5sd".into(),
+                expected_definition: Some(23),
+                team: 2,
+                issued_tick: 100,
+            }),
+            last_grant: None,
+            rollback_ready: true,
+        };
+        let mut refills = EquipmentLifecycle::default();
+
+        replacement.retire_created(&mut refills);
+
+        assert!(replacement.pending_confirmation().is_none());
+        assert_eq!(replacement.previous, [original_weapon(12, "weapon_ak47")]);
+        assert!(!replacement.rollback_ready());
+        let remove = refills.cleanup_actions_with(|candidate| candidate == handle)[0];
+        refills.finish(remove, ActionResult::Removed(true)).unwrap();
+        assert!(replacement.removals_complete(&refills));
+        assert!(replacement.rollback_ready());
+    }
+
+    #[test]
+    fn upgrade_grant_accepts_new_native_drops_but_not_preexisting_or_wrong_items() {
+        let mut replacement = EquipmentReplacement {
+            previous: Vec::new(),
+            created: vec![(21, "weapon_ak47".into())],
+            retiring: Vec::new(),
+            pending_grant: None,
+            pending_confirmation: None,
+            last_grant: Some((21, EquipmentGrantOutcome::InInventory, true)),
+            rollback_ready: false,
+        };
+        assert_eq!(replacement.latest_upgrade_grant(), Some(21));
+        replacement.last_grant = Some((21, EquipmentGrantOutcome::Duplicate, true));
+        assert_eq!(replacement.latest_upgrade_grant(), Some(21));
+        replacement.last_grant = Some((21, EquipmentGrantOutcome::NotInInventory, true));
+        assert_eq!(replacement.latest_upgrade_grant(), Some(21));
+        replacement.last_grant = None;
+        assert_eq!(replacement.latest_upgrade_grant(), None);
+        replacement.last_grant = Some((21, EquipmentGrantOutcome::InInventory, false));
+        assert_eq!(replacement.latest_upgrade_grant(), None);
+        replacement.created.clear();
+        replacement.last_grant = Some((21, EquipmentGrantOutcome::InInventory, true));
+        assert_eq!(replacement.latest_upgrade_grant(), None);
+    }
+
+    #[test]
+    fn cancelled_current_refill_preserves_local_failure_and_cleanup() {
         let (mut refills, _, _, id) = sample_refill();
         let action = refills.start(id).unwrap();
         refills.cancel_all();
-        let fault = refills
-            .finish(action, result(Outcome::Failed(crate::fault::Scope::Global), Some(1024)))
-            .err()
-            .unwrap();
-        assert_eq!(fault.scope, crate::fault::Scope::Global);
+        let fault = refills.finish(action, result(refill_failed(), Some(1024))).err().unwrap();
+        assert_eq!(fault.scope, crate::fault::Scope::Operation("grenade_refill"));
         let mut faults = crate::fault::Faults::new(Capabilities::default());
         faults.record(&fault);
-        assert_eq!(faults.recovery, crate::fault::Recovery::Stopped);
+        assert_eq!(faults.recovery, crate::fault::Recovery::Ready);
         assert_eq!(refills.retiring, HashSet::from([1024]));
         refills.cleanup_actions_with(|_| false);
         faults.finish_cleanup(refills.is_clean());
-        assert_eq!(faults.recovery, crate::fault::Recovery::Stopped);
+        assert_eq!(faults.recovery, crate::fault::Recovery::Ready);
     }
 
-    fn sample_refill() -> (Refills, PlayerTask, LivePlayer, u64) {
+    fn sample_refill() -> (EquipmentLifecycle, PlayerTask, LivePlayer, u64) {
         let rounds = RoundController::new(None, Capabilities::default()).unwrap();
         let mut players = PlayerTracker::default();
         assert!(players.connect(1));
@@ -1386,9 +1779,13 @@ mod tests {
             controller_handle: 0x2101,
             pawn_handle: player.pawn_handle as i32,
         };
-        let mut refills = Refills::default();
-        let id = refills.queue_recorded(task, live, GrenadeKind::He, Some(0x81001010_u32 as i32), true);
+        let mut refills = EquipmentLifecycle::default();
+        let id = refills.queue_recorded(task, live, GrenadeKind::He, Some(0x81001010_u32 as i32));
         (refills, task, live, id)
+    }
+
+    fn refill_failed() -> Outcome {
+        Outcome::Rejected(PlayerFailure::failed("grenade_refill", "native result"))
     }
 
     fn result(outcome: Outcome, created: Option<i32>) -> ActionResult {
@@ -1402,10 +1799,9 @@ mod tests {
     #[test]
     fn quiet_refills_commit_without_samples_and_still_report_failures() {
         let (_, task, live, _) = sample_refill();
-        let mut refills = Refills::default();
-        let id = refills.queue_recorded(task, live, GrenadeKind::He, Some(1024), false);
+        let mut refills = EquipmentLifecycle::default();
+        let id = refills.queue_recorded(task, live, GrenadeKind::He, Some(1024));
         let action = refills.start(id).unwrap();
-        assert!(matches!(action, Action::Refill(Refill { diagnostics: false, .. })));
         let completion = refills
             .finish(
                 action,
@@ -1418,34 +1814,15 @@ mod tests {
             .unwrap();
         assert!(completion.diagnostic.is_none());
         assert!(refills.is_clean());
-        let id = refills.queue_recorded(task, live, GrenadeKind::He, Some(2048), false);
+        let id = refills.queue_recorded(task, live, GrenadeKind::He, Some(2048));
         let action = refills.start(id).unwrap();
-        let fault = refills
-            .finish(action, result(Outcome::Failed(crate::fault::Scope::Global), None))
-            .err()
-            .unwrap();
-        assert_eq!(fault.scope, crate::fault::Scope::Global);
+        let fault = refills.finish(action, result(refill_failed(), None)).err().unwrap();
+        assert_eq!(fault.scope, crate::fault::Scope::Operation("grenade_refill"));
         assert!(fault.to_string().contains("grenade refill"));
     }
 
     #[test]
-    fn grenade_refill_waits_for_native_redraw_or_weapon_switch() {
-        for (throw_animating, redraw, switched, expected) in [
-            (0, 0, false, false),
-            (1, 0, false, false),
-            (1, 1, false, false),
-            (0, 1, false, true),
-            (0, 0, true, true),
-        ] {
-            assert_eq!(grenade_throw_safe_to_refill(throw_animating, redraw, switched), Some(expected));
-        }
-        for state in [(-1, 0), (0, 2), (2, 1), (1, -1)] {
-            assert_eq!(grenade_throw_safe_to_refill(state.0, state.1, false), None);
-        }
-    }
-
-    #[test]
-    fn spent_grenade_requires_the_captured_full_handle() {
+    fn spent_grenade_cleanup_uses_only_the_captured_full_handle() {
         let spent = 0x81001010_u32 as i32;
         assert_eq!(spent_grenade_owned(Some(spent), [19, spent, 23].into_iter()), Some(spent));
         assert_eq!(spent_grenade_owned(Some(spent), [0x01001010, 0x81009010_u32 as i32].into_iter()), None);
@@ -1453,21 +1830,63 @@ mod tests {
     }
 
     #[test]
-    fn repeated_events_and_waiting_results_preserve_one_transaction() {
+    fn refill_equips_on_empty_and_preserves_a_queued_or_new_manual_selection() {
+        let owned = |handle| matches!(handle, 21 | 22);
+        let empty = RefillSelection {
+            active_after_remove: -1,
+            preserve_active: None,
+        };
+        assert_eq!(empty.preserve(-1, |_| false), None, "single grenade with no fallback weapon");
+        assert_eq!(empty.preserve(21, owned), Some(21), "switch during the gap");
+        let queued = RefillSelection {
+            preserve_active: Some(21),
+            ..empty
+        };
+        assert_eq!(queued.preserve(-1, owned), Some(21), "native deferred switch");
+        assert_eq!(queued.preserve(22, owned), Some(22), "newer selection wins");
+        assert_eq!(queued.preserve(-1, |_| false), None, "expired target");
+        let fallback = RefillSelection {
+            active_after_remove: 21,
+            preserve_active: None,
+        };
+        assert_eq!(fallback.preserve(21, owned), None, "automatic removal fallback only");
+        let switched = RefillSelection {
+            preserve_active: Some(21),
+            ..fallback
+        };
+        assert_eq!(switched.preserve(21, owned), Some(21), "switched before removal");
+    }
+
+    #[test]
+    fn remove_schedules_one_grant_and_duplicate_events_cannot_restart_it() {
         let (mut refills, task, live, id) = sample_refill();
-        assert_eq!(refills.queue_recorded(task, live, GrenadeKind::He, Some(0x81001010_u32 as i32), true), id);
+        assert_eq!(refills.queue_recorded(task, live, GrenadeKind::He, Some(0x81001010_u32 as i32)), id);
         let first = refills.start(id).unwrap();
         assert!(refills.start(id).is_none());
-        let waiting = refills.finish(first, result(Outcome::Waiting, None)).unwrap();
-        assert_eq!(waiting.retry, Some((task, id)));
+        let selection = RefillSelection {
+            active_after_remove: -1,
+            preserve_active: None,
+        };
+        let removed = refills.finish(first, result(Outcome::RemovedSpent(selection), None)).unwrap();
+        assert_eq!(removed.next_tick, Some((task, id)));
+        assert!(removed.applied_refill.is_none(), "spent-item removal alone is not a completed refill");
+        assert_eq!(refills.queue_recorded(task, live, GrenadeKind::He, None), id);
         let next = refills.start(id).unwrap();
         assert_ne!(first, next);
+        assert!(matches!(next, Action::Refill(Refill { stage: RefillStage::Grant(current), .. }) if current == selection));
         refills.cancel_action(first);
         assert!(refills.current(next));
-        assert!(refills.finish(first, result(Outcome::Completed, Some(901))).unwrap().diagnostic.is_none());
+        assert!(
+            refills
+                .finish(first, result(Outcome::Completed, Some(901)))
+                .unwrap()
+                .applied_refill
+                .is_none()
+        );
         assert!(refills.current(next));
         assert!(refills.retiring.is_empty());
-        refills.finish(next, result(Outcome::Completed, Some(902))).unwrap();
+        let completion = refills.finish(next, result(Outcome::Completed, Some(902))).unwrap();
+        assert_eq!(completion.applied_refill, Some((task, GrenadeKind::He)));
         assert!(refills.is_clean());
     }
 
@@ -1491,7 +1910,8 @@ mod tests {
         assert!(!refills.is_clean());
         assert!(!refills.current(action));
         let created = 0x80001234_u32 as i32;
-        refills.finish(action, result(Outcome::Completed, Some(created))).unwrap();
+        let completion = refills.finish(action, result(Outcome::Completed, Some(created))).unwrap();
+        assert!(completion.applied_refill.is_none(), "a cancelled completion must not report recovery");
         assert!(!refills.is_clean());
         let removal = refills.cleanup_actions_with(|handle| handle == created);
         assert_eq!(removal.len(), 1);
@@ -1510,18 +1930,16 @@ mod tests {
 
     #[test]
     fn failed_or_cancelled_partial_grants_remain_owned() {
-        for outcome in [Outcome::Failed(crate::fault::Scope::Global), Outcome::Cancelled] {
+        for outcome in [refill_failed(), Outcome::Rejected(PlayerFailure::stale("late native result"))] {
             let (mut refills, _, _, id) = sample_refill();
             let action = refills.start(id).unwrap();
-            let failed = matches!(outcome, Outcome::Failed(_));
+            let failed = matches!(outcome, Outcome::Rejected(PlayerFailure::Failed { .. }));
             assert_eq!(refills.finish(action, result(outcome, Some(1024))).is_err(), failed);
             assert_eq!(refills.retiring, HashSet::from([1024]));
             assert!(!refills.is_clean());
             assert!(refills.cleanup_actions_with(|_| false).is_empty());
             assert!(refills.is_clean());
-            refills
-                .finish(action, result(Outcome::Failed(crate::fault::Scope::Global), Some(2048)))
-                .unwrap();
+            refills.finish(action, result(refill_failed(), Some(2048))).unwrap();
             assert!(refills.is_clean());
         }
     }
@@ -1541,24 +1959,22 @@ mod tests {
         let (mut refills, task, live, id) = sample_refill();
         let old = refills.start(id).unwrap();
         refills
-            .finish(old, result(Outcome::Failed(crate::fault::Scope::Global), Some(1024)))
+            .finish(old, result(refill_failed(), Some(1024)))
             .err()
-            .expect("current mechanism failure is reported");
+            .expect("current operation failure is reported");
         let old_removal = refills.cleanup_actions_with(|_| true)[0];
         refills.discard_map_state();
         assert!(refills.is_clean());
-        let next_id = refills.queue_recorded(task, live, GrenadeKind::Decoy, Some(1024), true);
+        let next_id = refills.queue_recorded(task, live, GrenadeKind::Decoy, Some(1024));
         let next = refills.start(next_id).unwrap();
-        refills
-            .finish(old, result(Outcome::Failed(crate::fault::Scope::Global), Some(1024)))
-            .unwrap();
+        refills.finish(old, result(refill_failed(), Some(1024))).unwrap();
         refills.finish(old_removal, ActionResult::Removed(true)).unwrap();
         assert!(refills.current(next));
         assert!(refills.retiring.is_empty());
         refills
-            .finish(next, result(Outcome::Failed(crate::fault::Scope::Global), Some(1024)))
+            .finish(next, result(refill_failed(), Some(1024)))
             .err()
-            .expect("current mechanism failure is reported");
+            .expect("current operation failure is reported");
         refills.finish(old_removal, ActionResult::Removed(true)).unwrap();
         assert_eq!(refills.retiring, HashSet::from([1024]));
     }
@@ -1566,13 +1982,23 @@ mod tests {
     #[test]
     fn player_cancellation_drops_waiting_work_and_keeps_in_flight_accounting() {
         let (mut refills, task, live, id) = sample_refill();
-        let waiting = refills.queue_recorded(task, live, GrenadeKind::Decoy, Some(1024), true);
+        let waiting = refills.queue_recorded(task, live, GrenadeKind::Decoy, Some(1024));
         let action = refills.start(id).unwrap();
         refills.cancel_player(live.slot);
         assert!(refills.start(waiting).is_none());
         assert!(!refills.current(action));
         assert!(!refills.is_clean());
-        refills.finish(action, result(Outcome::Waiting, None)).unwrap();
+        let selection = RefillSelection {
+            active_after_remove: -1,
+            preserve_active: None,
+        };
+        assert!(
+            refills
+                .finish(action, result(Outcome::RemovedSpent(selection), None))
+                .unwrap()
+                .next_tick
+                .is_none()
+        );
         assert!(refills.is_clean());
     }
 
@@ -1581,6 +2007,35 @@ mod tests {
         assert_eq!(super::team_weapon("weapon_knife", crate::s2sdk::CSTeam::T), "weapon_knife_t");
         assert_eq!(super::team_weapon("weapon_knife", crate::s2sdk::CSTeam::CT), "weapon_knife");
         assert_eq!(super::team_weapon("weapon_mag7", crate::s2sdk::CSTeam::T), "weapon_mag7");
+    }
+
+    #[test]
+    fn equipment_filters_select_teams_independently() {
+        use crate::s2sdk::CSTeam;
+        use funrounds_core::TeamFilter;
+
+        assert!(!super::team_filter_matches(TeamFilter::None, CSTeam::T));
+        assert!(super::team_filter_matches(TeamFilter::All, CSTeam::T));
+        assert!(super::team_filter_matches(TeamFilter::All, CSTeam::CT));
+        assert!(!super::team_filter_matches(TeamFilter::All, CSTeam::Spectator));
+        assert!(super::team_filter_matches(TeamFilter::Terrorists, CSTeam::T));
+        assert!(!super::team_filter_matches(TeamFilter::Terrorists, CSTeam::CT));
+        assert!(super::team_filter_matches(TeamFilter::CounterTerrorists, CSTeam::CT));
+        assert!(!super::team_filter_matches(TeamFilter::CounterTerrorists, CSTeam::T));
+    }
+
+    #[test]
+    fn refill_supports_all_six_grenade_classnames() {
+        for (kind, classname) in [
+            (GrenadeKind::He, "weapon_hegrenade"),
+            (GrenadeKind::Flash, "weapon_flashbang"),
+            (GrenadeKind::Smoke, "weapon_smokegrenade"),
+            (GrenadeKind::Decoy, "weapon_decoy"),
+            (GrenadeKind::Molotov, "weapon_molotov"),
+            (GrenadeKind::Incendiary, "weapon_incgrenade"),
+        ] {
+            assert_eq!(kind.classname(), classname);
+        }
     }
     #[test]
     fn rollback_attempts_equipment_steps_after_property_failure() {
@@ -1609,14 +2064,220 @@ mod tests {
             (4, "weapon_glock".to_owned()),
             (5, "weapon_hegrenade".to_owned()),
         ];
-        let removed = super::replacement_targets(inventory.clone(), Some(2));
-        assert_eq!(removed, inventory[2..]);
+        let removed = super::replacement_targets(inventory.clone(), None);
+        assert_eq!(removed, inventory[1..]);
         assert!(
             inventory
                 .iter()
                 .filter(|(handle, _)| !removed.iter().any(|(removed, _)| removed == handle))
                 .any(|(_, name)| name == "weapon_c4")
         );
+    }
+
+    #[test]
+    fn give_knife_preserves_one_owned_knife_entity_while_clearing_guns() {
+        let inventory = [
+            (1, "weapon_c4".to_owned()),
+            (2, "weapon_knife".to_owned()),
+            (3, "weapon_ak47".to_owned()),
+            (4, "weapon_knife_t".to_owned()),
+        ];
+        let removed = super::replacement_targets(inventory.clone(), Some(2));
+        assert_eq!(removed, [(3, "weapon_ak47".to_owned()), (4, "weapon_knife_t".to_owned())]);
+        assert!(
+            inventory
+                .iter()
+                .any(|(handle, _)| *handle == 2 && !removed.iter().any(|(removed, _)| removed == handle))
+        );
+    }
+
+    #[test]
+    fn upgrade_replacement_removes_the_used_weapon_and_new_slot_conflicts_once() {
+        let inventory = vec![
+            (1, "weapon_c4".to_owned()),
+            (2, "weapon_knife".to_owned()),
+            (3, "weapon_sg556".to_owned()),
+            (4, "weapon_glock".to_owned()),
+        ];
+        assert_eq!(
+            super::upgrade_replacement_targets(&inventory, 3, "weapon_p250"),
+            Some(vec![(3, "weapon_sg556".to_owned()), (4, "weapon_glock".to_owned())]),
+            "a cross-slot secondary grant removes both the killed weapon and old secondary"
+        );
+        assert_eq!(
+            super::upgrade_replacement_targets(&inventory, 4, "weapon_awp"),
+            Some(vec![(4, "weapon_glock".to_owned()), (3, "weapon_sg556".to_owned())])
+        );
+        assert_eq!(
+            super::upgrade_replacement_targets(&inventory, 3, "weapon_awp"),
+            Some(vec![(3, "weapon_sg556".to_owned())]),
+            "same-slot replacement removes the source once"
+        );
+        assert_eq!(
+            super::upgrade_replacement_targets(&inventory, 4, "weapon_deagle"),
+            Some(vec![(4, "weapon_glock".to_owned())]),
+            "same-slot replacement removes the source once"
+        );
+        assert_eq!(
+            super::upgrade_replacement_targets(&inventory, 3, "weapon_hegrenade"),
+            Some(vec![(3, "weapon_sg556".to_owned())])
+        );
+        let inventory_with_healthshot = [
+            (3, "weapon_sg556".to_owned()),
+            (4, "weapon_glock".to_owned()),
+            (5, "weapon_healthshot".to_owned()),
+            (6, "weapon_hegrenade".to_owned()),
+        ];
+        assert_eq!(
+            super::upgrade_replacement_targets(&inventory_with_healthshot, 3, "weapon_healthshot"),
+            Some(vec![(3, "weapon_sg556".to_owned()), (5, "weapon_healthshot".to_owned())])
+        );
+        assert_eq!(
+            super::upgrade_replacement_targets(&inventory_with_healthshot, 5, "weapon_p250"),
+            Some(vec![(5, "weapon_healthshot".to_owned()), (4, "weapon_glock".to_owned())])
+        );
+        assert_eq!(
+            super::upgrade_replacement_targets(&inventory_with_healthshot, 5, "weapon_healthshot"),
+            Some(vec![(5, "weapon_healthshot".to_owned())])
+        );
+        assert!(super::upgrade_replacement_targets(&inventory, 99, "weapon_p250").is_none());
+        let originals = vec![
+            (31, "weapon_taser".to_owned()),
+            (32, "weapon_hegrenade".to_owned()),
+            (33, "weapon_knife".to_owned()),
+            (34, "weapon_c4".to_owned()),
+        ];
+        assert_eq!(
+            super::upgrade_replacement_targets(&originals, 31, "weapon_flashbang"),
+            Some(vec![(31, "weapon_taser".to_owned())])
+        );
+        assert_eq!(
+            super::upgrade_replacement_targets(&originals, 31, "weapon_m249"),
+            Some(vec![(31, "weapon_taser".to_owned())]),
+            "a still-owned legal Zeus reward can be replaced by a later kill"
+        );
+        assert_eq!(
+            super::upgrade_replacement_targets(&originals, 32, "weapon_m249"),
+            Some(vec![(32, "weapon_hegrenade".to_owned())]),
+            "a still-owned legal grenade reward can be replaced; consumed grenades are absent from inventory"
+        );
+        assert_eq!(
+            super::upgrade_replacement_targets(&originals, 33, "weapon_p250"),
+            Some(vec![(33, "weapon_knife".to_owned())]),
+            "a real knife is a valid fallback source when no tracked firearm remains"
+        );
+        assert!(super::upgrade_replacement_targets(&originals, 34, "weapon_p250").is_none());
+
+        let knife_with_conflicts = vec![
+            (41, "weapon_knife_t".to_owned()),
+            (42, "weapon_ak47".to_owned()),
+            (43, "weapon_glock".to_owned()),
+        ];
+        assert_eq!(
+            super::upgrade_replacement_targets(&knife_with_conflicts, 41, "weapon_m4a1"),
+            Some(vec![(41, "weapon_knife_t".to_owned()), (42, "weapon_ak47".to_owned())])
+        );
+        assert!(super::upgrade_replacement_targets(&knife_with_conflicts, 99, "weapon_m4a1").is_none());
+    }
+
+    #[test]
+    fn firearm_upgrade_switches_to_the_granted_slot_weapon() {
+        use std::cell::Cell;
+
+        let active = Cell::new(77);
+        let mut selected = None;
+        super::select_upgrade_firearm(
+            4,
+            120,
+            "weapon_p250",
+            &|| true,
+            || true,
+            |slot, handle| {
+                assert_eq!(slot, 4);
+                selected = Some(handle);
+                active.set(handle);
+            },
+            |slot| {
+                assert_eq!(slot, 4);
+                active.get()
+            },
+        )
+        .unwrap();
+        assert_eq!(selected, Some(120));
+
+        let failure = super::select_upgrade_firearm(4, 121, "weapon_sg556", &|| true, || true, |_, _| {}, |_| 77).unwrap_err();
+        assert!(matches!(
+            failure,
+            PlayerFailure::Failed {
+                operation: "loadout.upgrade",
+                ..
+            }
+        ));
+
+        let mut selected = false;
+        super::select_upgrade_firearm(4, 122, "weapon_hegrenade", &|| true, || true, |_, _| selected = true, |_| 77).unwrap();
+        assert!(!selected);
+    }
+
+    #[test]
+    fn firearm_upgrade_requires_exact_owned_inventory_and_active_readback() {
+        let valid = super::UpgradeWeaponReadback {
+            valid: true,
+            handle: 120,
+            owner: 42,
+            inventory: &[90, 120],
+            classname: "weapon_p250",
+            item_definition: 0,
+            player_owner: 42,
+            active: 120,
+        };
+        assert!(super::upgrade_weapon_readback_matches("weapon_p250", valid));
+        assert!(!super::upgrade_weapon_readback_matches(
+            "weapon_p250",
+            super::UpgradeWeaponReadback { owner: 99, ..valid }
+        ));
+        assert!(!super::upgrade_weapon_readback_matches(
+            "weapon_p250",
+            super::UpgradeWeaponReadback { inventory: &[90], ..valid }
+        ));
+        assert!(!super::upgrade_weapon_readback_matches(
+            "weapon_p250",
+            super::UpgradeWeaponReadback {
+                classname: "weapon_glock",
+                ..valid
+            }
+        ));
+        assert!(!super::upgrade_weapon_readback_matches(
+            "weapon_p250",
+            super::UpgradeWeaponReadback { active: 90, ..valid }
+        ));
+        assert!(!super::upgrade_weapon_readback_matches(
+            "weapon_p250",
+            super::UpgradeWeaponReadback { valid: false, ..valid }
+        ));
+    }
+
+    #[test]
+    fn empty_destination_firearm_slot_removes_only_the_used_weapon() {
+        let inventory = vec![
+            (1, "weapon_c4".to_owned()),
+            (2, "weapon_knife".to_owned()),
+            (3, "weapon_sg556".to_owned()),
+        ];
+        assert_eq!(
+            super::upgrade_replacement_targets(&inventory, 3, "weapon_p250"),
+            Some(vec![(3, "weapon_sg556".to_owned())])
+        );
+    }
+
+    #[test]
+    fn kill_loadout_candidates_exclude_the_actual_entity_class() {
+        assert!(super::kill_loadout_candidate_matches_classname("m4a1_silencer", "weapon_m4a1"));
+        assert!(super::kill_loadout_candidate_matches_classname("revolver", "weapon_deagle"));
+        assert!(super::kill_loadout_candidate_matches_classname("mp5sd", "weapon_mp7"));
+        assert!(super::kill_loadout_candidate_matches_classname("ak47", "weapon_ak47"));
+        assert!(!super::kill_loadout_candidate_matches_classname("unsupported", "weapon_mp7"));
+        assert!(!super::kill_loadout_candidate_matches_classname("glock", "weapon_p250"));
     }
 
     #[test]
@@ -1635,6 +2296,8 @@ mod tests {
 
     #[test]
     fn random_item_identity_distinguishes_shared_weapon_classnames() {
+        assert_eq!(super::item_definition_diagnostic(None), "not-read");
+        assert_eq!(super::item_definition_diagnostic(Some(0)), "0");
         for (requested, classname, own, other) in [
             ("weapon_m4a1_silencer", "weapon_m4a1", 60, 16),
             ("weapon_revolver", "weapon_deagle", 64, 1),
@@ -1646,8 +2309,187 @@ mod tests {
             assert!(!super::item_identity_matches(classname, Some(classname), own));
             assert!(!super::item_identity_matches(requested, Some(classname), 0));
         }
+        assert!(!super::item_identity_matches("weapon_m4a1_silencer", Some("weapon_wrong"), 60));
         assert!(super::item_identity_matches("weapon_ak47", Some("weapon_ak47"), 0));
         assert!(!super::item_identity_matches("weapon_ak47", Some("weapon_mag7"), 0));
+        assert!(super::granted_item_matches("weapon_ak47", Some("weapon_ak47"), None));
+        assert!(!super::granted_item_matches("weapon_ak47", Some("weapon_mag7"), None));
+        assert!(super::granted_item_matches("weapon_mp5sd", Some("weapon_mp7"), Some(23)));
+        assert!(!super::granted_item_matches("weapon_mp5sd", Some("weapon_mp7"), None));
+        assert!(!super::granted_item_matches("weapon_mp5sd", Some("weapon_mp7"), Some(33)));
+    }
+
+    #[test]
+    fn deferred_grant_requires_a_later_tick_and_exact_owned_inventory_identity() {
+        let handle = 0x8100_3040u32 as i32;
+        let pending = super::PendingEquipmentGrant {
+            handle,
+            requested: "weapon_mp5sd".into(),
+            expected_definition: Some(23),
+            team: 2,
+            issued_tick: 100,
+        };
+        assert!(!super::confirmation_due(100, 100));
+        assert!(super::confirmation_due(100, 101));
+        assert!(!super::confirmation_due(100, 99));
+        assert!(!super::confirmation_due(-1, 101));
+        assert!(!super::confirmation_due(100, -1));
+
+        let valid = super::EquipmentGrantReadback {
+            valid: true,
+            handle,
+            owner: 42,
+            inventory: &[handle],
+            classname: "weapon_mp7",
+            item_definition: 23,
+            player_owner: 42,
+        };
+        assert!(super::pending_equipment_grant_matches(&pending, valid));
+        assert!(!super::pending_equipment_grant_matches(
+            &pending,
+            super::EquipmentGrantReadback {
+                item_definition: 33,
+                ..valid
+            },
+        ));
+        assert!(!super::pending_equipment_grant_matches(
+            &pending,
+            super::EquipmentGrantReadback { item_definition: 0, ..valid },
+        ));
+        assert!(!super::pending_equipment_grant_matches(
+            &pending,
+            super::EquipmentGrantReadback { owner: 99, ..valid },
+        ));
+        assert!(!super::pending_equipment_grant_matches(
+            &pending,
+            super::EquipmentGrantReadback { inventory: &[], ..valid },
+        ));
+        assert!(!super::pending_equipment_grant_matches(
+            &pending,
+            super::EquipmentGrantReadback {
+                classname: "weapon_wrong",
+                ..valid
+            },
+        ));
+        assert!(!super::pending_equipment_grant_matches(
+            &pending,
+            super::EquipmentGrantReadback { valid: false, ..valid },
+        ));
+
+        let team_knife = super::PendingEquipmentGrant {
+            handle,
+            requested: "weapon_knife_t".into(),
+            expected_definition: None,
+            team: 2,
+            issued_tick: 100,
+        };
+        assert!(super::pending_equipment_grant_matches(
+            &team_knife,
+            super::EquipmentGrantReadback {
+                classname: "weapon_knife",
+                item_definition: 0,
+                ..valid
+            }
+        ));
+        assert!(!super::pending_equipment_grant_matches(
+            &team_knife,
+            super::EquipmentGrantReadback {
+                classname: "weapon_knife_ct",
+                item_definition: 0,
+                ..valid
+            }
+        ));
+    }
+
+    #[test]
+    fn rollback_snapshot_keeps_exact_give_names_for_all_shared_class_variants() {
+        for (classname, item_definition, give_name) in [
+            ("weapon_m4a1", 60, "weapon_m4a1_silencer"),
+            ("weapon_m4a1", 16, "weapon_m4a1"),
+            ("weapon_deagle", 64, "weapon_revolver"),
+            ("weapon_deagle", 1, "weapon_deagle"),
+            ("weapon_hkp2000", 61, "weapon_usp_silencer"),
+            ("weapon_hkp2000", 32, "weapon_hkp2000"),
+            ("weapon_mp7", 23, "weapon_mp5sd"),
+            ("weapon_mp7", 33, "weapon_mp7"),
+        ] {
+            assert_eq!(super::give_name_for_original(classname, item_definition).as_deref(), Some(give_name));
+            assert!(super::item_identity_matches(give_name, Some(classname), item_definition));
+        }
+        for (classname, unknown_definition) in [("weapon_m4a1", 0), ("weapon_deagle", 99), ("weapon_hkp2000", 0), ("weapon_mp7", 0)] {
+            assert_eq!(super::give_name_for_original(classname, unknown_definition), None);
+        }
+    }
+
+    #[test]
+    fn rollback_receipt_survives_wrong_variant_or_owner_readback() {
+        let snapshot = super::WeaponSnapshot {
+            handle: 12,
+            classname: "weapon_m4a1".into(),
+            item_definition: 60,
+            give_name: "weapon_m4a1_silencer".into(),
+        };
+        let mut replacement = EquipmentReplacement {
+            previous: vec![snapshot.clone()],
+            created: Vec::new(),
+            retiring: Vec::new(),
+            pending_grant: None,
+            pending_confirmation: None,
+            last_grant: None,
+            rollback_ready: true,
+        };
+
+        assert!(!replacement.commit_previous_restore(
+            &snapshot,
+            super::WeaponReadback {
+                valid: true,
+                handle: 20,
+                owner: 42,
+                inventory: &[20],
+                classname: "weapon_m4a1",
+                item_definition: 16,
+                player_owner: 42,
+            },
+        ));
+        assert!(!replacement.commit_previous_restore(
+            &snapshot,
+            super::WeaponReadback {
+                valid: true,
+                handle: 20,
+                owner: 99,
+                inventory: &[20],
+                classname: "weapon_m4a1",
+                item_definition: 60,
+                player_owner: 42,
+            },
+        ));
+        assert!(!replacement.commit_previous_restore(
+            &snapshot,
+            super::WeaponReadback {
+                valid: true,
+                handle: 20,
+                owner: 42,
+                inventory: &[],
+                classname: "weapon_m4a1",
+                item_definition: 60,
+                player_owner: 42,
+            },
+        ));
+        assert_eq!(replacement.previous.as_slice(), std::slice::from_ref(&snapshot));
+
+        assert!(replacement.commit_previous_restore(
+            &snapshot,
+            super::WeaponReadback {
+                valid: true,
+                handle: 20,
+                owner: 42,
+                inventory: &[20],
+                classname: "weapon_m4a1",
+                item_definition: 60,
+                player_owner: 42,
+            },
+        ));
+        assert!(replacement.previous.is_empty());
     }
 
     #[test]
@@ -1675,11 +2517,41 @@ mod tests {
     }
 
     #[test]
-    fn strict_loadouts_preserve_the_terrorist_knife_alias() {
+    fn strict_loadouts_keep_the_legacy_t_knife_alias_contract() {
         assert_eq!(
             super::equipment_grant_outcome(false, true, Some("weapon_knife"), "weapon_knife_t", true, true),
             Ok(super::EquipmentGrantOutcome::InInventory),
         );
         assert!(super::equipment_grant_outcome(true, true, Some("weapon_knife"), "weapon_knife_t", true, true).is_err());
+    }
+
+    #[test]
+    fn spawn_grants_keep_distinct_grenades_and_allow_only_observable_collisions() {
+        use super::{EquipmentGrantOutcome, equipment_grant_outcome, equipment_requests};
+        let requests = equipment_requests(
+            [
+                "weapon_hegrenade",
+                "weapon_flashbang",
+                "weapon_ak47",
+                "weapon_m4a1",
+                "weapon_glock",
+                "weapon_hegrenade",
+            ]
+            .map(str::to_owned)
+            .to_vec(),
+        );
+        assert_eq!(
+            requests.iter().map(|request| request.allow_collision).collect::<Vec<_>>(),
+            [true, false, true, true, false, true]
+        );
+        let two_grenades = equipment_requests(["weapon_hegrenade", "weapon_flashbang"].map(str::to_owned).to_vec());
+        for request in two_grenades {
+            assert!(!request.allow_collision);
+            let name = request.classname.as_str();
+            assert_eq!(
+                equipment_grant_outcome(request.allow_collision, true, Some(name), name, true, true),
+                Ok(EquipmentGrantOutcome::InInventory)
+            );
+        }
     }
 }

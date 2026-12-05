@@ -1,7 +1,10 @@
 // Copyright (C) 2026 Mai Ooizumi
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-use super::{EngineAction, Runtime, active_combat_phase, log};
+pub(crate) mod c4_revenge;
+pub(crate) mod placement;
+
+use super::{EngineAction, Runtime, active_combat_phase};
 use crate::{
     fault::{Fault, Recovery},
     game::{self, LivePlayer},
@@ -10,6 +13,7 @@ use crate::{
 use crate::{process_chicken_blast, process_chicken_eat, process_chicken_purchase, process_chicken_spawn};
 use funrounds_core::{Phase, PlayerIdentity, PlayerTask, PlayerTracker, RoundGeneration};
 use plugify::Str;
+use rand::RngExt;
 use std::collections::HashMap;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -129,9 +133,12 @@ pub(super) struct State {
     pub(super) entities: crate::chicken_entities::Chickens,
     pub(super) ready: bool,
     follow_block_support: bool,
+    revenge_c4: c4_revenge::State,
     pub(super) use_buttons: HashMap<i32, (PlayerIdentity, bool)>,
     pub(super) spawn_round: Option<RoundGeneration>,
     blast_kills: HashMap<i32, PendingChickenBlastKill>,
+    blast_deaths: HashMap<(i32, u64), (i32, PlayerTask, i32)>,
+    ended: Option<(RoundGeneration, funrounds_core::ChickenConfig)>,
     pub(super) cleanup: Vec<i32>,
     pub(super) purchases: HashMap<i32, PlayerTask>,
 }
@@ -143,6 +150,10 @@ impl State {
             follow_block_support,
             ..Self::default()
         }
+    }
+
+    pub(super) fn set_c4_revenge_damage_hook(&mut self, ready: bool) {
+        self.revenge_c4.damage_hook_ready = ready;
     }
 
     pub(super) fn cancel_purchase(&mut self, slot: i32, actions: &mut Vec<EngineAction>) {
@@ -159,7 +170,10 @@ impl State {
     }
 
     pub(super) fn discard_map_state(&mut self) {
+        self.ended = None;
+        self.blast_deaths.clear();
         self.entities.discard_map_state();
+        self.revenge_c4.discard_map();
         self.cleanup.clear();
     }
 
@@ -176,10 +190,18 @@ impl State {
         actions.retain(|action| {
             !matches!(
                 action,
-                EngineAction::Chicken(Action::Spawn { .. } | Action::Blast { .. } | Action::Purchase { .. } | Action::Eat { .. })
+                EngineAction::Chicken(
+                    Action::Spawn { .. }
+                        | Action::SpawnRevengeC4 { .. }
+                        | Action::RevengeC4(_)
+                        | Action::ResolveDeath { .. }
+                        | Action::Purchase { .. }
+                        | Action::Eat { .. }
+                )
             )
         });
         self.spawn_round = None;
+        self.revenge_c4.clear_round();
     }
 
     pub(super) fn clear_pending_chicken_blast_for_life(&mut self, identity: PlayerIdentity) {
@@ -193,6 +215,7 @@ impl State {
     }
 
     pub(super) fn expire_chicken_blast_kills(&mut self, tick: i32, round: RoundGeneration, players: &funrounds_core::PlayerTracker) {
+        self.blast_deaths.retain(|_, (hit_tick, _, _)| *hit_tick == tick);
         self.blast_kills.retain(|slot, pending| {
             pending.tick == tick
                 && pending.round == round
@@ -202,15 +225,57 @@ impl State {
     }
 
     pub(super) fn cleanup_complete(&self, round_transition: bool) -> bool {
-        (self.entities.is_empty() || (round_transition && self.entities.has_only_active_chickens())) && self.cleanup.is_empty()
+        (self.entities.is_empty() || (round_transition && (self.ended.is_some() || self.entities.has_only_active_chickens())))
+            && self.cleanup.is_empty()
+            && self.revenge_c4.is_clean()
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Harm {
+    task: PlayerTask,
+    source: i32,
+    fatal: bool,
+}
+
+thread_local! {
+    static ACTIVE_HARM: std::cell::Cell<Option<Harm>> = const { std::cell::Cell::new(None) };
+}
+
+struct HarmGuard(Option<Harm>);
+
+impl Drop for HarmGuard {
+    fn drop(&mut self) {
+        ACTIVE_HARM.set(self.0.take());
+    }
+}
+
+pub(crate) fn settle_harm(task: PlayerTask, source: i32, action: impl FnOnce()) {
+    let _scope = HarmGuard(ACTIVE_HARM.replace(Some(Harm { task, source, fatal: false })));
+    action();
+    if ACTIVE_HARM.get().is_some_and(|harm| !harm.fatal)
+        && let Some(runtime) = crate::RUNTIME.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).as_mut()
+    {
+        runtime.record_surviving_chicken_harm(task);
+    }
+}
+
+fn mark_fatal_harm(task: PlayerTask, source: i32) {
+    if let Some(harm) = ACTIVE_HARM.get()
+        && harm.task == task
+        && harm.source == source
+    {
+        ACTIVE_HARM.set(Some(Harm { fatal: true, ..harm }));
     }
 }
 
 impl Runtime {
     pub(crate) fn chicken_use_configured(&self) -> bool {
-        self.controller
-            .config()
-            .is_some_and(|config| config.chicken.is_some_and(|chicken| chicken.eating.enabled))
+        self.controller.config().is_some_and(|config| {
+            config
+                .chicken
+                .is_some_and(|chicken| chicken.eating.enabled || chicken.revenge.c4.is_some())
+        })
     }
 
     pub(crate) fn chicken_follow_block_supported(&self) -> bool {
@@ -240,6 +305,10 @@ impl Runtime {
             use_button_rising_edge(&mut self.ordinary_chickens.use_buttons, identity, false);
             return;
         }
+        let Some(task) = self.combat_task(player) else { return };
+        if self.observe_c4_revenge_use(task, player, target_handle) {
+            return;
+        }
         self.discover_ordinary_chicken(target_handle);
         if !self.use_target_hook_ready
             || !self.ordinary_chickens.ready
@@ -256,10 +325,9 @@ impl Runtime {
             return;
         };
         let Some(mode) = self.controller.current_mode() else { return };
-        if !config.eating.enabled_for_mode(mode.chicken_eating) {
+        if !mode.allows_chicken_eating(config.eating) {
             return;
         }
-        let Some(task) = self.combat_task(player) else { return };
         let current_health = s2sdk::GetClientHealth(player.slot);
         let Some(base_health) = self.chickens.base_health(task).ok() else {
             return;
@@ -276,7 +344,11 @@ impl Runtime {
             return;
         }
         let now = f64::from(s2sdk::GetGameTime());
-        let outcome = match self.chickens.consume(task, current_health, base_health, now, config, &mut self.rng) {
+        let grudge = self.chickens.grudge(identity, &self.players);
+        let outcome = match self
+            .chickens
+            .consume(task, (current_health, base_health), now, config, grudge, &mut self.rng)
+        {
             Ok(outcome) => outcome,
             Err(_) => {
                 self.ordinary_chickens.entities.release_consumed(target_handle, task.round);
@@ -296,6 +368,78 @@ impl Runtime {
     pub(crate) fn finish_chicken_use(&mut self, round: RoundGeneration, chicken: i32) {
         self.ordinary_chickens.entities.remove_chicken(chicken, round);
         self.public_properties.restore_model_scale(chicken);
+    }
+
+    pub(crate) fn record_surviving_chicken_harm(&mut self, task: PlayerTask) {
+        if !self
+            .controller
+            .config()
+            .and_then(|config| config.chicken)
+            .is_some_and(|config| config.revenge.enabled)
+        {
+            return;
+        }
+        self.chickens.record_chicken_harm(task.player, &self.players);
+        if self.diagnostics() && self.players.validates_connection(task.player) {
+            crate::logging::emit!(
+                Debug,
+                "chicken",
+                "chicken grudge actor={} harm_survived={}",
+                task.player.slot,
+                self.chickens.grudge(task.player, &self.players)
+            );
+        }
+    }
+
+    pub(super) fn observe_chicken_death(&mut self, victim: i32, attacker: i32) {
+        let internal = crate::damage::take_chicken_death(victim, attacker);
+        let blast = crate::damage::current_damage_frame_token()
+            .and_then(|frame| self.ordinary_chickens.blast_deaths.remove(&(victim, frame)))
+            .map(|(_, task, source)| (task, source));
+        let Some((task, source)) = internal.map(|damage| (damage.task, damage.source)).or(blast) else {
+            return;
+        };
+        if self.players.identity(victim) != Some(task.player)
+            || !LivePlayer::resolve_present(victim).is_some_and(|live| {
+                live.pawn_handle as u32 == task.player.pawn_handle && self.controllers.get(&victim) == Some(&live.controller_handle)
+            })
+        {
+            return;
+        }
+        mark_fatal_harm(task, source);
+        let before = self.chickens.grudge(task.player, &self.players);
+        self.chickens.forgive_revenge(task.player, &self.players);
+        if self.diagnostics() {
+            let after = self.chickens.grudge(task.player, &self.players);
+            crate::logging::emit!(Debug, "chicken", "chicken grudge victim={victim} source={source} death={before}->{after}");
+        }
+        if internal.is_some_and(|damage| damage.kind == crate::damage::ChickenDamageKind::Eating) {
+            crate::sounds::tactical("funrounds.tactical.chicken_eat_fatal", task.player.pawn_handle as i32, 0.0);
+            self.broadcast("chicken.announce.overeating", &[("player", &game::player_name(victim))]);
+        }
+    }
+
+    pub(crate) fn observe_chicken_blast_frame(&mut self, damage: &crate::damage::Damage, victim: LivePlayer) {
+        let Some((round, _)) = self.chicken_blast_context() else { return };
+        let Some(source) = self
+            .ordinary_chickens
+            .entities
+            .explosion_source(&[damage.inflictor, damage.attacker], round)
+        else {
+            return;
+        };
+        let Some(player) = self
+            .players
+            .identity(victim.slot)
+            .filter(|identity| identity.pawn_handle == victim.pawn_handle as u32)
+        else {
+            return;
+        };
+        if let Some(frame) = crate::damage::current_damage_frame_token().filter(|frame| *frame != 0) {
+            self.ordinary_chickens
+                .blast_deaths
+                .insert((victim.slot, frame), (s2sdk::GetGameTickCount(), PlayerTask { round, player }, source));
+        }
     }
 
     pub(super) fn release_chicken_use_buttons(&mut self) {
@@ -327,7 +471,10 @@ impl Runtime {
     }
 
     pub fn take_chicken_cleanup(&mut self) -> Vec<i32> {
-        std::mem::take(&mut self.ordinary_chickens.cleanup)
+        let mut handles = self.ordinary_chickens.revenge_c4.take_cleanup();
+        handles.append(&mut self.ordinary_chickens.cleanup);
+        handles.append(&mut self.leave_chicken.take_retired());
+        handles
     }
 
     pub fn finish_chicken_purchase(&mut self, task: PlayerTask) {
@@ -335,9 +482,9 @@ impl Runtime {
     }
 
     pub(crate) fn chicken_risk_finish_current(&self, task: PlayerTask, player: LivePlayer) -> bool {
-        // round_end advances the round generation and removes the chicken. The
-        // synchronous risk-blast continuation retains only this exact live eater.
-        self.classic_enabled()
+        // The blast may synchronously end the round, but prestart invalidates it.
+        self.controller.enabled()
+            && self.chicken_blast_context().is_some_and(|(round, _)| task.round == round)
             && self.players.identity(player.slot) == Some(task.player)
             && self.controllers.get(&player.slot) == Some(&player.controller_handle)
             && LivePlayer::resolve(player.slot) == Some(player)
@@ -356,16 +503,15 @@ impl Runtime {
     }
 
     pub(super) fn cleanup_ordinary_chickens(&mut self) {
+        self.ordinary_chickens.ended = None;
+        self.ordinary_chickens.blast_deaths.clear();
         self.clear_chicken_round_work();
         let registered = self.ordinary_chickens.entities.registered_handles();
         let chickens = self.ordinary_chickens.entities.clear();
-        for handle in &registered {
-            self.public_properties.restore_model_scale(*handle);
+        for handle in registered {
+            self.public_properties.restore_model_scale(handle);
         }
         self.ordinary_chickens.cleanup.extend(chickens);
-        if self.public_properties.has_pending_restores() {
-            self.effects_ready = false;
-        }
         crate::CHICKEN_DAMAGE_ACTIVE.store(false, std::sync::atomic::Ordering::Release);
     }
 
@@ -375,6 +521,8 @@ impl Runtime {
     }
 
     pub(super) fn advance_chicken_round(&mut self, round: RoundGeneration) {
+        self.ordinary_chickens.ended = None;
+        self.ordinary_chickens.blast_deaths.clear();
         self.advance_chicken_round_if_alive(round, |handle| {
             if !s2sdk::IsValidEntHandle(handle) || s2sdk::GetEntityClassname(handle).as_str() != "chicken" {
                 return false;
@@ -399,7 +547,12 @@ impl Runtime {
         );
     }
 
+    #[cfg(test)]
     pub fn track_chicken(&mut self, round: RoundGeneration, handle: i32) -> bool {
+        self.track_chicken_with_scale(round, handle, funrounds_core::WorldScalePolicy::Legacy)
+    }
+
+    fn track_chicken_with_scale(&mut self, round: RoundGeneration, handle: i32, scale: funrounds_core::WorldScalePolicy) -> bool {
         if !self.ordinary_chickens.ready
             || !self.ordinary_chickens_enabled()
             || self.controller.generation() != round
@@ -408,9 +561,30 @@ impl Runtime {
         {
             return false;
         }
-        self.public_properties.randomize_model_scale(handle, &mut self.rng);
+        self.public_properties
+            .scale_model(handle, super::public_properties::ScaleKind::OrdinaryChicken, scale, &mut self.rng);
         crate::CHICKEN_DAMAGE_ACTIVE.store(true, std::sync::atomic::Ordering::Release);
         true
+    }
+
+    pub(crate) fn sample_chicken_scale(&mut self) -> f32 {
+        sample_scale(&mut self.rng)
+    }
+
+    pub(crate) fn track_placed_chicken(&mut self, round: RoundGeneration, handle: i32, origin: plugify::Vec3, scale: f32) -> bool {
+        if !self.track_chicken_with_scale(round, handle, funrounds_core::WorldScalePolicy::Range { min: scale, max: scale }) {
+            return false;
+        }
+        let scale = super::public_properties::State::entity_model_scale(handle).unwrap_or(1.0);
+        if placement::clear(origin, scale, handle) {
+            return true;
+        }
+        self.finish_chicken_use(round, handle);
+        false
+    }
+
+    pub(crate) fn chicken_retaliation_current(&self, task: PlayerTask, player: LivePlayer, chicken: i32) -> bool {
+        self.combat_task(player) == Some(task) && self.chicken_blast_current(task.round, chicken)
     }
 
     fn discover_ordinary_chickens(&mut self) {
@@ -426,7 +600,10 @@ impl Runtime {
                 break;
             }
             if handle == previous || !s2sdk::IsValidEntHandle(handle) {
-                self.handle_fault(Fault::global("chicken enumeration returned a repeated or invalid handle"));
+                self.record_fault(Fault::operation(
+                    "ordinary_chicken.enumeration",
+                    format!("handle={handle} previous={previous}: repeated or invalid chicken handle"),
+                ));
                 break;
             }
             self.discover_ordinary_chicken(handle);
@@ -439,22 +616,52 @@ impl Runtime {
             || !self.ordinary_chickens_enabled()
             || !matches!(self.controller.phase(), Phase::Preparing | Phase::Running | Phase::Warmup)
             || self.bombs.is_carrier_chicken(handle)
+            || self.chicken_revenge_protects(handle)
             || !s2sdk::IsValidEntHandle(handle)
             || s2sdk::GetEntityClassname(handle).as_str() != "chicken"
         {
             return;
         }
         if self.ordinary_chickens.entities.discover(handle, self.controller.generation()) {
-            self.public_properties.randomize_model_scale(handle, &mut self.rng);
+            self.public_properties.scale_model(
+                handle,
+                super::public_properties::ScaleKind::OrdinaryChicken,
+                funrounds_core::WorldScalePolicy::Legacy,
+                &mut self.rng,
+            );
             crate::CHICKEN_DAMAGE_ACTIVE.store(true, std::sync::atomic::Ordering::Release);
         }
     }
 
+    pub(super) fn chicken_blast_context(&self) -> Option<(RoundGeneration, funrounds_core::ChickenConfig)> {
+        if !self.ordinary_chickens.ready || !self.controller.enabled() {
+            return None;
+        }
+        if self.controller.phase() == Phase::Idle {
+            return self.ordinary_chickens.ended;
+        }
+        if !self.ordinary_chickens_enabled() {
+            return None;
+        }
+        self.controller.config()?.chicken.map(|config| (self.controller.generation(), config))
+    }
+
+    pub(super) fn retain_ended_chickens(&mut self, context: Option<(RoundGeneration, funrounds_core::ChickenConfig)>) {
+        self.ordinary_chickens.ended = context;
+    }
+
+    pub(super) fn has_ended_chickens(&self) -> bool {
+        self.ordinary_chickens.ended.is_some()
+    }
+
+    pub(super) fn close_ended_chickens(&mut self) {
+        if self.ordinary_chickens.ended.is_some() {
+            self.advance_chicken_round(self.controller.generation());
+        }
+    }
+
     pub fn track_chicken_explosion(&mut self, round: RoundGeneration, handle: i32, source: i32) -> bool {
-        self.ordinary_chickens_enabled()
-            && self.controller.generation() == round
-            && matches!(self.controller.phase(), Phase::Preparing | Phase::Running | Phase::Warmup)
-            && self.ordinary_chickens.entities.track_explosion(handle, round, source)
+        self.chicken_blast_current(round, source) && self.ordinary_chickens.entities.track_explosion(handle, round, source)
     }
 
     pub fn finish_chicken_explosion(&mut self, round: RoundGeneration, handle: i32) {
@@ -462,10 +669,12 @@ impl Runtime {
     }
 
     pub fn chicken_blast_damage(&self, damage: &crate::damage::Damage) -> bool {
-        let round = self.controller.generation();
-        [damage.inflictor, damage.attacker]
-            .into_iter()
-            .any(|handle| self.ordinary_chickens.entities.is_chicken_explosion(handle, round))
+        self.chicken_blast_context().is_some_and(|(round, _)| {
+            self.ordinary_chickens
+                .entities
+                .explosion_source(&[damage.inflictor, damage.attacker], round)
+                .is_some()
+        })
     }
 
     pub(crate) fn observe_chicken_blast_player_damage(&mut self, damage: &crate::damage::Damage, players: &game::DamagePlayers) {
@@ -481,7 +690,7 @@ impl Runtime {
         let round = self.controller.generation();
         if !self.classic_round()
             || !active_combat_phase(self.controller.phase())
-            || !self.controller.current_mode().is_some_and(|mode| mode.kill_loadout)
+            || !self.controller.current_mode().is_some_and(|mode| mode.kill_loadout.is_some())
             || !self.chicken_blast_damage(damage)
         {
             self.ordinary_chickens.blast_kills.remove(&victim.slot);
@@ -529,19 +738,39 @@ impl Runtime {
         }
     }
 
+    pub(super) fn chicken_revenge_protects(&self, handle: i32) -> bool {
+        self.ordinary_chickens.revenge_c4.protects(handle)
+    }
+
     pub fn chicken_damage_blocked(&mut self, damage: crate::chicken_entities::EntityDamageSource) -> bool {
+        if self.chicken_revenge_protects(damage.victim) {
+            return true;
+        }
         self.discover_ordinary_chicken(damage.victim);
-        let round = self.controller.generation();
-        let Some(config) = self.controller.config().and_then(|config| config.chicken) else {
+        let Some((round, config)) = self.chicken_blast_context() else {
             return false;
         };
         let blocked = self.ordinary_chickens.entities.damage_blocked(damage, round, config.damage_chain);
         if !blocked {
             let players = &self.players;
             let controllers = &self.controllers;
-            self.ordinary_chickens
-                .entities
-                .record_lethal_attacker(damage, round, || capture_chicken_damage_weapon_source(damage, players, controllers));
+            self.ordinary_chickens.entities.record_lethal_attacker(
+                damage,
+                round,
+                || {
+                    if config.revenge.enabled {
+                        LivePlayer::resolve_pawn_owner(damage.attacker).and_then(|live| {
+                            (controllers.get(&live.slot) == Some(&live.controller_handle))
+                                .then(|| players.identity(live.slot))
+                                .flatten()
+                                .filter(|identity| identity.pawn_handle as i32 == damage.attacker)
+                        })
+                    } else {
+                        None
+                    }
+                },
+                || capture_chicken_damage_weapon_source(damage, players, controllers),
+            );
         }
         blocked
     }
@@ -557,90 +786,123 @@ impl Runtime {
             self.cleanup_ordinary_chickens();
             return;
         }
-        if self.ordinary_chickens.spawn_round == Some(self.controller.generation()) {
+        let round = self.controller.generation();
+        let ordinary_needed = self.ordinary_chickens.spawn_round != Some(round);
+        self.refresh_c4_revenge_support();
+        let revenge = self
+            .c4_revenge_settings()
+            .filter(|_| self.ordinary_chickens.revenge_c4.planned != Some(round));
+        if !ordinary_needed && revenge.is_none() {
             return;
         }
         let Some(config) = self.controller.config().and_then(|config| config.chicken) else {
             return;
         };
         let mut effective_players = 0_u32;
-        let mut positions = Vec::new();
+        let mut players = Vec::new();
         for slot in 0..s2sdk::GetMaxClients() {
             if !s2sdk::IsClientInGame(slot) || !matches!(s2sdk::GetClientTeam(slot) as i32, 2 | 3) {
                 continue;
             }
-            effective_players = effective_players.saturating_add(1);
+            effective_players += 1;
             if let Some(player) = LivePlayer::resolve(slot) {
-                let origin = s2sdk::GetEntityAbsOrigin(player.pawn_handle);
-                if origin.x.is_finite() && origin.y.is_finite() && origin.z.is_finite() {
-                    positions.push(origin);
-                }
+                players.push((player.pawn_handle, s2sdk::GetEntityAbsOrigin(player.pawn_handle)));
             }
         }
-        if positions.is_empty() {
+        if players.is_empty() {
             return;
         }
-        let round = self.controller.generation();
-        self.discover_ordinary_chickens();
-        let count = config.spawn.target_count(effective_players);
-        let population = self.ordinary_chickens.entities.active_handles(round).len();
-        let owned = self.ordinary_chickens.entities.owned_handles(round);
-        let maximum = config.spawn.maximum_population(count);
-        if population as u64 > u64::from(maximum) {
-            let excess = ((population as u64 - u64::from(maximum)) as usize).min(owned.len());
-            for handle in owned.into_iter().take(excess) {
-                if self.ordinary_chickens.entities.remove_chicken(handle, round) {
-                    self.public_properties.restore_model_scale(handle);
-                    self.ordinary_chickens.cleanup.push(handle);
+        if self.c4_revenge_population_pending(round) {
+            return;
+        }
+        let ordinary_count = if ordinary_needed {
+            self.discover_ordinary_chickens();
+            let count = config.spawn.target_count(effective_players);
+            let population = self.ordinary_chickens.entities.active_handles(round).len();
+            let maximum = config.spawn.maximum_population(count);
+            if population as u64 > u64::from(maximum) {
+                let owned = self.ordinary_chickens.entities.owned_handles(round);
+                let excess = ((population as u64 - u64::from(maximum)) as usize).min(owned.len());
+                for handle in owned.into_iter().take(excess) {
+                    if self.ordinary_chickens.entities.remove_chicken(handle, round) {
+                        self.public_properties.restore_model_scale(handle);
+                        self.ordinary_chickens.cleanup.push(handle);
+                    }
                 }
+                crate::CHICKEN_DAMAGE_ACTIVE.store(
+                    self.ordinary_chickens.ready && self.controller.enabled() && self.ordinary_chickens_enabled(),
+                    std::sync::atomic::Ordering::Release,
+                );
+                crate::logging::emit!(
+                    Debug,
+                    "chicken",
+                    "chicken population trim round={round:?} maximum={maximum} removed={excess}"
+                );
+                0
+            } else if population >= config.spawn.refill_threshold(count) as usize {
+                0
+            } else {
+                count as usize
             }
+        } else {
+            0
+        };
+
+        let revenge_count = revenge.map_or(0, |settings| usize::from(settings.max_alive));
+        let requested = ordinary_count + revenge_count;
+        let mut planned_ordinary = 0;
+        let mut planned_revenge = 0;
+        if requested != 0 {
+            let occupied = self
+                .ordinary_chickens
+                .entities
+                .active_handles(round)
+                .into_iter()
+                .filter_map(|handle| {
+                    let origin = crate::chicken_entities::position(handle)?;
+                    let scale = super::public_properties::State::entity_model_scale(handle).unwrap_or(1.0);
+                    Some((origin, scale))
+                })
+                .collect::<Vec<_>>();
+            for (kind, origin) in placement::plan(ordinary_count, revenge_count, &players, &occupied, sample_scale, &mut self.rng) {
+                let action = match kind {
+                    placement::Kind::Ordinary(scale) => {
+                        planned_ordinary += 1;
+                        Action::Spawn { round, origin, scale }
+                    }
+                    placement::Kind::Revenge => {
+                        planned_revenge += 1;
+                        Action::SpawnRevengeC4 { round, origin }
+                    }
+                };
+                self.engine_actions.push(EngineAction::Chicken(action));
+            }
+        }
+        if ordinary_needed {
             self.ordinary_chickens.spawn_round = Some(round);
-            crate::CHICKEN_DAMAGE_ACTIVE.store(
-                self.ordinary_chickens.ready && self.controller.enabled() && self.ordinary_chickens_enabled(),
-                std::sync::atomic::Ordering::Release,
+        }
+        if revenge.is_some() {
+            self.ordinary_chickens.revenge_c4.planned = Some(round);
+        }
+        if requested != 0 {
+            crate::logging::emit!(
+                Debug,
+                "chicken",
+                "chicken spawn plan round={round:?} ordinary={planned_ordinary} revenge={planned_revenge} requested={requested} effective_players={effective_players}"
             );
-            log(&format!("chicken population trim round={round:?} maximum={maximum} removed={excess}"));
-            return;
         }
-        let refill_threshold = config.spawn.refill_threshold(count);
-        if population >= refill_threshold as usize {
-            self.ordinary_chickens.spawn_round = Some(round);
-            return;
-        }
-        for index in 0..count {
-            let player_origin = positions[index as usize % positions.len()];
-            let turn = index as f32 * 2.399_963_1;
-            let ring = (index as usize / positions.len()) as f32;
-            let distance = 64.0 + ring * 24.0;
-            self.engine_actions.push(EngineAction::Chicken(Action::Spawn {
-                round,
-                origin: plugify::Vec3 {
-                    x: player_origin.x + turn.cos() * distance,
-                    y: player_origin.y + turn.sin() * distance,
-                    z: player_origin.z + 4.0,
-                },
-            }));
-        }
-        self.ordinary_chickens.spawn_round = Some(round);
-        log(&format!(
-            "chicken spawn plan round={round:?} count={count} effective_players={effective_players}"
-        ));
     }
 
     pub(super) fn poll_chickens(&mut self) -> Vec<EngineAction> {
-        if !self.ordinary_chickens.ready || !matches!(self.controller.phase(), Phase::Preparing | Phase::Running | Phase::Warmup) {
-            return Vec::new();
-        }
-        if !self.ordinary_chickens_enabled() {
-            self.cleanup_ordinary_chickens();
-            return Vec::new();
-        }
-        self.discover_ordinary_chickens();
-        let round = self.controller.generation();
-        let Some(config) = self.controller.config().and_then(|config| config.chicken) else {
+        let Some((round, config)) = self.chicken_blast_context() else {
             return Vec::new();
         };
+        let live_round = round == self.controller.generation();
         let mut actions = Vec::new();
+        if live_round {
+            self.discover_ordinary_chickens();
+            self.poll_c4_revenge(&mut actions);
+        }
         for handle in self.ordinary_chickens.entities.active_handles(round) {
             let Some((health, life_state)) = crate::chicken_entities::health(handle) else {
                 // Removal without a readable dead state is not a kill and must not blast.
@@ -648,18 +910,31 @@ impl Runtime {
                 self.public_properties.restore_model_scale(handle);
                 continue;
             };
+            if (health > 0 && life_state != 2) || !self.ordinary_chickens.entities.mark_dead(handle, round) {
+                continue;
+            }
             let attacker = self.ordinary_chickens.entities.killer(handle, round);
-            if (health <= 0 || life_state == 2)
-                && let Some(origin) = crate::chicken_entities::position(handle)
-                && self.ordinary_chickens.entities.mark_dead(handle, round)
-                && let Some(config) = self.ordinary_chickens.entities.take_blast_config(handle, round, config.kill_blast)
+            if let Some(player) = attacker.and_then(LivePlayer::resolve_pawn_owner)
+                && self.combat_task(player).is_some()
             {
-                actions.push(EngineAction::Chicken(Action::Blast {
+                self.say(player.slot, "chicken.killed", &[]);
+            }
+            let strike = (live_round && config.revenge.enabled)
+                .then(|| self.ordinary_chickens.entities.lethal_strike(handle, round))
+                .flatten();
+            let blast = crate::chicken_entities::position(handle).and_then(|origin| {
+                self.ordinary_chickens
+                    .entities
+                    .take_blast_config(handle, round, config.kill_blast)
+                    .map(|config| (origin, config))
+            });
+            if strike.is_some() || blast.is_some() {
+                actions.push(EngineAction::Chicken(Action::ResolveDeath {
                     round,
                     chicken: handle,
                     attacker,
-                    origin,
-                    config,
+                    blast,
+                    strike,
                 }));
             }
         }
@@ -668,6 +943,9 @@ impl Runtime {
     }
 
     pub(super) fn request_chicken(&mut self, slot: i32) -> Result<String, String> {
+        let Some(player) = LivePlayer::resolve(slot) else {
+            return Ok(String::new());
+        };
         if !self.ordinary_chickens.ready
             || !self.classic_enabled()
             || !active_combat_phase(self.controller.phase())
@@ -675,13 +953,12 @@ impl Runtime {
         {
             return Err(self.text(slot, "chicken.unavailable", &[]));
         }
-        let player = LivePlayer::resolve(slot).ok_or(self.text(slot, "player.alive_required", &[]))?;
         if !matches!(s2sdk::GetClientTeam(slot) as i32, 2 | 3) {
             return Err(self.text(slot, "chicken.team_required", &[]));
         }
         let task = self.combat_task(player).ok_or(self.text(slot, "player.life_pending", &[]))?;
         if self.ordinary_chickens.purchases.contains_key(&slot) {
-            return Err(self.text(slot, "chicken.pending", &[]));
+            return Ok(String::new());
         }
         let config = self.controller.config().ok_or(self.text(slot, "config.unavailable", &[]))?;
         let price = config.prices.chicken_cash;
@@ -700,7 +977,7 @@ impl Runtime {
                 z: player_origin.z + 4.0,
             },
         }));
-        Ok(self.text(slot, "chicken.request", &[("price", &price.to_string())]))
+        Ok(String::new())
     }
 
     pub(super) fn chicken_spawn_current(&self, round: RoundGeneration) -> bool {
@@ -710,8 +987,8 @@ impl Runtime {
             && matches!(self.controller.phase(), Phase::Preparing | Phase::Running | Phase::Warmup)
     }
 
-    pub(super) fn chicken_blast_current(&self, round: RoundGeneration, chicken: i32) -> bool {
-        self.chicken_spawn_current(round) && self.ordinary_chickens.entities.contains(chicken, round)
+    pub(crate) fn chicken_blast_current(&self, round: RoundGeneration, chicken: i32) -> bool {
+        self.chicken_blast_context().is_some_and(|(active, _)| active == round) && self.ordinary_chickens.entities.contains(chicken, round)
     }
 
     pub(super) fn chicken_purchase_current(&self, task: PlayerTask, player: LivePlayer) -> bool {
@@ -735,7 +1012,7 @@ impl Runtime {
                 self.controller
                     .config()
                     .and_then(|config| config.chicken)
-                    .is_some_and(|config| config.eating.enabled_for_mode(mode.chicken_eating))
+                    .is_some_and(|config| mode.allows_chicken_eating(config.eating))
             })
             && self.players.validates(task, self.controller.generation(), player.pawn_handle as u32)
             && LivePlayer::resolve(player.slot) == Some(player)
@@ -744,17 +1021,30 @@ impl Runtime {
     }
 }
 
+fn sample_scale(rng: &mut rand::rngs::StdRng) -> f32 {
+    if super::public_properties::State::model_scale_imports_available() {
+        return funrounds_core::WorldScalePolicy::Legacy.sample(rng).expect("legacy has a size");
+    }
+    1.0
+}
+
 pub enum Action {
-    Spawn {
+    SpawnRevengeC4 {
         round: RoundGeneration,
         origin: plugify::Vec3,
     },
-    Blast {
+    RevengeC4(c4_revenge::Hit),
+    Spawn {
+        round: RoundGeneration,
+        origin: plugify::Vec3,
+        scale: f32,
+    },
+    ResolveDeath {
         round: RoundGeneration,
         chicken: i32,
         attacker: Option<i32>,
-        origin: plugify::Vec3,
-        config: funrounds_core::ChickenBlastConfig,
+        blast: Option<(plugify::Vec3, funrounds_core::ChickenBlastConfig)>,
+        strike: Option<crate::chicken_entities::LethalStrike>,
     },
     Remove(i32),
     Purchase {
@@ -775,7 +1065,8 @@ impl Action {
     pub(super) fn involves(&self, slots: &[i32]) -> bool {
         match self {
             Self::Purchase { task, .. } | Self::Eat { task, .. } => slots.contains(&task.player.slot),
-            Self::Spawn { .. } | Self::Blast { .. } | Self::Remove(_) => false,
+            Self::RevengeC4(hit) => slots.contains(&hit.task.player.slot),
+            Self::SpawnRevengeC4 { .. } | Self::Spawn { .. } | Self::ResolveDeath { .. } | Self::Remove(_) => false,
         }
     }
 }
@@ -783,8 +1074,10 @@ impl Action {
 impl Runtime {
     pub(super) fn chickens_action_current(&self, action: &Action) -> bool {
         match action {
+            Action::SpawnRevengeC4 { round, .. } => self.c4_revenge_spawn_current(*round),
+            Action::RevengeC4(hit) => self.c4_revenge_hit_current(*hit),
             Action::Spawn { round, .. } => self.chicken_spawn_current(*round),
-            Action::Blast { round, chicken, .. } => self.chicken_blast_current(*round, *chicken),
+            Action::ResolveDeath { round, chicken, .. } => self.chicken_blast_current(*round, *chicken),
             Action::Remove(_) => true,
             Action::Purchase { task, player, .. } => self.chicken_purchase_current(*task, *player),
             Action::Eat { task, player, chicken, .. } => self.chicken_eat_current(*task, *player, *chicken),
@@ -794,14 +1087,56 @@ impl Runtime {
 
 pub(crate) fn execute(action: Action) {
     match action {
-        Action::Spawn { round, origin } => process_chicken_spawn(round, origin),
-        Action::Blast {
+        Action::SpawnRevengeC4 { round, origin } => c4_revenge::spawn(round, origin),
+        Action::RevengeC4(hit) => c4_revenge::hit(hit),
+        Action::Spawn { round, origin, scale } => process_chicken_spawn(round, origin, scale),
+        Action::ResolveDeath {
             round,
             chicken,
             attacker,
-            origin,
-            config,
-        } => process_chicken_blast(round, chicken, attacker, origin, config),
+            blast,
+            strike,
+        } => {
+            let explode = || {
+                if let Some((origin, config)) = blast {
+                    process_chicken_blast(round, chicken, attacker, origin, config, true);
+                }
+            };
+            let strike = strike.filter(|_| {
+                crate::engine_action_current(&EngineAction::Chicken(Action::ResolveDeath {
+                    round,
+                    chicken,
+                    attacker,
+                    blast,
+                    strike,
+                }))
+            });
+            let Some(strike) = strike else {
+                explode();
+                return;
+            };
+            let task = PlayerTask {
+                round,
+                player: strike.attacker,
+            };
+            let retaliates = crate::RUNTIME
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .as_mut()
+                .is_some_and(|runtime| {
+                    let Some((_, config)) = runtime.chicken_blast_context() else {
+                        return false;
+                    };
+                    let grudge = runtime.chickens.grudge(task.player, &runtime.players);
+                    config.revenge.kill_retaliates(grudge, runtime.rng.random_range(0..100))
+                });
+            settle_harm(task, chicken, || {
+                explode();
+                if retaliates && let Some(player) = LivePlayer::resolve(task.player.slot) {
+                    crate::process_chicken_retaliation(task, player, chicken, strike.damage);
+                }
+            });
+        }
         Action::Remove(handle) => crate::chicken_entities::remove(handle),
         Action::Eat {
             task,
@@ -810,5 +1145,158 @@ pub(crate) fn execute(action: Action) {
             outcome,
         } => process_chicken_eat(task, player, chicken, outcome),
         Action::Purchase { task, player, price, origin } => process_chicken_purchase(task, player, price, origin),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chicken_use_is_one_interaction_per_e_press_and_resets_for_new_lives() {
+        use funrounds_core::PlayerTracker;
+
+        let mut players = PlayerTracker::default();
+        players.connect(2);
+        let first = players.connection_identity(2).unwrap();
+        let mut states = HashMap::new();
+        assert!(super::use_button_rising_edge(&mut states, first, true));
+        assert!(!super::use_button_rising_edge(&mut states, first, true));
+        assert!(!super::use_button_rising_edge(&mut states, first, false));
+        assert!(super::use_button_rising_edge(&mut states, first, true));
+
+        let next = players.spawn(2, 10, 0x2001).unwrap();
+        assert_ne!(next, first);
+        assert!(super::use_button_rising_edge(&mut states, next, true));
+        assert!(!super::use_button_rising_edge(&mut states, next, true));
+    }
+
+    #[test]
+    fn chicken_purchase_cancellation_removes_only_the_matching_players_pending_action() {
+        use super::EngineAction;
+        use funrounds_core::{Capabilities, PlayerTask, PlayerTracker, RoundController};
+
+        let round = RoundController::new(None, Capabilities::default()).unwrap().generation();
+        let mut players = PlayerTracker::default();
+        players.connect(1);
+        players.connect(2);
+        let first = PlayerTask {
+            round,
+            player: players.spawn(1, 10, 101).unwrap(),
+        };
+        let second = PlayerTask {
+            round,
+            player: players.spawn(2, 20, 202).unwrap(),
+        };
+        let mut state = State {
+            purchases: HashMap::from([(1, first), (2, second)]),
+            ..State::default()
+        };
+        let live_player = |slot, controller_handle, pawn_handle| LivePlayer {
+            slot,
+            controller_handle,
+            pawn_handle,
+        };
+        let mut actions = vec![
+            EngineAction::Chicken(Action::Purchase {
+                task: first,
+                player: live_player(1, 11, 101),
+                price: 1,
+                origin: plugify::Vec3 { x: 1.0, y: 0.0, z: 0.0 },
+            }),
+            EngineAction::Chicken(Action::Purchase {
+                task: second,
+                player: live_player(2, 22, 202),
+                price: 1,
+                origin: plugify::Vec3 { x: 2.0, y: 0.0, z: 0.0 },
+            }),
+        ];
+
+        state.cancel_purchase(1, &mut actions);
+
+        assert!(!state.purchases.contains_key(&1));
+        assert_eq!(state.purchases.get(&2), Some(&second));
+        assert_eq!(actions.len(), 1);
+        assert!(matches!(&actions[0], EngineAction::Chicken(Action::Purchase { task, .. }) if *task == second));
+    }
+
+    #[test]
+    fn pending_chicken_blast_source_is_bound_to_round_lives_tick_and_damage_frame() {
+        let mut players = funrounds_core::PlayerTracker::default();
+        assert!(players.connect(2));
+        assert!(players.connect(3));
+        let attacker = players.spawn(2, 1, 0x8000_1100).unwrap();
+        let victim = players.spawn(3, 1, 0x8000_2200).unwrap();
+        let mut rounds = funrounds_core::RoundController::new(None, funrounds_core::Capabilities::default()).unwrap();
+        let initial_round = rounds.generation();
+        let mut rng = <rand::rngs::StdRng as rand::SeedableRng>::seed_from_u64(3);
+        assert!(rounds.start_round(rounds.round_key(1), false, &mut rng));
+        let round = rounds.generation();
+        let source = crate::chicken_entities::KillWeaponSource {
+            attacker,
+            handle: 0x8100_3300_u32 as i32,
+            classname: "weapon_sg556".into(),
+            item_definition: 39,
+        };
+        let pending = super::PendingChickenBlastKill {
+            round,
+            victim,
+            tick: 44,
+            damage_frame_token: Some(99),
+            source,
+        };
+        assert!(pending.matches(round, victim, attacker, 44, Some(99)));
+        assert!(!pending.matches(initial_round, victim, attacker, 44, Some(99)));
+        assert!(!pending.matches(round, victim, attacker, 45, Some(99)));
+        assert!(!pending.matches(round, victim, attacker, 44, Some(100)));
+
+        let new_victim = players.spawn(3, 2, victim.pawn_handle).unwrap();
+        assert_ne!(new_victim, victim);
+        assert!(!pending.matches(round, new_victim, attacker, 44, Some(99)));
+        let new_attacker = players.spawn(2, 2, attacker.pawn_handle).unwrap();
+        assert_ne!(new_attacker, attacker);
+        assert!(!pending.matches(round, victim, new_attacker, 44, Some(99)));
+    }
+
+    #[test]
+    fn chicken_weapon_source_requires_the_exact_current_owned_inventory_entity() {
+        let mut players = funrounds_core::PlayerTracker::default();
+        assert!(players.connect(2));
+        let attacker = players.spawn(2, 1, 0x8000_1100).unwrap();
+        let source = crate::chicken_entities::KillWeaponSource {
+            attacker,
+            handle: 0x8100_3300_u32 as i32,
+            classname: "weapon_m4a1".into(),
+            item_definition: 16,
+        };
+        let inventory = [source.handle, 0x8100_4400_u32 as i32];
+        assert!(super::chicken_weapon_source_readback_matches(
+            &source,
+            attacker.pawn_handle as i32,
+            &inventory,
+            "weapon_m4a1",
+            16,
+        ));
+        assert!(!super::chicken_weapon_source_readback_matches(
+            &source,
+            0x8000_9900_u32 as i32,
+            &inventory,
+            "weapon_m4a1",
+            16,
+        ));
+        assert!(!super::chicken_weapon_source_readback_matches(
+            &source,
+            attacker.pawn_handle as i32,
+            &[inventory[1]],
+            "weapon_m4a1",
+            16,
+        ));
+        assert!(!super::chicken_weapon_source_readback_matches(
+            &source,
+            attacker.pawn_handle as i32,
+            &inventory,
+            "weapon_sg556",
+            16,
+        ));
     }
 }

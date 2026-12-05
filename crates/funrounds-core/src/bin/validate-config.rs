@@ -2,40 +2,24 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 use funrounds_core::{Config, TextBundle, TextCatalog};
-use std::{env, fs, path::Path, process::ExitCode};
+use std::{env, path::Path, process::ExitCode};
 
 fn validate_file(path: &Path) -> Result<(), String> {
-    let source = fs::read_to_string(path).map_err(|error| format!("{}: {error}", path.display()))?;
-    Config::parse(&source).map(|_| ()).map_err(|error| format!("{}: {error}", path.display()))
+    Config::load(path).map(|_| ())
 }
 
 fn validate_bundle(config: &Config, directory: &Path, allow_fallback: bool) -> Result<(), String> {
-    let mut catalogs = Vec::new();
-    match fs::read_dir(directory) {
-        Ok(entries) => {
-            for entry in entries {
-                let path = entry.map_err(|error| format!("{}: {error}", directory.display()))?.path();
-                if path
-                    .extension()
-                    .and_then(|ext| ext.to_str())
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("toml"))
-                    && fs::metadata(&path).map_err(|error| format!("{}: {error}", path.display()))?.is_file()
-                {
-                    let language = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
-                    let source = fs::read_to_string(&path).map_err(|error| format!("{}: {error}", path.display()))?;
-                    let catalog = TextCatalog::parse_for_language(&source, &language).map_err(|error| format!("{}: {error}", path.display()))?;
-                    catalogs.push((language, catalog));
-                }
-            }
-        }
-        Err(error) if allow_fallback && error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(format!("{}: {error}", directory.display())),
-    }
-    catalogs.sort_by(|(a, _), (b, _)| a.cmp(b));
+    let catalogs = TextCatalog::paths(directory)?
+        .into_iter()
+        .map(|path| {
+            let language = path.file_stem().unwrap().to_str().unwrap().to_owned();
+            TextCatalog::load(&path, &language).map(|catalog| (language, catalog))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     let bundle = TextBundle::load(config.default_language.as_str(), catalogs)?;
     if !allow_fallback {
         bundle
-            .validate_complete_catalogs()
+            .validate_complete_catalogs(config)
             .map_err(|error| format!("{}: {error}", directory.display()))?;
     }
     bundle.validate_config(config)
@@ -63,14 +47,13 @@ fn run() -> Result<(), String> {
         return Err(usage);
     }
     let config_path = Path::new(&path);
-    let source = fs::read_to_string(config_path).map_err(|error| format!("{}: {error}", config_path.display()))?;
-    let config = Config::parse(&source).map_err(|error| format!("{}: {error}", config_path.display()))?;
+    let config = Config::load(config_path)?;
     validate_bundle(&config, Path::new(&directory), allow_fallback)
 }
 
 fn usage(program: &std::ffi::OsStr) -> String {
     format!(
-        "usage: {} <config.toml> [--i18n-dir <directory> [--allow-fallback]]",
+        "usage: {} <main.jsonc> [--i18n-dir <directory> [--allow-fallback]]",
         Path::new(program).display()
     )
 }
@@ -82,5 +65,145 @@ fn main() -> ExitCode {
             eprintln!("{error}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{validate_bundle, validate_file};
+    use funrounds_core::Config;
+    use std::{
+        fs,
+        path::Path,
+        time::{SystemTime, UNIX_EPOCH},
+    };
+
+    #[test]
+    fn validates_the_explicit_synthetic_configuration_path() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/configs/minimal.jsonc");
+        validate_file(&path).unwrap();
+    }
+
+    #[test]
+    fn rejects_malformed_file_contents() {
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let path = std::env::temp_dir().join(format!("funrounds-invalid-config-{nonce}.jsonc"));
+        fs::write(
+            &path,
+            r#"{
+    "modes": [
+        {
+            "id": 4,
+            "enabled": true
+        }
+    ]
+}"#,
+        )
+        .unwrap();
+        let result = validate_file(&path);
+        fs::remove_file(&path).unwrap();
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn strict_package_config_accepts_an_explicit_null_and_rejects_a_misspelled_rule() {
+        let directory = temp_dir("package-random-spawn");
+        let path = directory.join("funrounds.jsonc");
+        let source = r#"{
+            "defaults": {"rules": {"random_spawn": "all"}},
+            "modes": [{
+                "id": "host-spawn", "enabled": true, "name": "Host spawn", "description": "Fixture",
+                "rules": {"random_spawn": null}
+            }]
+        }"#;
+        fs::write(&path, source).unwrap();
+        validate_file(&path).unwrap();
+        fs::write(&path, source.replace(r#""random_spawn": null"#, r#""random_spwan": null"#)).unwrap();
+        let invalid = validate_file(&path).unwrap_err();
+        fs::remove_dir_all(directory).unwrap();
+        assert!(invalid.contains("random_spwan"), "{invalid}");
+    }
+
+    fn temp_dir(label: &str) -> std::path::PathBuf {
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let path = std::env::temp_dir().join(format!("funrounds-{label}-{nonce}"));
+        fs::create_dir(&path).unwrap();
+        path
+    }
+
+    fn keyed_config(name_key: &str) -> Config {
+        Config::parse(&format!(
+            r#"{{
+    "i18n": {{
+        "default_language": "zh-CN"
+    }},
+    "modes": [
+        {{
+            "id": "custom",
+            "enabled": true,
+            "name_key": "{name_key}",
+            "description_key": "mode.example.description"
+        }}
+    ]
+}}"#
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn fallback_accepts_partial_default_catalog_with_builtin_mode_keys() {
+        let directory = temp_dir("i18n-fallback-partial");
+        fs::write(directory.join("zh-CN.jsonc"), r#"{"messages": {"mode.example.name": "加速！"}}"#).unwrap();
+
+        validate_bundle(&keyed_config("mode.example.name"), &directory, true).unwrap();
+        assert!(validate_bundle(&keyed_config("mode.example.name"), &directory, false).is_err());
+
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn scans_all_catalogs_without_requiring_english() {
+        let directory = temp_dir("i18n-languages");
+        let config = keyed_config("mode.example.name");
+        fs::write(directory.join("zh-CN.jsonc"), include_str!("../../../../configs/i18n/zh-CN.jsonc")).unwrap();
+        fs::write(directory.join("README.txt"), "ignored").unwrap();
+        fs::create_dir(directory.join("backup.jsonc")).unwrap();
+        validate_bundle(&config, &directory, false).unwrap();
+        fs::write(directory.join("ja.jsonc"), r#"{"messages": {"mode.example.name": "加速"}}"#).unwrap();
+        validate_bundle(&config, &directory, true).unwrap();
+        assert!(validate_bundle(&config, &directory, false).is_err());
+        fs::write(directory.join("ja.jsonc"), include_str!("../../../../configs/i18n/en.jsonc")).unwrap();
+        let config = Config::parse(
+            r#"{
+    "i18n": {
+        "default_language": "ja"
+    },
+    "modes": [
+        {
+            "id": "custom",
+            "enabled": true,
+            "name_key": "mode.example.name",
+            "description_key": "mode.example.description"
+        }
+    ]
+}"#,
+        )
+        .unwrap();
+        validate_bundle(&config, &directory, false).unwrap();
+        fs::write(directory.join("pt-BR.jsonc"), r#"{"messages": {"welcome": "wrong {placeholder}"}}"#).unwrap();
+        assert!(validate_bundle(&config, &directory, true).unwrap_err().contains("#/messages/welcome"));
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn fallback_rejects_malformed_catalogs_and_missing_configured_custom_keys() {
+        let directory = temp_dir("i18n-fallback-invalid");
+        let config = keyed_config("custom.mode.name");
+        fs::write(directory.join("zh-CN.jsonc"), "not valid JSONC = [\n").unwrap();
+        assert!(validate_bundle(&config, &directory, true).is_err());
+
+        fs::write(directory.join("zh-CN.jsonc"), r#"{"messages": {"mode.example.name": "加速！"}}"#).unwrap();
+        assert!(validate_bundle(&config, &directory, true).is_err());
+        fs::remove_dir_all(directory).unwrap();
     }
 }

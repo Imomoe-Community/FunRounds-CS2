@@ -2,7 +2,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 use super::*;
-use rand::prelude::IndexedRandom;
+use funrounds_core::BigHeadTarget;
+use rand::{
+    TryRng,
+    prelude::{IndexedRandom, IteratorRandom},
+};
 
 #[derive(Clone)]
 pub enum Action {
@@ -74,17 +78,24 @@ struct Flash {
     native_until: f64,
     native_duration: f64,
     installed: Option<(f64, f64)>,
-    partial_write: bool,
 }
 
 #[derive(Default)]
 pub(super) struct State {
     lives: HashMap<i32, Life>,
     weapons: Vec<(i32, Action)>,
-    flashes: HashMap<i32, Flash>,
+    flashes: HashMap<i32, Flash>, // Full pawn handle; BOT takeover changes the controlling slot.
     heads: HashMap<i32, f32>,
-    head_round: Option<RoundGeneration>,
+    rejected_heads: HashSet<i32>, // No native lease; skip this pawn until its life ends.
+    head_round: Option<(RoundGeneration, RoundHeads)>,
     head_scales: HashMap<i32, f32>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum RoundHeads {
+    Off,
+    All,
+    Solo { player: PlayerIdentity, scale: f32 },
 }
 
 impl State {
@@ -102,7 +113,6 @@ pub(super) fn probe(events: &EventCapabilities, caps: &mut funrounds_core::Capab
         events.player_hurt && events.weapon_fire && events.grenade_thrown,
         "events:player_hurt/weapon_fire/grenade_thrown",
     );
-    crate::capability::imports!(regeneration; __s2sdk_EmitSoundToClient);
     caps.regeneration = regeneration.record("regeneration", reasons);
     let mut aura = health;
     crate::capability::imports!(aura; __s2sdk_GetEntityAbsOrigin, __s2sdk_GetClientAbsOrigin);
@@ -116,7 +126,7 @@ pub(super) fn probe(events: &EventCapabilities, caps: &mut funrounds_core::Capab
     movement.require(caps.afterburn, "managed_afterburn");
     caps.hot_floor = movement.record("hot_floor", reasons);
     let mut weapon = crate::capability::Probe::default();
-    crate::capability::imports!(weapon; __s2sdk_DropWeapon, __s2sdk_SwitchWeapon, __s2sdk_GetClientWeapons,
+    crate::capability::imports!(weapon; __s2sdk_DropWeapon, __s2sdk_SelectWeapon, __s2sdk_GetClientWeapons,
         __s2sdk_GetClientActiveWeapon, __s2sdk_GetEntityOwner, __s2sdk_GetEntityClassname);
     weapon.require(events.weapon_fire && events.combat_events, "events:weapon_fire/lifecycle");
     caps.weapon_on_fire = weapon.record("weapon_on_fire", reasons);
@@ -128,16 +138,17 @@ pub(super) fn probe(events: &EventCapabilities, caps: &mut funrounds_core::Capab
     caps.long_flash = flash.record("long_flash", reasons);
     let mut head = crate::capability::Probe::default();
     crate::capability::imports!(head; __s2sdk_GetClientKills, __s2sdk_GetClientDeaths);
+    head.require(big_head_supported(), "native:BigHeadScaleSupport");
     head.require(
-        unsafe { crate::funrounds_native::__funrounds_native_HasBigHeadScaleSupport }.is_some_and(|query| unsafe { query() }),
-        "native:BigHeadScaleSupport",
-    );
-    head.require(
-        unsafe { crate::funrounds_native::__funrounds_native_SetBigHeadScaleTarget }.is_some()
-            && unsafe { crate::funrounds_native::__funrounds_native_ClearBigHeadScaleTarget }.is_some(),
+        unsafe { crate::imomoe_native_base::__imomoe_native_base_SetBigHeadScaleTarget }.is_some()
+            && unsafe { crate::imomoe_native_base::__imomoe_native_base_ClearBigHeadScaleTarget }.is_some(),
         "native:BigHeadScaleTarget",
     );
     caps.big_head = head.record("big_head", reasons);
+}
+
+pub(super) fn big_head_supported() -> bool {
+    unsafe { crate::imomoe_native_base::__imomoe_native_base_HasBigHeadScaleSupport }.is_some_and(|query| unsafe { query() })
 }
 
 fn read_flash(player: LivePlayer, field: &str) -> f64 {
@@ -149,7 +160,7 @@ fn read_flash(player: LivePlayer, field: &str) -> f64 {
     )
 }
 
-fn write_flash(player: LivePlayer, field: &str, value: f64) -> bool {
+fn write_flash(player: LivePlayer, field: &str, value: f64) {
     s2sdk::SetEntSchemaFloat2(
         s2sdk::EntHandleToEntPointer(player.pawn_handle),
         &Str::from_str("CCSPlayerPawn"),
@@ -158,24 +169,20 @@ fn write_flash(player: LivePlayer, field: &str, value: f64) -> bool {
         true,
         0,
     );
-    read_flash(player, field) == f64::from(value as f32)
 }
 
-fn restore_flash(flash: &mut Flash) -> bool {
-    if LivePlayer::resolve_present(flash.player.slot) != Some(flash.player) {
-        return true;
+fn restore_flash(flash: &Flash) {
+    if !s2sdk::IsValidEntHandle(flash.player.pawn_handle) {
+        return;
     }
     let Some((until, duration)) = flash.installed else {
-        return true;
+        return;
     };
-    if !flash.partial_write && (read_flash(flash.player, "m_blindUntilTime") != until || read_flash(flash.player, "m_flFlashDuration") != duration) {
-        return true;
+    if read_flash(flash.player, "m_blindUntilTime") != until || read_flash(flash.player, "m_flFlashDuration") != duration {
+        return;
     }
-    flash.partial_write = true;
-    let until_ok = read_flash(flash.player, "m_blindUntilTime") != until || write_flash(flash.player, "m_blindUntilTime", flash.native_until);
-    let duration_ok =
-        read_flash(flash.player, "m_flFlashDuration") != duration || write_flash(flash.player, "m_flFlashDuration", flash.native_duration);
-    until_ok && duration_ok
+    write_flash(flash.player, "m_blindUntilTime", flash.native_until);
+    write_flash(flash.player, "m_flFlashDuration", flash.native_duration);
 }
 
 impl Runtime {
@@ -285,7 +292,8 @@ impl Runtime {
         ) else {
             return;
         };
-        let previous = self.composed.flashes.get(&slot).copied().filter(|flash| flash.task == task);
+        let previous = self.composed.flashes.get(&player.pawn_handle).copied();
+        let previous = previous.filter(|flash| flash.task == task);
         let pending_until = previous.map_or(pending_until, |previous| previous.pending_until.max(pending_until));
         let mut native_until = current_until;
         let mut native_duration = current_duration;
@@ -302,7 +310,7 @@ impl Runtime {
             installed = previous.installed;
         }
         self.composed.flashes.insert(
-            slot,
+            player.pawn_handle,
             Flash {
                 task,
                 player,
@@ -311,13 +319,12 @@ impl Runtime {
                 pending_until,
                 tick: s2sdk::GetGameTickCount(),
                 installed,
-                partial_write: false,
             },
         );
     }
 
     pub(super) fn update_composed(&mut self, now: f64, tick: i32) {
-        self.update_big_heads();
+        self.update_big_heads(roll_big_head);
         if !self.composed_active() {
             // Hurt events can create a life during freeze. Keep their healing delay,
             // but never carry frozen time into a movement penalty at freeze_end.
@@ -329,7 +336,6 @@ impl Runtime {
             }
             return;
         }
-        let Some(mode) = self.controller.current_mode() else { return };
         let pending = std::mem::take(&mut self.composed.weapons);
         for (queued, action) in pending {
             if tick > queued {
@@ -338,12 +344,9 @@ impl Runtime {
                 self.composed.weapons.push((queued, action));
             }
         }
-        let mut flashes = std::mem::take(&mut self.composed.flashes).into_iter();
-        while let Some((slot, mut flash)) = flashes.next() {
-            if self.combat_task(flash.player) != Some(flash.task) || LivePlayer::resolve(slot) != Some(flash.player) {
-                if !restore_flash(&mut flash) {
-                    self.composed.flashes.insert(slot, flash);
-                }
+        for (pawn, mut flash) in std::mem::take(&mut self.composed.flashes) {
+            if self.combat_task(flash.player) != Some(flash.task) || LivePlayer::resolve(flash.player.slot) != Some(flash.player) {
+                restore_flash(&flash);
                 continue;
             }
             if flash.pending_until > 0.0 && tick > flash.tick {
@@ -354,37 +357,21 @@ impl Runtime {
                     let duration = read_flash(flash.player, "m_flFlashDuration") + target - current;
                     let until = f64::from(target as f32);
                     let duration = f64::from(duration as f32);
-                    let previous_installed = flash.installed;
                     flash.installed = Some((until, duration));
-                    flash.partial_write = true;
-                    if !write_flash(flash.player, "m_blindUntilTime", until) || !write_flash(flash.player, "m_flFlashDuration", duration) {
-                        // A failed extension can leave either field at our
-                        // previous installed value; keep that ownership too.
-                        if let Some((previous_until, previous_duration)) = previous_installed {
-                            flash.installed = Some((
-                                if read_flash(flash.player, "m_blindUntilTime") == previous_until {
-                                    previous_until
-                                } else {
-                                    until
-                                },
-                                if read_flash(flash.player, "m_flFlashDuration") == previous_duration {
-                                    previous_duration
-                                } else {
-                                    duration
-                                },
-                            ));
-                        }
-                        self.composed.flashes.insert(slot, flash);
-                        self.composed.flashes.extend(flashes);
-                        self.handle_fault(Fault::mechanism(Mechanism::LongFlash, "long_flash schema write/readback failed"));
-                        return;
-                    }
-                    flash.partial_write = false;
+                    write_flash(flash.player, "m_blindUntilTime", until);
+                    write_flash(flash.player, "m_flFlashDuration", duration);
                 }
             }
             if flash.pending_until > 0.0 || flash.installed.is_some_and(|(until, _)| until > now) {
-                self.composed.flashes.insert(slot, flash);
+                self.composed.flashes.insert(pawn, flash);
             }
+        }
+        self.composed
+            .lives
+            .retain(|slot, life| self.players.identity(*slot) == Some(life.task.player));
+        let Some(mode) = self.controller.current_mode() else { return };
+        if mode.chicken_aura.is_none() && mode.regeneration.is_none() && mode.dont_stop.is_none() && mode.hot_floor.is_none() {
+            return;
         }
         let chicken_positions: Vec<_> = if mode.chicken_aura.is_some() {
             self.ordinary_chickens
@@ -403,7 +390,7 @@ impl Runtime {
             let Some((expected, combat)) = self.combat.lives.get(&slot).filter(|(expected, _)| *expected == task) else {
                 continue;
             };
-            let base = i32::from(combat.attributes().health);
+            let base = combat.attributes().health;
             let protected = combat.protected(now as f32);
             let task = *expected;
             if self.effects.get(&slot).is_none_or(|effect| effect.has_pending_loadout()) {
@@ -420,10 +407,8 @@ impl Runtime {
                 let position = s2sdk::GetClientAbsOrigin(slot);
                 if chicken_positions.iter().any(|chicken| {
                     (chicken.x - position.x).powi(2) + (chicken.y - position.y).powi(2) + (chicken.z - position.z).powi(2) <= settings.radius.powi(2)
-                }) && let Err(error) = heal(slot, base, settings.heal, mode.healing_cap_base_multiple, Mechanism::ChickenAura)
-                {
-                    self.handle_fault(error);
-                    return;
+                }) {
+                    heal(player, base, settings.heal, mode.healing_cap_base_multiple);
                 }
             }
             if let Some(settings) = mode.dont_stop {
@@ -479,9 +464,6 @@ impl Runtime {
                 }
             }
         }
-        self.composed
-            .lives
-            .retain(|slot, life| self.players.identity(*slot) == Some(life.task.player));
     }
 
     pub(crate) fn settle_regeneration(&mut self, now: f64) {
@@ -509,54 +491,106 @@ impl Runtime {
                 continue;
             }
             life.regeneration_at = now + f64::from(settings.interval_seconds);
-            match heal(slot, i32::from(combat.attributes().health), settings.heal, cap, Mechanism::Regeneration) {
-                Ok(true) if life.breath_pending => {
-                    life.breath_pending = false;
-                    // Short native gasp; the looping Hostage.Breath track is reserved for Ghost.
-                    s2sdk::EmitSoundToClient(
-                        player.pawn_handle,
-                        &plugify::Arr::from(vec![slot]),
-                        &Str::from_str("Hostage.Pain"),
-                        0.6,
-                        100.0,
-                    );
-                }
-                Ok(_) => {}
-                Err(error) => {
-                    self.handle_fault(error);
-                    return;
-                }
+            if heal(player, combat.attributes().health, settings.heal, cap) && life.breath_pending {
+                life.breath_pending = false;
+                crate::sounds::play("funrounds.flavor.regeneration", slot);
             }
         }
     }
 
-    pub(super) fn update_big_heads(&mut self) {
-        if !self.classic_enabled() || self.controller.phase() == Phase::Idle {
-            return;
-        }
-        let Some(mode) = self.controller.current_mode() else { return };
-        if mode.big_head.is_some()
-            && !unsafe { crate::funrounds_native::__funrounds_native_HasBigHeadScaleSupport }.is_some_and(|query| unsafe { query() })
+    pub(super) fn update_big_heads(&mut self, roll: impl FnOnce(f32) -> bool) {
+        if let Err(reason) = self.sync_big_heads(roll)
+            && let Some(fault) = self.big_head_fault(reason)
         {
-            self.handle_fault(Fault::mechanism(Mechanism::BigHead, "native Big Head support or owned state lost"));
-            return;
+            self.handle_fault(fault);
         }
-        if self.composed.head_round != Some(self.controller.generation()) {
-            self.composed.head_round = Some(self.controller.generation());
+    }
+
+    fn sync_big_heads(&mut self, roll: impl FnOnce(f32) -> bool) -> Result<(), String> {
+        if !self.classic_enabled() || self.controller.phase() == Phase::Idle {
+            return Ok(());
+        }
+        let (settings, overlay_heads) = if let Some(settings) = self.controller.current_mode().and_then(|mode| mode.big_head) {
+            (settings, None)
+        } else if self.controller.capabilities().big_head
+            && let Some(heads) = self.mutators.as_ref().and_then(super::mutators::State::heads)
+        {
+            (funrounds_core::BigHeadSettings::default(), Some(heads))
+        } else {
+            return Ok(());
+        };
+        let warmup = self.controller.phase() == Phase::Warmup;
+        if !warmup && (settings.chance != 1.0 || matches!(settings.target, BigHeadTarget::Solo { .. })) && self.round.is_none() {
+            // Prestart selects the mode; round_start still has to confirm the engine reset.
+            return Ok(());
+        }
+        let generation = self.controller.generation();
+        let first_update = self.composed.head_round.is_none_or(|(round, _)| round != generation);
+        if first_update {
+            let active = warmup || settings.chance == 1.0 || (settings.chance > 0.0 && roll(settings.chance));
+            let heads = if let Some(heads) = overlay_heads {
+                heads
+            } else if !active {
+                RoundHeads::Off
+            } else {
+                match settings.target {
+                    BigHeadTarget::All {} => RoundHeads::All,
+                    BigHeadTarget::Solo { scale } => match StdRng::try_from_rng(&mut rand::rngs::SysRng) {
+                        Ok(mut rng) => (0..s2sdk::GetMaxClients())
+                            .filter_map(|slot| self.live_big_head_player(slot).map(|(_, identity)| identity))
+                            .choose(&mut rng)
+                            .map_or(RoundHeads::Off, |player| RoundHeads::Solo { player, scale }),
+                        Err(error) => {
+                            crate::logging::emit!(Warn, "mutators", "big_head: solo draw failed: {error}");
+                            RoundHeads::Off
+                        }
+                    },
+                }
+            };
+            self.composed.head_round = Some((generation, heads));
             self.composed.head_scales.clear();
-            if let Some(settings) = mode.big_head {
-                for slot in 0..s2sdk::GetMaxClients() {
-                    if s2sdk::IsClientInGame(slot) {
-                        self.composed.head_scales.insert(
-                            s2sdk::PlayerSlotToEntHandle(slot),
-                            funrounds_core::big_head_scale(
-                                s2sdk::GetClientKills(slot).max(0) as u32,
-                                s2sdk::GetClientDeaths(slot).max(0) as u32,
-                                settings.min_scale,
-                                settings.max_scale,
-                            ),
-                        );
-                    }
+        }
+        let Some((_, heads)) = self.composed.head_round else { return Ok(()) };
+        if matches!(heads, RoundHeads::Off) {
+            return Ok(());
+        }
+        if !big_head_supported() {
+            return Err("native Big Head support or owned state lost".into());
+        }
+        if let RoundHeads::Solo { player, scale } = heads {
+            let live = self
+                .live_big_head_player(player.slot)
+                .filter(|(_, current)| player.same_connection(*current))
+                .map(|(live, _)| live);
+            // The connection keeps the role. A replacement pawn, including BOT
+            // takeover, must not retain the scale of the departed life.
+            if let Some(old) = self
+                .composed
+                .heads
+                .keys()
+                .copied()
+                .find(|&pawn| live.is_none_or(|live| live.pawn_handle != pawn))
+                && !self.clear_big_head_target(old)
+            {
+                return Err(format!("solo Big Head restoration pending pawn={old}"));
+            }
+            if let Some(live) = live {
+                self.set_big_head_target(live, scale, overlay_heads.is_some())?;
+            }
+            return Ok(());
+        }
+        if first_update {
+            for slot in 0..s2sdk::GetMaxClients() {
+                if s2sdk::IsClientInGame(slot) {
+                    self.composed.head_scales.insert(
+                        s2sdk::PlayerSlotToEntHandle(slot),
+                        funrounds_core::big_head_scale(
+                            s2sdk::GetClientKills(slot).max(0) as u32,
+                            s2sdk::GetClientDeaths(slot).max(0) as u32,
+                            settings.min_scale,
+                            settings.max_scale,
+                        ),
+                    );
                 }
             }
         }
@@ -565,29 +599,81 @@ impl Runtime {
             if self.combat_task(player).is_none() {
                 continue;
             }
-            if let Some(settings) = mode.big_head {
-                // A respawn or takeover reuses this round's controller snapshot; no mid-round K/D resampling.
-                let scale = self.composed.heads.get(&player.pawn_handle).copied().unwrap_or_else(|| {
-                    *self.composed.head_scales.entry(player.controller_handle).or_insert_with(|| {
-                        funrounds_core::big_head_scale(
-                            s2sdk::GetClientKills(slot).max(0) as u32,
-                            s2sdk::GetClientDeaths(slot).max(0) as u32,
-                            settings.min_scale,
-                            settings.max_scale,
-                        )
-                    })
-                });
-                if self.composed.heads.get(&player.pawn_handle) != Some(&scale) {
-                    self.composed.heads.insert(player.pawn_handle, scale);
-                    if !unsafe { crate::funrounds_native::__funrounds_native_SetBigHeadScaleTarget }
-                        .is_some_and(|set| unsafe { set(player.pawn_handle, scale) })
-                    {
-                        self.handle_fault(Fault::mechanism(Mechanism::BigHead, "Big Head target registration failed"));
-                        return;
-                    }
-                }
-            }
+            // A respawn or takeover reuses this round's controller snapshot; no mid-round K/D resampling.
+            let scale = self.composed.heads.get(&player.pawn_handle).copied().unwrap_or_else(|| {
+                *self.composed.head_scales.entry(player.controller_handle).or_insert_with(|| {
+                    funrounds_core::big_head_scale(
+                        s2sdk::GetClientKills(slot).max(0) as u32,
+                        s2sdk::GetClientDeaths(slot).max(0) as u32,
+                        settings.min_scale,
+                        settings.max_scale,
+                    )
+                })
+            });
+            self.set_big_head_target(player, scale, overlay_heads.is_some())?;
         }
+        Ok(())
+    }
+
+    fn live_big_head_player(&self, slot: i32) -> Option<(LivePlayer, PlayerIdentity)> {
+        let player = LivePlayer::resolve(slot)?;
+        let task = self.combat_task(player)?;
+        super::mutators::playing_pawn(player).then_some((player, task.player))
+    }
+
+    fn set_big_head_target(&mut self, player: LivePlayer, scale: f32, overlay: bool) -> Result<(), String> {
+        let pawn = player.pawn_handle;
+        if self.composed.heads.get(&pawn) == Some(&scale) || self.composed.rejected_heads.contains(&pawn) {
+            return Ok(());
+        }
+        let Some(set) = (unsafe { crate::imomoe_native_base::__imomoe_native_base_SetBigHeadScaleTarget }) else {
+            return Err("native Big Head registration unavailable".into());
+        };
+        // A rejected write can still own a native snapshot. Keep it until Clear confirms release.
+        self.composed.heads.insert(pawn, scale);
+        if unsafe { set(pawn, scale) } {
+            return Ok(());
+        }
+        let reason = format!("Big Head target registration failed slot={} pawn={pawn}", player.slot);
+        if overlay && big_head_supported() && self.clear_big_head_target(pawn) {
+            self.composed.rejected_heads.insert(pawn);
+            self.record_fault(
+                Fault::operation_for_slot("big_head", player.slot, format!("Big Head target registration failed pawn={pawn}"))
+                    .with_reason("target_registration_failed"),
+            );
+            Ok(())
+        } else {
+            Err(reason)
+        }
+    }
+
+    fn big_head_fault(&mut self, reason: String) -> Option<Fault> {
+        if self.mutators.as_ref().and_then(super::mutators::State::heads).is_some() && self.release_big_head_targets() {
+            crate::logging::emit!(Error, "mutators", "big_head overlay disabled: {reason}");
+            self.faults.exclude(Mechanism::BigHead, reason);
+            self.publish_capabilities();
+            return None;
+        }
+        Some(Fault::mechanism(Mechanism::BigHead, reason))
+    }
+
+    fn release_big_head_targets(&mut self) -> bool {
+        let clear = unsafe { crate::imomoe_native_base::__imomoe_native_base_ClearBigHeadScaleTarget };
+        self.composed
+            .heads
+            .retain(|handle, _| !clear.is_some_and(|clear| unsafe { clear(*handle) }));
+        self.composed.heads.is_empty()
+    }
+
+    fn clear_big_head_target(&mut self, pawn: i32) -> bool {
+        if !self.composed.heads.contains_key(&pawn) {
+            return true;
+        }
+        if !unsafe { crate::imomoe_native_base::__imomoe_native_base_ClearBigHeadScaleTarget }.is_some_and(|clear| unsafe { clear(pawn) }) {
+            return false;
+        }
+        self.composed.heads.remove(&pawn);
+        true
     }
 
     pub(super) fn clear_composed_life(&mut self, identity: PlayerIdentity) {
@@ -595,21 +681,19 @@ impl Runtime {
             self.composed.lives.remove(&identity.slot);
         }
         self.composed.weapons.retain(|(_, action)| action.task().player != identity);
-        if let Some(mut flash) = self.composed.flashes.remove(&identity.slot)
-            && (flash.task.player != identity || !restore_flash(&mut flash))
-        {
-            self.composed.flashes.insert(identity.slot, flash);
+        let handle = identity.pawn_handle as i32;
+        if let Some(flash) = self.composed.flashes.remove(&handle) {
             if flash.task.player == identity {
-                self.record_fault(Fault::mechanism(Mechanism::LongFlash, "long_flash life restoration pending"));
+                restore_flash(&flash);
+            } else {
+                self.composed.flashes.insert(handle, flash);
             }
         }
-        let handle = identity.pawn_handle as i32;
-        if self.composed.heads.contains_key(&handle) {
-            if unsafe { crate::funrounds_native::__funrounds_native_ClearBigHeadScaleTarget }.is_some_and(|clear| unsafe { clear(handle) }) {
-                self.composed.heads.remove(&handle);
-            } else {
-                self.record_fault(Fault::mechanism(Mechanism::BigHead, "Big Head life restoration pending"));
-            }
+        self.composed.rejected_heads.remove(&handle);
+        if !self.clear_big_head_target(handle)
+            && let Some(fault) = self.big_head_fault(format!("Big Head life restoration pending pawn={handle}"))
+        {
+            self.record_fault(fault);
         }
     }
 
@@ -624,38 +708,42 @@ impl Runtime {
             life.task = task;
             self.composed.lives.insert(player.slot, life);
         }
-        if let Some(slot) = self
+        if let Some(flash) = self
             .composed
             .flashes
-            .iter()
-            .find_map(|(slot, flash)| (flash.task.round == task.round && flash.player.pawn_handle == player.pawn_handle).then_some(*slot))
-            && let Some(mut flash) = self.composed.flashes.remove(&slot)
-            && flash.installed.is_some()
+            .get_mut(&player.pawn_handle)
+            .filter(|flash| flash.task.round == task.round)
         {
-            flash.task = task;
-            flash.player = player;
-            flash.pending_until = 0.0;
-            self.composed.flashes.insert(player.slot, flash);
+            if flash.installed.is_some() {
+                flash.task = task;
+                flash.player = player;
+                flash.pending_until = 0.0;
+            } else {
+                self.composed.flashes.remove(&player.pawn_handle);
+            }
         }
     }
 
     pub(super) fn cleanup_composed(&mut self) {
         self.composed.lives.clear();
         self.composed.weapons.clear();
-        for (slot, mut flash) in std::mem::take(&mut self.composed.flashes) {
-            if !restore_flash(&mut flash) {
-                self.composed.flashes.insert(slot, flash);
-            }
+        for flash in std::mem::take(&mut self.composed.flashes).into_values() {
+            restore_flash(&flash);
         }
-        let clear = unsafe { crate::funrounds_native::__funrounds_native_ClearBigHeadScaleTarget };
-        self.composed
-            .heads
-            .retain(|handle, _| !clear.is_some_and(|clear| unsafe { clear(*handle) }));
-        if !self.composed.flashes.is_empty() {
-            self.record_fault(Fault::mechanism(Mechanism::LongFlash, "long_flash restoration pending"));
-        }
-        if !self.composed.heads.is_empty() {
+        self.composed.rejected_heads.clear();
+        if !self.release_big_head_targets() {
             self.record_fault(Fault::mechanism(Mechanism::BigHead, "Big Head restoration pending"));
+        }
+    }
+}
+
+fn roll_big_head(chance: f32) -> bool {
+    // Leave the gameplay RNG stream (including future mode selection) untouched.
+    match rand::rngs::SysRng.try_next_u32() {
+        Ok(sample) => f64::from(sample) < f64::from(chance) * (f64::from(u32::MAX) + 1.0),
+        Err(error) => {
+            crate::logging::emit!(Warn, "mutators", "big_head: round draw failed: {error}");
+            false
         }
     }
 }
@@ -670,17 +758,15 @@ fn inventory_weapon(player: LivePlayer, handle: i32) -> bool {
         }
 }
 
-pub(super) fn heal(slot: i32, base: i32, amount: funrounds_core::HealingAmount, cap: f32, mechanism: Mechanism) -> Result<bool, Fault> {
+pub(super) fn heal(player: LivePlayer, base: i32, amount: funrounds_core::HealingAmount, cap: f32) -> bool {
+    let slot = player.slot;
     if let Some(amount) = amount.amount(base)
         && let Some(target) = funrounds_core::healing_target(base, s2sdk::GetClientHealth(slot), amount, cap)
     {
         s2sdk::SetClientHealth(slot, target);
-        if s2sdk::GetClientHealth(slot) != target {
-            return Err(Fault::mechanism(mechanism, "shared healing write/readback failed"));
-        }
-        return Ok(true);
+        return true;
     }
-    Ok(false)
+    false
 }
 
 pub(crate) fn execute(action: Action) -> Result<(), Fault> {
@@ -689,7 +775,8 @@ pub(crate) fn execute(action: Action) -> Result<(), Fault> {
             player, fired, switch_to, ..
         } => {
             if let Some(target) = switch_to {
-                s2sdk::SwitchWeapon(player.slot, target);
+                // SelectWeapon holsters and deploys; SwitchWeapon only changes the active handle.
+                s2sdk::SelectWeapon(player.slot, target);
             } else {
                 let zero = plugify::Vec3 { x: 0.0, y: 0.0, z: 0.0 };
                 s2sdk::DropWeapon(player.slot, fired.handle, &zero, &zero);

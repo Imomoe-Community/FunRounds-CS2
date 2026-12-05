@@ -1,21 +1,39 @@
 // Copyright (C) 2026 Mai Ooizumi
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-use super::log;
 use crate::{
     fault::{Fault, Mechanism},
     game::LivePlayer,
     s2sdk,
 };
-use funrounds_core::{PlayerIdentity, PlayerTask, PlayerTracker, RoundGeneration};
+use funrounds_core::{PlayerIdentity, PlayerTask, PlayerTracker, RoundGeneration, WorldScale, WorldScalePolicy};
 use plugify::Str;
-use rand::RngExt;
 use std::collections::{HashMap, HashSet};
+
+// The engine approaches its stock 8.0 each movement step, then uses the
+// current speed to advance duck amount (and still performs the stand-up trace).
+const QUICK_DUCK_SPEED: f32 = 16.0;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct OwnedFloat {
     previous: f32,
     installed: f32,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum ScaleKind {
+    DroppedWeapon,
+    PlantedC4,
+    C4Chicken,
+    OrdinaryChicken,
+    PlayerBody { task: PlayerTask, until: f64 },
+}
+
+#[derive(Clone, Copy)]
+struct OwnedScale {
+    value: OwnedFloat,
+    kind: ScaleKind,
+    confirmed: bool,
 }
 
 #[derive(Debug)]
@@ -29,17 +47,57 @@ struct WeaponInventory {
 pub(super) struct State {
     duck_speed: HashMap<i32, OwnedFloat>,
     weapon_inventory: HashMap<i32, WeaponInventory>,
-    model_scales: HashMap<i32, OwnedFloat>,
+    world_scale: WorldScale,
+    model_scales: HashMap<i32, OwnedScale>,
     model_scale_restore_pending: HashSet<i32>,
 }
 
 impl State {
+    pub(super) fn hud_body(&self, task: PlayerTask, now: f32, snapshot: &mut super::hud::HudSnapshot) {
+        if let Some(OwnedScale {
+            kind: ScaleKind::PlayerBody { task: owner, until },
+            confirmed: true,
+            ..
+        }) = self.model_scales.get(&(task.player.pawn_handle as i32))
+            && *owner == task
+        {
+            snapshot.until("hud.effect.body", Some(*until as f32), now);
+        }
+    }
+
+    pub(super) fn configure_world_scale(&mut self, scale: WorldScale) {
+        if self.world_scale == scale {
+            return;
+        }
+        if self.world_scale.dropped_weapon != scale.dropped_weapon && scale.dropped_weapon == WorldScalePolicy::Disabled {
+            self.weapon_inventory.clear();
+        }
+        self.world_scale = scale;
+        let disabled = self
+            .model_scales
+            .iter()
+            .filter_map(|(&handle, owner)| {
+                let policy = match owner.kind {
+                    ScaleKind::DroppedWeapon => scale.dropped_weapon,
+                    ScaleKind::PlantedC4 => scale.planted_c4,
+                    ScaleKind::C4Chicken => scale.c4_chicken,
+                    ScaleKind::OrdinaryChicken | ScaleKind::PlayerBody { .. } => return None,
+                };
+                (policy == WorldScalePolicy::Disabled).then_some(handle)
+            })
+            .collect::<Vec<_>>();
+        for handle in disabled {
+            self.restore_model_scale(handle);
+        }
+    }
+
     pub(super) fn update(&mut self, enabled: bool, players: &PlayerTracker, round: RoundGeneration, rng: &mut impl rand::Rng) {
         if enabled {
             self.update_duck_speed();
         }
+        self.model_scales.retain(|handle, _| s2sdk::IsValidEntHandle(*handle));
+        self.model_scale_restore_pending.retain(|handle| self.model_scales.contains_key(handle));
         self.refresh_inventory(enabled, players, round, rng);
-        self.restore_picked_up_weapon_scales();
         self.retry_model_scale_restores();
     }
 
@@ -53,6 +111,7 @@ impl State {
         self.weapon_inventory.clear();
         self.model_scales.clear();
         self.model_scale_restore_pending.clear();
+        self.world_scale = WorldScale::default();
     }
 
     pub(super) fn restore_all(&mut self) {
@@ -64,12 +123,15 @@ impl State {
         self.duck_speed.is_empty() && self.model_scales.is_empty()
     }
 
-    pub(super) fn has_pending_restores(&self) -> bool {
-        !self.model_scale_restore_pending.is_empty()
-    }
-
     pub(super) fn cleanup_complete(&self, enabled: bool) -> bool {
-        (enabled || self.is_restored()) && !self.has_pending_restores()
+        // A pending entity restore stays local while gameplay is enabled.
+        // A C4 group checks its own parent scale before detaching.
+        enabled
+            || (self.duck_speed.is_empty()
+                && self
+                    .model_scales
+                    .values()
+                    .all(|owner| !owner.confirmed || owner.kind == ScaleKind::C4Chicken))
     }
 
     fn update_duck_speed(&mut self) {
@@ -84,10 +146,10 @@ impl State {
             .map(|(player, _)| player.pawn_handle)
             .collect::<std::collections::HashSet<_>>();
         for (player, current) in players {
-            if let Some(value) = update_owned_minimum(&mut self.duck_speed, player.pawn_handle, current, 8.0)
+            if let Some(value) = update_owned_minimum(&mut self.duck_speed, player.pawn_handle, current, QUICK_DUCK_SPEED)
                 && !set_duck_speed_for_handle(player.pawn_handle, value)
             {
-                log(&format!("failed to set crouch speed for pawn {}", player.pawn_handle));
+                crate::logging::emit!(Warn, "movement", "failed to set crouch speed for pawn {}", player.pawn_handle);
             }
         }
         let stale = self
@@ -131,103 +193,167 @@ impl State {
         live_identity_matches && player.pawn_controller() == Some(player.controller_handle)
     }
 
-    // Both callers validate the complete player identity before these read-only
-    // game-thread calls. An unavailable service is not an empty inventory.
-    fn read_client_weapon_inventory(player: LivePlayer) -> Option<Vec<i32>> {
-        let class = Str::from_str("CBasePlayerPawn");
-        let field = Str::from_str("m_pWeaponServices");
-        if s2sdk::GetSchemaOffset(&class, &field) < 0 {
-            return None;
-        }
-        let pawn = s2sdk::EntHandleToEntPointer(player.pawn_handle);
-        let services = s2sdk::GetEntSchema2(pawn, &class, &field, 0) as usize;
-        (services != 0).then(|| s2sdk::GetClientWeapons(player.slot).iter().copied().collect())
+    fn observing_weapons(&self, enabled: bool) -> bool {
+        enabled && self.world_scale.dropped_weapon != WorldScalePolicy::Disabled && Self::model_scale_imports_available()
     }
 
     pub(super) fn refresh_inventory(&mut self, enabled: bool, players: &PlayerTracker, round: RoundGeneration, rng: &mut impl rand::Rng) {
-        let scale_drops = enabled && Self::model_scale_imports_available();
-        if !scale_drops && self.model_scales.is_empty() && self.model_scale_restore_pending.is_empty() {
+        if !self.observing_weapons(enabled) {
             self.weapon_inventory.clear();
             return;
         }
         let max_clients = s2sdk::GetMaxClients();
         self.weapon_inventory.retain(|slot, _| (0..max_clients).contains(slot));
-        let mut dropped = Vec::new();
         for slot in 0..max_clients {
-            let Some(player) = LivePlayer::resolve_present(slot).filter(|player| self.weapon_inventory_player_is_current(*player, players, round))
-            else {
-                self.weapon_inventory.remove(&slot);
-                continue;
-            };
-            let Some(mut weapons) = Self::read_client_weapon_inventory(player) else {
-                // An unreadable service is not an empty inventory. Keep only the
-                // matching life's observation until a ready scan can confirm a drop.
-                if self.weapon_inventory.get(&slot).is_some_and(|previous| previous.player != player) {
-                    self.weapon_inventory.remove(&slot);
-                }
-                continue;
-            };
-            weapons.retain(|handle| s2sdk::IsValidEntHandle(*handle) && s2sdk::GetEntityOwner(*handle) == player.pawn_handle);
-            let identity = players
-                .identity(slot)
-                .or_else(|| self.weapon_inventory.get(&slot).map(|previous| previous.identity));
-            let Some(identity) = identity else { continue };
-            let inventory = self.weapon_inventory.entry(slot).or_insert_with(|| WeaponInventory {
-                player,
-                identity,
-                weapons: HashMap::new(),
-            });
-            if inventory.player != player {
-                inventory.weapons.clear();
-            }
-            inventory.player = player;
-            inventory.identity = identity;
-            // CS2 has no weapon_drop event. Keep classnames for the lifetime of
-            // each observed full handle, and recheck identity and owner on removal.
-            inventory.weapons.retain(|handle, classname| {
-                if weapons.contains(handle) {
-                    return true;
-                }
-                if !scale_drops || !s2sdk::IsValidEntHandle(*handle) || s2sdk::GetEntityClassname(*handle).as_str() != classname {
-                    return false;
-                }
-                match s2sdk::GetEntityOwner(*handle) {
-                    -1 => {
-                        dropped.push(*handle);
-                        false
-                    }
-                    // Inventory removal can precede ownership release in a callback.
-                    owner if owner == player.pawn_handle => true,
-                    _ => false,
-                }
-            });
-            for handle in weapons {
-                inventory
-                    .weapons
-                    .entry(handle)
-                    .or_insert_with(|| s2sdk::GetEntityClassname(handle).to_string());
-            }
-        }
-        self.model_scales.retain(|handle, _| s2sdk::IsValidEntHandle(*handle));
-        self.model_scale_restore_pending.retain(|handle| self.model_scales.contains_key(handle));
-        for handle in dropped {
-            self.randomize_model_scale(handle, rng);
+            self.refresh_slot_inventory(slot, players, round, rng);
         }
     }
 
-    pub(super) fn randomize_model_scale(&mut self, handle: i32, rng: &mut impl rand::Rng) {
-        if self.model_scales.contains_key(&handle) {
+    pub(super) fn observe_weapon_event(
+        &mut self,
+        slot: i32,
+        enabled: bool,
+        players: &PlayerTracker,
+        round: RoundGeneration,
+        rng: &mut impl rand::Rng,
+    ) {
+        if self.observing_weapons(enabled) {
+            self.refresh_slot_inventory(slot, players, round, rng);
+        }
+    }
+
+    fn refresh_slot_inventory(&mut self, slot: i32, players: &PlayerTracker, round: RoundGeneration, rng: &mut impl rand::Rng) {
+        let Some(player) = LivePlayer::resolve_present(slot).filter(|player| self.weapon_inventory_player_is_current(*player, players, round)) else {
+            self.weapon_inventory.remove(&slot);
+            return;
+        };
+        let Some(weapons) = crate::game::weapon_inventory(player) else {
+            // An unreadable service is not an empty inventory. Keep only the
+            // matching life's observation until a ready scan can confirm a drop.
+            if self.weapon_inventory.get(&slot).is_some_and(|previous| previous.player != player) {
+                self.weapon_inventory.remove(&slot);
+            }
+            return;
+        };
+        let mut weapons = weapons.to_vec();
+        weapons.retain(|handle| s2sdk::IsValidEntHandle(*handle) && s2sdk::GetEntityOwner(*handle) == player.pawn_handle);
+        for &handle in &weapons {
+            if self.model_scales.get(&handle).is_some_and(|owner| owner.kind == ScaleKind::DroppedWeapon) {
+                self.restore_model_scale(handle);
+            }
+        }
+        let identity = players
+            .identity(slot)
+            .or_else(|| self.weapon_inventory.get(&slot).map(|previous| previous.identity));
+        let Some(identity) = identity else { return };
+        let inventory = self.weapon_inventory.entry(slot).or_insert_with(|| WeaponInventory {
+            player,
+            identity,
+            weapons: HashMap::new(),
+        });
+        if inventory.player != player {
+            inventory.weapons.clear();
+        }
+        inventory.player = player;
+        inventory.identity = identity;
+        let mut dropped = Vec::new();
+        // CS2 has no weapon_drop event. Keep classnames for the lifetime of
+        // each observed full handle, and recheck identity and owner on removal.
+        inventory.weapons.retain(|handle, classname| {
+            if weapons.contains(handle) {
+                return true;
+            }
+            if !s2sdk::IsValidEntHandle(*handle) || s2sdk::GetEntityClassname(*handle).as_str() != classname {
+                return false;
+            }
+            match s2sdk::GetEntityOwner(*handle) {
+                -1 => {
+                    dropped.push(*handle);
+                    false
+                }
+                // Inventory removal can precede ownership release in a callback.
+                owner if owner == player.pawn_handle => true,
+                _ => false,
+            }
+        });
+        for handle in weapons {
+            inventory
+                .weapons
+                .entry(handle)
+                .or_insert_with(|| s2sdk::GetEntityClassname(handle).to_string());
+        }
+        for handle in dropped {
+            self.scale_model(handle, ScaleKind::DroppedWeapon, self.world_scale.dropped_weapon, rng);
+        }
+    }
+
+    pub(super) fn scale_model(&mut self, handle: i32, kind: ScaleKind, policy: WorldScalePolicy, rng: &mut impl rand::Rng) {
+        if policy == WorldScalePolicy::Disabled || self.model_scales.contains_key(&handle) {
             return;
         }
         let Some(previous) = Self::entity_model_scale(handle) else { return };
-        let installed = Self::random_model_scale(rng);
-        if Self::set_entity_model_scale(handle, installed) {
-            self.model_scales.insert(handle, OwnedFloat { previous, installed });
+        if let Some(installed) = policy.sample(rng) {
+            self.install_scale(handle, kind, OwnedFloat { previous, installed });
         }
     }
 
-    pub(super) fn scale_chicken_bomb(&mut self, bomb: i32, chicken: i32, rng: &mut impl rand::Rng) -> Result<(), Fault> {
-        if self.model_scales.contains_key(&chicken) || !s2sdk::IsValidEntHandle(bomb) || s2sdk::GetEntityParent(bomb) != chicken {
+    pub(super) fn can_scale_body(&self, handle: i32) -> bool {
+        !self.model_scales.contains_key(&handle)
+    }
+
+    pub(super) fn scale_body(&mut self, task: PlayerTask, config: funrounds_core::BodyScale, installed: f32, now: f32) -> bool {
+        let handle = task.player.pawn_handle as i32;
+        if !self.can_scale_body(handle) {
+            return false;
+        }
+        let Some(previous) = Self::entity_model_scale(handle) else {
+            return false;
+        };
+        self.install_scale(
+            handle,
+            ScaleKind::PlayerBody {
+                task,
+                until: f64::from(now) + f64::from(config.duration_seconds),
+            },
+            OwnedFloat { previous, installed },
+        )
+    }
+
+    pub(super) fn release_body_scale(&mut self, player: PlayerIdentity) {
+        let handle = player.pawn_handle as i32;
+        if self
+            .model_scales
+            .get(&handle)
+            .is_some_and(|owner| matches!(owner.kind, ScaleKind::PlayerBody { task, .. } if task.player == player))
+        {
+            self.restore_model_scale(handle);
+        }
+    }
+
+    pub(super) fn expire_body_scales(&mut self, now: f32, players: &PlayerTracker, round: RoundGeneration, running: bool) {
+        let expired = self
+            .model_scales
+            .values()
+            .filter_map(|owner| match owner.kind {
+                ScaleKind::PlayerBody { task, until }
+                    if !running || f64::from(now) >= until || !players.validates(task, round, task.player.pawn_handle) =>
+                {
+                    Some(task.player)
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        for player in expired {
+            self.release_body_scale(player);
+        }
+    }
+
+    pub(super) fn scale_chicken_bomb(&mut self, bomb: i32, chicken: i32, policy: WorldScalePolicy, rng: &mut impl rand::Rng) -> Result<(), Fault> {
+        if policy == WorldScalePolicy::Disabled
+            || self.model_scales.contains_key(&chicken)
+            || !s2sdk::IsValidEntHandle(bomb)
+            || s2sdk::GetEntityParent(bomb) != chicken
+        {
             return Ok(());
         }
         let (Some(previous), Some(child_local)) = (Self::entity_model_scale(chicken), Self::entity_model_scale(bomb)) else {
@@ -236,20 +362,59 @@ impl State {
         // SetParent preserves the C4's world scale via its local scale. The engine
         // propagates the parent's multiplier to both the child and its local offset.
         // Only the parent is written: two writes would square the group multiplier.
-        let installed = previous * Self::random_model_scale(rng);
-        self.model_scales.insert(chicken, OwnedFloat { previous, installed });
-        if !Self::set_entity_model_scale(chicken, installed)
+        let installed = previous * policy.sample(rng).expect("enabled chicken scale");
+        if !self.install_scale(chicken, ScaleKind::C4Chicken, OwnedFloat { previous, installed })
             || !s2sdk::IsValidEntHandle(bomb)
             || s2sdk::GetEntityParent(bomb) != chicken
             || Self::entity_model_scale(bomb).is_none_or(|actual| (actual - child_local).abs() > 0.0001)
         {
             self.restore_model_scale(chicken);
-            return Err(Fault::mechanism(Mechanism::ChickenBomb, "chicken/C4 group model scale readback failed"));
+            return Err(Fault::mechanism(
+                Mechanism::ChickenBomb,
+                format!("C4 chicken {chicken} scale readback failed for bomb {bomb}"),
+            ));
         }
         Ok(())
     }
 
-    fn entity_model_scale(handle: i32) -> Option<f32> {
+    // A successful void SDK call can be followed by an unavailable readback.
+    // Keep the expected write and original value until ownership can be resolved.
+    fn install_scale(&mut self, handle: i32, kind: ScaleKind, value: OwnedFloat) -> bool {
+        if (value.previous - value.installed).abs() <= 0.0001 {
+            return true;
+        }
+        if !Self::write_entity_model_scale(handle, value.installed) {
+            return false;
+        }
+        match Self::entity_model_scale(handle) {
+            Some(actual) if (actual - value.installed).abs() <= 0.0001 => {
+                self.model_scales.insert(
+                    handle,
+                    OwnedScale {
+                        kind,
+                        value,
+                        confirmed: true,
+                    },
+                );
+                true
+            }
+            Some(actual) if (actual - value.previous).abs() <= 0.0001 => false,
+            _ => {
+                self.model_scales.insert(
+                    handle,
+                    OwnedScale {
+                        kind,
+                        value,
+                        confirmed: false,
+                    },
+                );
+                self.model_scale_restore_pending.insert(handle);
+                false
+            }
+        }
+    }
+
+    pub(super) fn entity_model_scale(handle: i32) -> Option<f32> {
         if !Self::model_scale_imports_available() || !s2sdk::IsValidEntHandle(handle) {
             return None;
         }
@@ -261,7 +426,7 @@ impl State {
         scale.is_finite().then_some(scale)
     }
 
-    fn set_entity_model_scale(handle: i32, value: f32) -> bool {
+    fn write_entity_model_scale(handle: i32, value: f32) -> bool {
         if !Self::model_scale_imports_available() || !s2sdk::IsValidEntHandle(handle) || !value.is_finite() {
             return false;
         }
@@ -270,60 +435,13 @@ impl State {
             return false;
         }
         s2sdk::SetEntityModelScale(handle, value);
-        Self::entity_model_scale(handle).is_some_and(|actual| (actual - value).abs() <= 0.0001)
+        true
     }
 
-    fn model_scale_imports_available() -> bool {
+    pub(super) fn model_scale_imports_available() -> bool {
         let mut probe = crate::capability::Probe::default();
         crate::capability::imports!(probe; __s2sdk_GetEntityModelScale, __s2sdk_SetEntityModelScale);
         probe.available()
-    }
-
-    fn random_model_scale(rng: &mut impl rand::Rng) -> f32 {
-        match rng.random_range(1..=5) {
-            5 => rng.random_range(3.0..=15.0),
-            4 => rng.random_range(0.5..=0.75),
-            _ => rng.random_range(0.75..=3.0),
-        }
-    }
-
-    pub(super) fn item_pickup(&mut self, slot: i32, event: usize, players: &PlayerTracker, round: RoundGeneration) {
-        let Some(player) = LivePlayer::resolve_present(slot).filter(|player| self.weapon_inventory_player_is_current(*player, players, round)) else {
-            return;
-        };
-        let Some(weapons) = Self::read_client_weapon_inventory(player) else {
-            return;
-        };
-        let item = s2sdk::GetEventString(event, &Str::from_str("item")).to_string();
-        for handle in weapons {
-            if !self.model_scales.contains_key(&handle) {
-                continue;
-            }
-            if !s2sdk::IsValidEntHandle(handle)
-                || s2sdk::GetEntityOwner(handle) != player.pawn_handle
-                || !matches_weapon_item(s2sdk::GetEntityClassname(handle).as_str(), &item)
-            {
-                continue;
-            }
-            self.restore_model_scale(handle);
-        }
-    }
-
-    fn restore_picked_up_weapon_scales(&mut self) {
-        let picked_up = self
-            .model_scales
-            .keys()
-            .filter_map(|handle| {
-                let player_owns_it = self
-                    .weapon_inventory
-                    .values()
-                    .any(|inventory| inventory.weapons.contains_key(handle) && s2sdk::GetEntityOwner(*handle) == inventory.player.pawn_handle);
-                player_owns_it.then_some(*handle)
-            })
-            .collect::<Vec<_>>();
-        for handle in picked_up {
-            self.restore_model_scale(handle);
-        }
     }
 
     pub(super) fn restore_model_scale(&mut self, handle: i32) -> bool {
@@ -331,7 +449,7 @@ impl State {
             self.model_scale_restore_pending.remove(&handle);
             return true;
         };
-        if release_model_scale(handle, owner) {
+        if release_model_scale(handle, owner.value) {
             self.model_scales.remove(&handle);
             self.model_scale_restore_pending.remove(&handle);
             true
@@ -342,18 +460,13 @@ impl State {
     }
 
     fn restore_model_scales(&mut self) {
-        let entries = self.model_scales.iter().map(|(handle, owner)| (*handle, *owner)).collect::<Vec<_>>();
-        for (handle, owner) in entries {
-            if release_model_scale(handle, owner) {
-                self.model_scales.remove(&handle);
-                self.model_scale_restore_pending.remove(&handle);
-            } else {
-                self.model_scale_restore_pending.insert(handle);
-            }
+        let handles = self.model_scales.keys().copied().collect::<Vec<_>>();
+        for handle in handles {
+            self.restore_model_scale(handle);
         }
     }
 
-    pub(super) fn retry_model_scale_restores(&mut self) {
+    fn retry_model_scale_restores(&mut self) {
         let handles = self.model_scale_restore_pending.iter().copied().collect::<Vec<_>>();
         for handle in handles {
             self.restore_model_scale(handle);
@@ -391,12 +504,6 @@ fn update_owned_minimum(properties: &mut HashMap<i32, OwnedFloat>, handle: i32, 
 
 fn owned_float_restore(owner: OwnedFloat, current: f32) -> Option<f32> {
     (current.is_finite() && (current - owner.installed).abs() <= 0.0001).then_some(owner.previous)
-}
-
-fn matches_weapon_item(classname: &str, item: &str) -> bool {
-    let item = item.trim().to_ascii_lowercase();
-    let classname = classname.trim().to_ascii_lowercase();
-    !item.is_empty() && (item == classname || format!("weapon_{item}") == classname || format!("weapon_{classname}") == item)
 }
 
 fn player_movement_services_for_handle(handle: i32) -> Option<usize> {
@@ -470,5 +577,310 @@ fn release_model_scale(handle: i32, owner: OwnedFloat) -> bool {
     let Some(previous) = owned_float_restore(owner, current) else {
         return true;
     };
-    State::set_entity_model_scale(handle, previous)
+    State::write_entity_model_scale(handle, previous) && State::entity_model_scale(handle).is_some_and(|actual| (actual - previous).abs() <= 0.0001)
+}
+
+#[cfg(test)]
+impl State {
+    pub(super) fn seed_model_scale(&mut self, handle: i32, previous: f32, installed: f32) {
+        self.model_scales.insert(
+            handle,
+            OwnedScale {
+                kind: ScaleKind::OrdinaryChicken,
+                value: OwnedFloat { previous, installed },
+                confirmed: true,
+            },
+        );
+    }
+
+    pub(super) fn model_scale_snapshot(&self, handle: i32) -> Option<(f32, f32)> {
+        self.model_scales.get(&handle).map(|owner| (owner.value.previous, owner.value.installed))
+    }
+
+    pub(super) fn inventory_snapshot(&self, slot: i32) -> Option<(PlayerIdentity, &HashMap<i32, String>)> {
+        self.weapon_inventory.get(&slot).map(|inventory| (inventory.identity, &inventory.weapons))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    #[derive(Default)]
+    struct DuckScene {
+        classes: HashMap<i32, String>,
+        speeds: HashMap<usize, f64>,
+        component_reads: usize,
+        speed_reads: usize,
+        speed_writes: usize,
+    }
+
+    thread_local! { static DUCK_SCENE: RefCell<DuckScene> = RefCell::default(); }
+
+    fn duck_pointer(handle: i32) -> usize {
+        handle as u32 as usize + 0x1000
+    }
+
+    fn duck_services(handle: i32) -> usize {
+        duck_pointer(handle) + 0x10000
+    }
+
+    unsafe extern "C" fn duck_valid(handle: i32) -> bool {
+        DUCK_SCENE.with(|scene| scene.borrow().classes.contains_key(&handle))
+    }
+
+    unsafe extern "C" fn duck_to_pointer(handle: i32) -> usize {
+        duck_pointer(handle)
+    }
+
+    unsafe extern "C" fn duck_to_handle(pointer: usize) -> i32 {
+        (pointer - 0x1000) as u32 as i32
+    }
+
+    unsafe extern "C" fn duck_classname(handle: i32) -> plugify::Str {
+        let classname = DUCK_SCENE.with(|scene| scene.borrow().classes.get(&handle).cloned().unwrap_or_default());
+        plugify::Str::from_str(&classname)
+    }
+
+    unsafe extern "C" fn duck_schema_offset(_: &plugify::Str, _: &plugify::Str) -> i32 {
+        0
+    }
+
+    unsafe extern "C" fn duck_get_schema(entity: usize, _: &plugify::Str, _: &plugify::Str, _: i32) -> i64 {
+        DUCK_SCENE.with(|scene| {
+            scene.borrow_mut().component_reads += 1;
+            (entity + 0x10000) as i64
+        })
+    }
+
+    unsafe extern "C" fn duck_get_speed(entity: usize, _: &plugify::Str, _: &plugify::Str, _: i32) -> f64 {
+        DUCK_SCENE.with(|scene| {
+            let mut scene = scene.borrow_mut();
+            scene.speed_reads += 1;
+            scene.speeds.get(&entity).copied().unwrap_or_default()
+        })
+    }
+
+    unsafe extern "C" fn duck_set_speed(entity: usize, _: &plugify::Str, _: &plugify::Str, value: f64, _: bool, _: i32) {
+        DUCK_SCENE.with(|scene| {
+            let mut scene = scene.borrow_mut();
+            scene.speed_writes += 1;
+            scene.speeds.insert(entity, value);
+        });
+    }
+
+    fn install_duck_imports() {
+        unsafe {
+            crate::s2sdk::__s2sdk_IsValidEntHandle = Some(duck_valid);
+            crate::s2sdk::__s2sdk_EntHandleToEntPointer = Some(duck_to_pointer);
+            crate::s2sdk::__s2sdk_EntPointerToEntHandle = Some(duck_to_handle);
+            crate::s2sdk::__s2sdk_GetEntityClassname = Some(duck_classname);
+            crate::s2sdk::__s2sdk_GetSchemaOffset = Some(duck_schema_offset);
+            crate::s2sdk::__s2sdk_GetEntSchema2 = Some(duck_get_schema);
+            crate::s2sdk::__s2sdk_GetEntSchemaFloat2 = Some(duck_get_speed);
+            crate::s2sdk::__s2sdk_SetEntSchemaFloat2 = Some(duck_set_speed);
+        }
+    }
+
+    fn clear_duck_imports() {
+        unsafe {
+            crate::s2sdk::__s2sdk_IsValidEntHandle = None;
+            crate::s2sdk::__s2sdk_EntHandleToEntPointer = None;
+            crate::s2sdk::__s2sdk_EntPointerToEntHandle = None;
+            crate::s2sdk::__s2sdk_GetEntityClassname = None;
+            crate::s2sdk::__s2sdk_GetSchemaOffset = None;
+            crate::s2sdk::__s2sdk_GetEntSchema2 = None;
+            crate::s2sdk::__s2sdk_GetEntSchemaFloat2 = None;
+            crate::s2sdk::__s2sdk_SetEntSchemaFloat2 = None;
+        }
+    }
+
+    #[test]
+    fn crouch_speed_uses_only_active_player_pawns_and_restores_an_old_player_handle() {
+        let _imports = crate::NATIVE_IMPORT_TEST.lock().unwrap();
+        crate::test_support::init_plugify_strings();
+        DUCK_SCENE.set(DuckScene::default());
+        DUCK_SCENE.with(|scene| {
+            let mut scene = scene.borrow_mut();
+            for handle in [-30, -31] {
+                scene.classes.insert(handle, "CCSObserverPawn".into());
+            }
+            scene.classes.insert(40, "player".into());
+            scene.speeds.insert(duck_services(40), 2.0);
+            scene.classes.insert(-77, "player".into());
+            scene.speeds.insert(duck_services(-77), 8.0);
+        });
+        install_duck_imports();
+
+        // Dead T and CT slots can expose observer current pawns while retaining their teams.
+        // LivePlayer::resolve returns None for each dead slot; even if one is mistakenly
+        // considered active, the classname guard must reject the observer before schema access.
+        for (slot, team, handle) in [(2, 2, -30), (3, 3, -31)] {
+            let observer = LivePlayer {
+                slot,
+                controller_handle: 100 + slot,
+                pawn_handle: handle,
+            };
+            assert_eq!(duck_speed_update_candidate(observer, None, team), None);
+            assert_eq!(duck_speed_update_candidate(observer, Some(observer), team), None);
+            assert_eq!(duck_speed_for_handle(handle), None);
+        }
+        DUCK_SCENE.with(|scene| {
+            let scene = scene.borrow();
+            assert_eq!(scene.component_reads, 0);
+            assert_eq!(scene.speed_reads, 0);
+        });
+
+        let active_player = LivePlayer {
+            slot: 4,
+            controller_handle: 104,
+            pawn_handle: 40,
+        };
+        assert_eq!(duck_speed_update_candidate(active_player, Some(active_player), 3), Some(2.0));
+        assert!(super::set_duck_speed_for_handle(active_player.pawn_handle, 8.0));
+
+        // Cleanup uses the saved full handle and does not require it to be the slot's current pawn.
+        let old_owner = OwnedFloat {
+            previous: 4.5,
+            installed: 8.0,
+        };
+        assert!(release_duck_speed(-77, old_owner));
+        DUCK_SCENE.with(|scene| {
+            let scene = scene.borrow();
+            assert_eq!(scene.speeds[&duck_services(active_player.pawn_handle)], 8.0);
+            assert_eq!(scene.speeds[&duck_services(-77)], 4.5);
+            assert_eq!(scene.speed_writes, 2);
+        });
+
+        clear_duck_imports();
+    }
+
+    #[test]
+    fn crouch_speed_claims_once_reasserts_engine_resets_and_releases_external_override() {
+        let mut owned = HashMap::new();
+        assert_eq!(update_owned_minimum(&mut owned, -77, 5.0, 8.0), Some(8.0));
+        assert_eq!(
+            owned[&-77],
+            OwnedFloat {
+                previous: 5.0,
+                installed: 8.0
+            }
+        );
+        assert_eq!(update_owned_minimum(&mut owned, -77, 4.0, 8.0), Some(8.0));
+        assert_eq!(
+            owned[&-77],
+            OwnedFloat {
+                previous: 5.0,
+                installed: 8.0
+            }
+        );
+        assert_eq!(update_owned_minimum(&mut owned, -77, 8.0, 8.0), None);
+        assert_eq!(owned_float_restore(owned[&-77], 8.0), Some(5.0));
+        assert_eq!(owned_float_restore(owned[&-77], 8.5), None);
+        assert_eq!(update_owned_minimum(&mut owned, -77, 8.5, 8.0), None);
+        assert!(!owned.contains_key(&-77));
+    }
+
+    #[test]
+    fn public_property_disable_releases_only_owned_values_and_reenable_recaptures_baseline() {
+        let mut owned = HashMap::new();
+        assert_eq!(update_owned_minimum(&mut owned, -77, 4.0, 8.0), Some(8.0));
+        let first_owner = owned.remove(&-77).expect("enabled update captures the original value");
+
+        // Disable restores the original value and releases its ownership snapshot.
+        let restored = owned_float_restore(first_owner, 8.0).expect("the plugin still owns the installed value");
+        assert_eq!(restored, 4.0);
+        assert!(owned.is_empty());
+
+        // Re-enable captures that restored value as the new ownership baseline.
+        assert_eq!(update_owned_minimum(&mut owned, -77, restored, 8.0), Some(8.0));
+        assert_eq!(owned[&-77].previous, 4.0);
+
+        // If an external owner changes the property, disable relinquishes it instead of overwriting it.
+        let reenabled_owner = owned.remove(&-77).expect("re-enable owns the new write");
+        assert_eq!(owned_float_restore(reenabled_owner, 9.0), None);
+        assert!(owned.is_empty());
+        let mut properties = State::default();
+        assert!(properties.cleanup_complete(false));
+        properties.duck_speed.insert(-77, reenabled_owner);
+        assert!(properties.cleanup_complete(true));
+        assert!(!properties.cleanup_complete(false));
+        properties.duck_speed.clear();
+        properties.model_scales.insert(
+            100,
+            OwnedScale {
+                kind: ScaleKind::DroppedWeapon,
+                value: reenabled_owner,
+                confirmed: true,
+            },
+        );
+        assert!(!properties.cleanup_complete(false));
+        properties.model_scale_restore_pending.insert(100);
+        assert!(properties.cleanup_complete(true));
+        assert!(!properties.cleanup_complete(false));
+        assert!(!properties.is_restored());
+    }
+
+    #[test]
+    fn map_change_discards_ownership_before_same_handles_can_be_restored() {
+        let _imports = crate::NATIVE_IMPORT_TEST.lock().unwrap();
+        crate::test_support::init_plugify_strings();
+        DUCK_SCENE.set(DuckScene::default());
+        DUCK_SCENE.with(|scene| {
+            let mut scene = scene.borrow_mut();
+            scene.classes.insert(40, "player".into());
+            scene.speeds.insert(duck_services(40), 8.0);
+        });
+        install_duck_imports();
+        let mut properties = State::default();
+        let owner = OwnedFloat {
+            previous: 2.0,
+            installed: 8.0,
+        };
+        properties.duck_speed.insert(40, owner);
+        properties.model_scales.insert(
+            123,
+            OwnedScale {
+                kind: ScaleKind::DroppedWeapon,
+                value: owner,
+                confirmed: true,
+            },
+        );
+        properties.model_scale_restore_pending.insert(123);
+        let mut players = PlayerTracker::default();
+        players.connect(2);
+        players.spawn(2, 1, 40);
+        properties.weapon_inventory.insert(
+            2,
+            WeaponInventory {
+                player: LivePlayer {
+                    slot: 2,
+                    controller_handle: 102,
+                    pawn_handle: 40,
+                },
+                identity: players.identity(2).unwrap(),
+                weapons: HashMap::from([(123, "weapon_ak47".into())]),
+            },
+        );
+
+        properties.discard_map_state();
+        properties.restore_all();
+        assert!(properties.cleanup_complete(false));
+        assert!(properties.weapon_inventory.is_empty());
+        DUCK_SCENE.with(|scene| {
+            let scene = scene.borrow();
+            assert_eq!(scene.speeds[&duck_services(40)], 8.0);
+            assert_eq!(scene.speed_writes, 0);
+        });
+        clear_duck_imports();
+    }
+
+    #[test]
+    fn model_scale_refuses_to_call_missing_sdk_imports() {
+        let _imports = crate::NATIVE_IMPORT_TEST.lock().unwrap();
+        assert!(!State::model_scale_imports_available());
+        assert_eq!(State::entity_model_scale(1), None);
+        assert!(!State::write_entity_model_scale(1, 2.0));
+    }
 }

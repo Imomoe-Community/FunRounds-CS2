@@ -177,6 +177,24 @@ pub type _FindEntityByClassname = unsafe extern "C" fn(i32, &Str) -> i32;
 #[unsafe(no_mangle)]
 pub static mut __s2sdk_FindEntityByClassname: Option<_FindEntityByClassname> = None;
 
+/// Finds an entity by name with iteration.
+///
+/// # Arguments
+/// * `startFrom` - (int32): The handle of the entity to start from, or INVALID_EHANDLE_INDEX to start fresh.
+/// * `name` - (string): The targetname to search for.
+///
+/// # Returns - (int32):
+/// The handle of the found entity, or INVALID_EHANDLE_INDEX if none found.
+#[track_caller]
+#[allow(dead_code, non_snake_case)]
+pub fn FindEntityByName(startFrom: i32, name: &Str) -> i32 {
+    unsafe { __s2sdk_FindEntityByName.expect("FindEntityByName function was not found")(startFrom, name) }
+}
+pub type _FindEntityByName = unsafe extern "C" fn(i32, &Str) -> i32;
+#[allow(dead_code, non_upper_case_globals)]
+#[unsafe(no_mangle)]
+pub static mut __s2sdk_FindEntityByName: Option<_FindEntityByName> = None;
+
 /// Creates an entity by string name but does not spawn it.
 ///
 /// # Arguments
@@ -368,6 +386,38 @@ pub type _SetEntityAbsOrigin = unsafe extern "C" fn(i32, &Vec3);
 #[unsafe(no_mangle)]
 pub static mut __s2sdk_SetEntityAbsOrigin: Option<_SetEntityAbsOrigin> = None;
 
+/// Retrieves the angular rotation of an entity.
+///
+/// # Arguments
+/// * `entityHandle` - (int32): The handle of the entity whose angular rotation is to be retrieved.
+///
+/// # Returns - (vec3):
+/// A QAngle where the angular rotation will be stored.
+#[track_caller]
+#[allow(dead_code, non_snake_case)]
+pub fn GetEntityAbsAngles(entityHandle: i32) -> Vec3 {
+    unsafe { __s2sdk_GetEntityAbsAngles.expect("GetEntityAbsAngles function was not found")(entityHandle) }
+}
+pub type _GetEntityAbsAngles = unsafe extern "C" fn(i32) -> Vec3;
+#[allow(dead_code, non_upper_case_globals)]
+#[unsafe(no_mangle)]
+pub static mut __s2sdk_GetEntityAbsAngles: Option<_GetEntityAbsAngles> = None;
+
+/// Sets the angular rotation of an entity.
+///
+/// # Arguments
+/// * `entityHandle` - (int32): The handle of the entity whose angular rotation is to be set.
+/// * `angle` - (vec3): The new angular rotation to set for the entity.
+#[track_caller]
+#[allow(dead_code, non_snake_case)]
+pub fn SetEntityAbsAngles(entityHandle: i32, angle: &Vec3) {
+    unsafe { __s2sdk_SetEntityAbsAngles.expect("SetEntityAbsAngles function was not found")(entityHandle, angle) }
+}
+pub type _SetEntityAbsAngles = unsafe extern "C" fn(i32, &Vec3);
+#[allow(dead_code, non_upper_case_globals)]
+#[unsafe(no_mangle)]
+pub static mut __s2sdk_SetEntityAbsAngles: Option<_SetEntityAbsAngles> = None;
+
 /// Retrieves the local origin of an entity.
 ///
 /// # Arguments
@@ -446,6 +496,23 @@ pub type _SetEntityAngVelocity = unsafe extern "C" fn(i32, &Vec3);
 #[allow(dead_code, non_upper_case_globals)]
 #[unsafe(no_mangle)]
 pub static mut __s2sdk_SetEntityAngVelocity: Option<_SetEntityAngVelocity> = None;
+
+/// Retrieves the model name of an entity.
+///
+/// # Arguments
+/// * `entityHandle` - (int32): The handle of the entity whose model name is to be retrieved.
+///
+/// # Returns - (string):
+/// A string where the model name will be stored.
+#[track_caller]
+#[allow(dead_code, non_snake_case)]
+pub fn GetEntityModel(entityHandle: i32) -> Str {
+    unsafe { __s2sdk_GetEntityModel.expect("GetEntityModel function was not found")(entityHandle) }
+}
+pub type _GetEntityModel = unsafe extern "C" fn(i32) -> Str;
+#[allow(dead_code, non_upper_case_globals)]
+#[unsafe(no_mangle)]
+pub static mut __s2sdk_GetEntityModel: Option<_GetEntityModel> = None;
 
 /// Sets the model name of an entity.
 ///

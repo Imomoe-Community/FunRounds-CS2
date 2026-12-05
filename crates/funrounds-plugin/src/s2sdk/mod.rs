@@ -12,14 +12,17 @@ pub mod engine;
 pub mod entities;
 pub mod enums;
 pub mod events;
+pub mod filesystem;
 pub mod gameconfig;
 pub mod gamerules;
 pub mod listeners;
 pub mod models;
 pub mod protobuf;
 pub mod schema;
+pub mod timers;
 pub mod trace;
 pub mod transmit;
+pub mod weapons;
 
 #[allow(unused_imports)]
 pub use aliases::*;
@@ -42,6 +45,8 @@ pub use enums::*;
 #[allow(unused_imports)]
 pub use events::*;
 #[allow(unused_imports)]
+pub use filesystem::*;
+#[allow(unused_imports)]
 pub use gameconfig::*;
 #[allow(unused_imports)]
 pub use gamerules::*;
@@ -54,6 +59,10 @@ pub use protobuf::*;
 #[allow(unused_imports)]
 pub use schema::*;
 #[allow(unused_imports)]
+pub use timers::*;
+#[allow(unused_imports)]
 pub use trace::*;
 #[allow(unused_imports)]
 pub use transmit::*;
+#[allow(unused_imports)]
+pub use weapons::*;

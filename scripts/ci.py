@@ -1,4 +1,4 @@
-"""Validate release metadata, package plugins, and publish successful CI builds."""
+"""Validate release metadata, package FunRounds, and publish successful CI builds."""
 
 import argparse
 import json
@@ -17,9 +17,10 @@ SEMVER = re.compile(
     r"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?"
 )
 PLATFORMS = {
-    "windows-x64": ("funrounds_plugin.dll", "funrounds_plugin.dll", "funrounds-native.dll"),
-    "linux-x64": ("libfunrounds_plugin.so", "funrounds_plugin.so", "libfunrounds-native.so"),
+    "windows-x64": ("funrounds_plugin.dll", "funrounds_plugin.dll"),
+    "linux-x64": ("libfunrounds_plugin.so", "funrounds_plugin.so"),
 }
+NATIVE_BASE_RELEASES = "https://github.com/Imomoe-Community/Imomoe-NativeBase-CS2/releases"
 
 
 def metadata(root=ROOT):
@@ -27,17 +28,13 @@ def metadata(root=ROOT):
     match = SEMVER.fullmatch(version)
     if not match or any(part.isdigit() and len(part) > 1 and part[0] == "0" for part in (match[4] or "").split(".")):
         raise ValueError("workspace.package.version must be a valid SemVer")
-    manifests = [root / "packaging/funrounds.pplugin", root / "native/funrounds-native/funrounds-native.pplugin"]
-    main, native = [json.loads(path.read_text("utf-8")) for path in manifests]
-    if any(manifest["version"] != version for manifest in (main, native)):
-        raise ValueError("Cargo.toml and both plugin manifests must have the same version")
-    dependency = next(item for item in main["dependencies"] if item["name"] == "funrounds_native")
-    if dependency["constraints"] != f"={version}":
-        raise ValueError("funrounds_native dependency must match the workspace version")
-    sdk_versions = [next(item["constraints"] for item in manifest["dependencies"] if item["name"] == "s2sdk") for manifest in (main, native)]
-    provider = json.loads((root / "bindings/s2sdk.pplugin").read_text("utf-8"))
-    if sdk_versions != [f"={provider['version']}"] * 2:
-        raise ValueError("S2SDK dependency versions must match the binding provider")
+    main = json.loads((root / "packaging/funrounds.pplugin").read_text("utf-8"))
+    if main["version"] != version:
+        raise ValueError("Cargo.toml and the FunRounds manifest must have the same version")
+    binding = json.loads((root / "bindings/s2sdk.pplugin").read_text("utf-8"))
+    constraint = next(item["constraints"] for item in main["dependencies"] if item["name"] == "s2sdk")
+    if constraint != f"={binding['version']}":
+        raise ValueError("S2SDK runtime dependency must match the binding version")
     packages = tomllib.loads((root / "Cargo.lock").read_text("utf-8"))["package"]
     for name in ("funrounds-core", "funrounds-plugin"):
         if next(package["version"] for package in packages if package["name"] == name) != version:
@@ -80,46 +77,25 @@ def release_push(event, env):
     )
 
 
-def package(platform, native_output, output_dir, root=ROOT):
+def package(platform, output_dir, root=ROOT):
     info = metadata(root)
-    rust_name, rust_entry, native_name = PLATFORMS[platform]
+    rust_name, rust_entry = PLATFORMS[platform]
     envs = "addons/plugify/envs"
     entries = {
         f"{envs}/funrounds/bin/{rust_entry}": root / "target/release" / rust_name,
         f"{envs}/funrounds/funrounds.pplugin": root / "packaging/funrounds.pplugin",
-        f"{envs}/funrounds_native/bin/{native_name}": native_output / "bin" / native_name,
-        f"{envs}/funrounds_native/funrounds-native.pplugin": native_output / "funrounds-native.pplugin",
-        f"{envs}/funrounds_native/gamedata/funrounds-native.jsonc": native_output / "gamedata/funrounds-native.jsonc",
-        "addons/plugify/configs/funrounds.example.toml": root / "config/funrounds.example.toml",
         "LICENSE": root / "LICENSE",
     }
-    for language in ("zh-CN", "en"):
-        entries[f"addons/plugify/configs/funrounds/i18n/{language}.toml"] = root / "config/i18n" / f"{language}.toml"
-    sdk = native_output / "s2sdk"
-    sdk_name = "plugify-plugin-s2sdk.dll" if platform == "windows-x64" else "libplugify-plugin-s2sdk.so"
-    entries[f"{envs}/s2sdk/bin/{sdk_name}"] = sdk / "bin" / sdk_name
-    for name in ("plugify-plugin-s2sdk.pplugin", "gamedata.jsonc", "settings.jsonc", "translations.jsonc", "source.json"):
-        entries[f"{envs}/s2sdk/{name}"] = sdk / name
-    sdk_licenses = list((sdk / "licenses").glob("*.txt"))
-    if not sdk_licenses:
-        raise ValueError("Missing or empty S2SDK license notices")
-    for path in sdk_licenses:
-        entries[f"licenses/s2sdk/{path.name}"] = path
+    config_root = "addons/plugify/configs/funrounds"
+    for relative in ("funrounds.example.jsonc", "i18n/en.jsonc", "i18n/zh-CN.jsonc",
+                     "schemas/funrounds.schema.json", "schemas/i18n.schema.json", "schemas/modes.schema.json"):
+        entries[f"{config_root}/{relative}"] = root / "configs" / relative
     for path in (root / "licenses").rglob("*"):
         if path.is_file():
             entries[path.relative_to(root).as_posix()] = path
     for path in entries.values():
         if not path.is_file() or path.stat().st_size == 0:
             raise ValueError(f"Missing or empty package input: {path}")
-    sdk_manifest = json.loads((sdk / "plugify-plugin-s2sdk.pplugin").read_text("utf-8"))
-    expected_sdk = json.loads((root / "bindings/s2sdk.pplugin").read_text("utf-8"))["version"]
-    if sdk_manifest["name"] != "s2sdk" or sdk_manifest["version"] != expected_sdk:
-        raise ValueError("Bundled S2SDK does not match the binding provider")
-    built_manifest = json.loads((native_output / "funrounds-native.pplugin").read_text("utf-8"))
-    if built_manifest != json.loads((root / "native/funrounds-native/funrounds-native.pplugin").read_text("utf-8")):
-        raise ValueError("Built native manifest differs from the source manifest")
-    if (native_output / "gamedata/funrounds-native.jsonc").read_bytes() != (root / "native/funrounds-native/gamedata/funrounds-native.jsonc").read_bytes():
-        raise ValueError("Built native gamedata differs from source")
     output_dir.mkdir(parents=True, exist_ok=True)
     archive = output_dir / f"funrounds-{info['version']}-{platform}.zip"
     with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as bundle:
@@ -182,15 +158,15 @@ def publish(artifact_dir, env=os.environ, root=ROOT):
             raise ValueError("Existing draft targets a different commit")
         command = ["gh", "release", "upload", tag, *map(str, assets), "--clobber", "--repo", repo]
     else:
-        native = json.loads((root / "native/funrounds-native/funrounds-native.pplugin").read_text("utf-8"))
-        provider = json.loads((root / "bindings/s2sdk.pplugin").read_text("utf-8"))
-        required = {item["name"]: item for item in provider["dependencies"] if not item.get("optional", False)}
-        required.update({item["name"]: item for item in native["dependencies"] if item["name"] != "s2sdk"})
-        dependencies = ", ".join(f"{item['name']} {item['constraints']}" for item in required.values())
-        notes = (f"Requires Plugify with the Rust and C++ language modules, {dependencies}. "
-                 "Includes patched S2SDK from https://github.com/Mai-Ooizumi/plugify-plugin-s2sdk/tree/funrounds "
-                 "with source commit details in s2sdk/source.json; other Plugify dependencies are not bundled. "
-                 "Includes a generic funrounds.example.toml, not an active server configuration.")
+        main = json.loads((root / "packaging/funrounds.pplugin").read_text("utf-8"))
+        required = (item for item in main["dependencies"] if not item.get("optional", False))
+        dependencies = ", ".join(f"{item['name']} {item['constraints']}" for item in required)
+        native_base = json.loads((root / "bindings/imomoe_native_base.pplugin").read_text("utf-8"))
+        runtime_release = f"{NATIVE_BASE_RELEASES}/tag/v{native_base['version']}"
+        notes = (f"Requires Plugify with the Rust and C++ language modules, {dependencies}.\n\n"
+                 f"Install the NativeBase and matching S2SDK archives from the [NativeBase release]({runtime_release}) "
+                 "for your platform, then install the FunRounds archive. "
+                 "The FunRounds archive contains the plugin and a generic `funrounds.example.jsonc`.")
         command = ["gh", "release", "create", tag, *map(str, assets), "--draft", "--target", sha,
                    "--title", info["display"], "--notes", notes, "--generate-notes", "--repo", repo]
         if info["prerelease"]:
@@ -208,7 +184,6 @@ def main():
     commands.add_parser("version")
     pack = commands.add_parser("package")
     pack.add_argument("--platform", choices=PLATFORMS, required=True)
-    pack.add_argument("--native-output", type=Path, required=True)
     pack.add_argument("--output-dir", type=Path, default=Path("dist"))
     release = commands.add_parser("release")
     release.add_argument("--artifacts", type=Path, default=Path("dist"))
@@ -225,7 +200,7 @@ def main():
             with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
                 output.write("\n".join(lines) + "\n")
     elif args.command == "package":
-        print(package(args.platform, args.native_output, args.output_dir))
+        print(package(args.platform, args.output_dir))
     elif args.command == "release":
         publish(args.artifacts)
     else:

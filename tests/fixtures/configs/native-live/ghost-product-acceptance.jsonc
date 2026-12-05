@@ -1,0 +1,83 @@
+{
+  "defaults": {
+    "loadout": {
+      "clear_weapons": "all",
+      "give_weapons": "counter_terrorists",
+      "give_knife": "all",
+      "drop_weapons": false,
+      "drop_grenades": false
+    },
+    "rules": {
+      "c4_count": 0
+    },
+    "economy": {
+      "c4_buy": false
+    }
+  },
+  "chicken": {
+    "spawn": {
+      "per_player": 2,
+      "minimum": 10
+    },
+    "eating": {
+      "enabled": true
+    }
+  },
+  "modes": [
+    {
+      "id": "ghost-capability-acceptance",
+      "enabled": true,
+      "name": "Ghost capability acceptance",
+      "description": "Synthetic single-mode fixture for Ghost behavior acceptance",
+      "loadout": {
+        "weapons": [
+          "ak47",
+          "m4a1",
+          "galilar",
+          "famas"
+        ]
+      },
+      "stats": {
+        "armor": 100
+      },
+      "rules": {
+        "ordinary_chickens": false,
+        "bomb": false
+      },
+      "abilities": {
+        "chicken_eating": false
+      },
+      "visual": {
+        "ghost": {
+          "crouch_alpha": 0,
+          "slow_walk_alpha": 13,
+          "normal_alpha": 127,
+          "reveal_delay": 0.25,
+          "breath_interval": 10.0,
+          "breath_distance": 1000.0
+        }
+      }
+    },
+    {
+      "id": "ghost-restore-control",
+      "enabled": true,
+      "name": "Ghost restore control",
+      "description": "Synthetic no-Ghost mode for normal restoration checks",
+      "loadout": {
+        "weapons": [
+          "ak47"
+        ]
+      },
+      "stats": {
+        "armor": 100
+      },
+      "rules": {
+        "ordinary_chickens": false,
+        "bomb": false
+      },
+      "abilities": {
+        "chicken_eating": false
+      }
+    }
+  ]
+}
