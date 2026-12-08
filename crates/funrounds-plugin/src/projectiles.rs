@@ -9,12 +9,14 @@ use crate::{
     knife_trail::{Failure as TrailFailure, Style as TrailStyle, Trail},
     s2sdk,
 };
+use funrounds_core::v2::ThrowingKnivesSettings;
 use funrounds_core::{PlayerTask, PlayerTracker, RoundGeneration};
 use plugify::{Str, Vec3};
 use std::collections::{HashMap, HashSet};
 
 const KNIFE_ENTITY: &str = "smokegrenade_projectile";
-const KNIFE_WEAPON_CLASS: &str = "weapon_knife_projectile";
+pub(crate) const KNIFE_WEAPON_CLASS: &str = "weapon_knife_projectile";
+const KNIFE_HEAD_TRACE_DISTANCE: f32 = 48.0;
 const CONTENTS_PLAYER: u64 = 1 << 18;
 const DECOY_PROJECTILE: &str = "decoy_projectile";
 const DECOY_THROWER_CLASS: &str = "CBaseGrenade";
@@ -93,14 +95,15 @@ pub struct KnifeModes {
 }
 
 impl KnifeModes {
-    fn enables(self, tracked: Tracked) -> bool {
-        if tracked.fan { self.fan } else { self.throwing }
+    fn enables(self, fan: bool) -> bool {
+        if fan { self.fan } else { self.throwing }
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TouchContext {
     pub dodgeball_enabled: bool,
+    pub remove_dodgeball_on_world_hit: bool,
     pub knives: KnifeModes,
     pub damageable_chicken: bool,
 }
@@ -116,10 +119,29 @@ pub enum Claim {
 #[derive(Clone, Copy)]
 struct Tracked {
     task: PlayerTask,
-    kind: Kind,
+    kind: TrackedKind,
     expires_at: Option<f32>,
     claimed: bool,
-    fan: bool,
+    last_velocity: Option<Vec3>,
+}
+
+#[derive(Clone, Copy)]
+enum TrackedKind {
+    Dodgeball,
+    Knife { settings: ThrowingKnivesSettings, fan: bool },
+}
+
+impl Tracked {
+    fn blocks_self_hit(self, victim: i32) -> bool {
+        matches!(self.kind, TrackedKind::Knife { settings, .. } if !settings.allow_self_hit) && victim as u32 == self.task.player.pawn_handle
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PendingKnife {
+    task: PlayerTask,
+    fire_tick: i32,
+    settings: ThrowingKnivesSettings,
 }
 
 #[derive(Clone, Copy)]
@@ -140,6 +162,7 @@ pub struct SpawnedKnife {
     pub task: PlayerTask,
     pub handle: i32,
     pub expires_at: f32,
+    pub velocity: Vec3,
     pub trail: Option<Result<Trail, TrailFailure>>,
 }
 
@@ -157,6 +180,7 @@ pub enum ActionKind {
         task: PlayerTask,
         player: LivePlayer,
         fan: Option<FanLaunch>,
+        settings: ThrowingKnivesSettings,
     },
     Remove {
         handle: i32,
@@ -185,7 +209,7 @@ pub struct Projectiles {
     tracked: HashMap<i32, Tracked>,
     retired: HashSet<i32>,
     baseline_decoys: HashSet<i32>,
-    pending_knives: Vec<(PlayerTask, i32)>,
+    pending_knives: Vec<PendingKnife>,
     seen_decoys: HashSet<i32>,
     pending_decoys: Vec<PendingDecoy>,
     recent_decoys: Vec<RecentDecoy>,
@@ -209,10 +233,10 @@ impl Projectiles {
             handle,
             Tracked {
                 task,
-                kind: Kind::Dodgeball,
+                kind: TrackedKind::Dodgeball,
                 expires_at: None,
                 claimed: false,
-                fan: false,
+                last_velocity: None,
             },
         );
     }
@@ -259,6 +283,17 @@ impl Projectiles {
             },
             "import:imomoe_native_base:SetEntityDefaultCollisionGroup",
         );
+        knives.require(
+            unsafe {
+                std::ptr::addr_of!(crate::imomoe_native_base::__imomoe_native_base_HasProjectileHeadTrace)
+                    .read()
+                    .is_some_and(|has| has())
+                    && std::ptr::addr_of!(crate::imomoe_native_base::__imomoe_native_base_TraceProjectileHeadHit)
+                        .read()
+                        .is_some()
+            },
+            "native:projectile_head_trace",
+        );
         for (class, field) in [
             (ELASTICITY_CLASS, ELASTICITY_FIELD),
             ("CBaseEntity", "m_iTeamNum"),
@@ -304,10 +339,10 @@ impl Projectiles {
                 handle,
                 Tracked {
                     task,
-                    kind: Kind::Dodgeball,
+                    kind: TrackedKind::Dodgeball,
                     expires_at: None,
                     claimed: false,
-                    fan: false,
+                    last_velocity: None,
                 },
             );
         }
@@ -374,10 +409,10 @@ impl Projectiles {
                     handle,
                     Tracked {
                         task,
-                        kind: Kind::Dodgeball,
+                        kind: TrackedKind::Dodgeball,
                         expires_at: None,
                         claimed: false,
-                        fan: false,
+                        last_velocity: None,
                     },
                 );
                 touches.push(handle);
@@ -422,7 +457,11 @@ impl Projectiles {
         if self.retired.contains(&handle) {
             return Ok(false);
         }
-        if !self.tracked.get(&handle).is_some_and(|tracked| tracked.kind == Kind::Dodgeball) {
+        if !self
+            .tracked
+            .get(&handle)
+            .is_some_and(|tracked| matches!(tracked.kind, TrackedKind::Dodgeball))
+        {
             return Err("dodgeball identity changed before Touch registration".into());
         }
         if already_registered(handle) {
@@ -452,29 +491,34 @@ impl Projectiles {
         crate::touch::forget(handle);
     }
 
-    pub fn schedule_knife(&mut self, task: PlayerTask, fire_tick: i32) {
-        if !self.pending_knives.iter().any(|(pending, _)| *pending == task) {
-            self.pending_knives.push((task, fire_tick));
+    pub fn schedule_knife(&mut self, task: PlayerTask, fire_tick: i32, settings: ThrowingKnivesSettings) {
+        if !self.pending_knives.iter().any(|pending| pending.task == task) {
+            self.pending_knives.push(PendingKnife { task, fire_tick, settings });
         }
     }
 
     pub fn take_due_knives(&mut self, tick: i32, round: RoundGeneration, players: &PlayerTracker) -> Vec<Action> {
         let mut due = Vec::new();
         let mut pending = Vec::new();
-        for (task, fire_tick) in std::mem::take(&mut self.pending_knives) {
-            if tick <= fire_tick {
-                pending.push((task, fire_tick));
+        for spawn in std::mem::take(&mut self.pending_knives) {
+            if tick <= spawn.fire_tick {
+                pending.push(spawn);
                 continue;
             }
-            if let Some(player) = valid_task(task, round, players) {
-                due.push(self.action(ActionKind::SpawnKnife { task, player, fan: None }));
+            if let Some(player) = valid_task(spawn.task, round, players) {
+                due.push(self.action(ActionKind::SpawnKnife {
+                    task: spawn.task,
+                    player,
+                    fan: None,
+                    settings: spawn.settings,
+                }));
             }
         }
         self.pending_knives = pending;
         due
     }
 
-    pub fn queue_fan(&mut self, task: PlayerTask, player: LivePlayer, launches: Vec<FanLaunch>) -> Vec<Action> {
+    pub fn queue_fan(&mut self, task: PlayerTask, player: LivePlayer, launches: Vec<FanLaunch>, settings: ThrowingKnivesSettings) -> Vec<Action> {
         launches
             .into_iter()
             .map(|fan| {
@@ -482,12 +526,13 @@ impl Projectiles {
                     task,
                     player,
                     fan: Some(fan),
+                    settings,
                 })
             })
             .collect()
     }
 
-    fn register_knife(&mut self, spawned: &SpawnedKnife, fan: bool) -> bool {
+    fn register_knife(&mut self, spawned: &SpawnedKnife, fan: bool, settings: ThrowingKnivesSettings) -> bool {
         if self.tracked.contains_key(&spawned.handle) || !s2sdk::IsValidEntHandle(spawned.handle) {
             return false;
         }
@@ -495,10 +540,10 @@ impl Projectiles {
             spawned.handle,
             Tracked {
                 task: spawned.task,
-                kind: Kind::Knife,
+                kind: TrackedKind::Knife { fan, settings },
                 expires_at: Some(spawned.expires_at),
                 claimed: false,
-                fan,
+                last_velocity: (finite_vec(spawned.velocity) && length_squared(spawned.velocity) > f32::EPSILON).then_some(spawned.velocity),
             },
         );
         true
@@ -526,11 +571,11 @@ impl Projectiles {
         }
         self.pending_actions.remove(&action.id);
         match (action.kind, result) {
-            (ActionKind::SpawnKnife { task, fan, .. }, ActionResult::Spawned { created, result }) => {
+            (ActionKind::SpawnKnife { task, fan, settings, .. }, ActionResult::Spawned { created, result }) => {
                 if let Ok(knife) = result.as_ref()
                     && accept_spawn
                 {
-                    if knife.task == task && created == Some(knife.handle) && self.register_knife(knife, fan.is_some()) {
+                    if knife.task == task && created == Some(knife.handle) && self.register_knife(knife, fan.is_some(), settings) {
                         crate::touch::track(knife.handle);
                         match knife.trail.as_ref() {
                             Some(Ok(trail)) => {
@@ -700,10 +745,10 @@ impl Projectiles {
                     damage.inflictor,
                     Tracked {
                         task,
-                        kind: Kind::Dodgeball,
+                        kind: TrackedKind::Dodgeball,
                         expires_at: None,
                         claimed: false,
-                        fan: false,
+                        last_velocity: None,
                     },
                 );
                 self.seen_decoys.insert(damage.inflictor);
@@ -718,7 +763,7 @@ impl Projectiles {
         let Some(projectile) = self.tracked.get_mut(&damage.inflictor) else {
             return Claim::Ignore;
         };
-        if projectile.fan && damage.victim as u32 == projectile.task.player.pawn_handle {
+        if projectile.blocks_self_hit(damage.victim) {
             return Claim::Block {
                 projectile: damage.inflictor,
                 remove: false,
@@ -732,8 +777,8 @@ impl Projectiles {
         }
         let tracked = *projectile;
         let mode_enabled = match tracked.kind {
-            Kind::Dodgeball => dodgeball_mode,
-            Kind::Knife => knives.enables(tracked),
+            TrackedKind::Dodgeball => dodgeball_mode,
+            TrackedKind::Knife { fan, .. } => knives.enables(fan),
         };
         if !mode_enabled || !s2sdk::IsValidEntHandle(damage.inflictor) {
             self.retired.insert(damage.inflictor);
@@ -757,27 +802,34 @@ impl Projectiles {
             };
         };
         let position = s2sdk::GetEntityAbsOrigin(damage.inflictor);
-        let velocity = s2sdk::GetEntityAbsVelocity(damage.inflictor);
-        if !finite_vec(position) || !finite_vec(velocity) || length_squared(velocity) <= f32::EPSILON {
+        let raw_velocity = s2sdk::GetEntityAbsVelocity(damage.inflictor);
+        let Some(velocity) = effective_velocity(raw_velocity, tracked.last_velocity) else {
+            self.retired.insert(damage.inflictor);
+            return Claim::Block {
+                projectile: damage.inflictor,
+                remove: true,
+            };
+        };
+        if !finite_vec(position) {
             self.retired.insert(damage.inflictor);
             return Claim::Block {
                 projectile: damage.inflictor,
                 remove: true,
             };
         }
-        let (amount, headshot) = match tracked.kind {
-            Kind::Dodgeball => (funrounds_core::dodgeball_damage(s2sdk::GetClientHealth(victim.slot)), false),
-            Kind::Knife => {
-                let head =
-                    distance_squared(position, s2sdk::GetClientEyePosition(victim.slot)) <= funrounds_core::THROWING_KNIFE_HEADSHOT_DISTANCE.powi(2);
-                (
-                    if head {
-                        funrounds_core::THROWING_KNIFE_HEAD_DAMAGE
-                    } else {
-                        funrounds_core::THROWING_KNIFE_BODY_DAMAGE
-                    },
-                    head,
-                )
+        let (kind, amount, headshot) = match tracked.kind {
+            TrackedKind::Dodgeball => (
+                Kind::Dodgeball,
+                funrounds_core::dodgeball_damage(s2sdk::GetClientHealth(victim.slot)),
+                false,
+            ),
+            TrackedKind::Knife { settings, .. } => {
+                let eye = s2sdk::GetClientEyePosition(victim.slot);
+                let dir = trace_direction(position, raw_velocity, tracked.last_velocity, eye);
+                let headshot =
+                    damage.traced_head || damage.hit_group == 1 || trace_projectile_head_hit(damage.inflictor, victim.pawn_handle, position, dir);
+                let (amount, headshot) = knife_damage(settings, headshot);
+                (Kind::Knife, amount, headshot)
             }
         };
         if !amount.is_finite() || amount <= 0.0 {
@@ -792,12 +844,19 @@ impl Projectiles {
             projectile: damage.inflictor,
             victim,
             victim_task,
-            kind: tracked.kind,
+            kind,
             amount,
             headshot,
             force: velocity,
             hit_position: position,
         })
+    }
+
+    pub fn dodgeball_owner(&self, handle: i32) -> Option<PlayerTask> {
+        self.tracked
+            .get(&handle)
+            .filter(|tracked| matches!(tracked.kind, TrackedKind::Dodgeball))
+            .map(|tracked| tracked.task)
     }
 
     pub fn claim_touch(
@@ -817,7 +876,7 @@ impl Projectiles {
         let Some(tracked) = self.tracked.get(&entity_handle).copied() else {
             return Claim::Ignore;
         };
-        if tracked.kind == Kind::Dodgeball {
+        if matches!(tracked.kind, TrackedKind::Dodgeball) {
             if !context.dodgeball_enabled || !s2sdk::IsValidEntHandle(entity_handle) || valid_task(tracked.task, round, players).is_none() {
                 self.retired.insert(entity_handle);
                 return Claim::Block {
@@ -832,6 +891,9 @@ impl Projectiles {
                 };
             }
             let Some((victim, victim_task)) = live_player_task_for_handle(other_handle, round, players) else {
+                if !context.remove_dodgeball_on_world_hit {
+                    return Claim::Ignore;
+                }
                 self.retired.insert(entity_handle);
                 if let Some(projectile) = self.tracked.get_mut(&entity_handle) {
                     projectile.claimed = true;
@@ -873,10 +935,10 @@ impl Projectiles {
                 hit_position: position,
             });
         }
-        if tracked.kind != Kind::Knife {
+        let TrackedKind::Knife { fan, settings } = tracked.kind else {
             return Claim::Ignore;
-        }
-        if tracked.fan && other_handle as u32 == tracked.task.player.pawn_handle {
+        };
+        if tracked.blocks_self_hit(other_handle) {
             return Claim::Block {
                 projectile: entity_handle,
                 remove: false,
@@ -888,7 +950,7 @@ impl Projectiles {
                 remove: false,
             };
         }
-        if !context.knives.enables(tracked)
+        if !context.knives.enables(fan)
             || !s2sdk::IsValidEntHandle(entity_handle)
             || tracked.expires_at.is_some_and(|expires_at| s2sdk::GetGameTime() >= expires_at)
             || valid_task(tracked.task, round, players).is_none()
@@ -903,12 +965,22 @@ impl Projectiles {
         // World and prop contacts keep their native physics response.
         // Only live players and validated damageable chickens can claim damage.
         let position = s2sdk::GetEntityAbsOrigin(entity_handle);
-        let velocity = s2sdk::GetEntityAbsVelocity(entity_handle);
-        if let Some((victim, victim_task)) = live_player_task_for_handle(other_handle, round, players) {
-            let eye = s2sdk::GetClientEyePosition(victim.slot);
-            let Some(impact) = knife_impact(tracked.task, entity_handle, victim, victim_task, position, velocity, eye) else {
+        let raw_velocity = s2sdk::GetEntityAbsVelocity(entity_handle);
+        let velocity = effective_velocity(raw_velocity, tracked.last_velocity).unwrap_or(raw_velocity);
+        if let Some(victim) = live_player_task_for_handle(other_handle, round, players) {
+            let eye = s2sdk::GetClientEyePosition(victim.0.slot);
+            let dir = trace_direction(position, raw_velocity, tracked.last_velocity, eye);
+            let headshot = trace_projectile_head_hit(entity_handle, victim.0.pawn_handle, position, dir);
+            let Some(impact) = knife_impact(settings, tracked.task, entity_handle, victim, position, velocity, headshot) else {
                 return Claim::Ignore;
             };
+            if impact.amount == 0.0 {
+                self.retired.insert(entity_handle);
+                return Claim::Block {
+                    projectile: entity_handle,
+                    remove: true,
+                };
+            }
             let Some(projectile) = self.tracked.get_mut(&entity_handle) else {
                 return Claim::Ignore;
             };
@@ -923,9 +995,16 @@ impl Projectiles {
         if !context.damageable_chicken || other_handle == entity_handle || !s2sdk::IsValidEntHandle(other_handle) {
             return Claim::Ignore;
         }
-        let Some(impact) = knife_chicken_impact(tracked.task, entity_handle, other_handle, position, velocity) else {
+        let Some(impact) = knife_chicken_impact(settings.body_damage, tracked.task, entity_handle, other_handle, position, velocity) else {
             return Claim::Ignore;
         };
+        if impact.amount == 0.0 {
+            self.retired.insert(entity_handle);
+            return Claim::Block {
+                projectile: entity_handle,
+                remove: true,
+            };
+        }
         let Some(projectile) = self.tracked.get_mut(&entity_handle) else {
             return Claim::Ignore;
         };
@@ -999,7 +1078,7 @@ impl Projectiles {
             && self
                 .tracked
                 .get(&impact.projectile)
-                .is_some_and(|tracked| tracked.kind == Kind::Knife && tracked.claimed && tracked.task == impact.task)
+                .is_some_and(|tracked| matches!(tracked.kind, TrackedKind::Knife { .. }) && tracked.claimed && tracked.task == impact.task)
             && valid_task(impact.task, round, players).is_some()
     }
 
@@ -1007,7 +1086,7 @@ impl Projectiles {
         if self
             .tracked
             .get(&impact.projectile)
-            .is_some_and(|tracked| tracked.task == impact.task && tracked.kind == Kind::Knife && tracked.claimed)
+            .is_some_and(|tracked| tracked.task == impact.task && matches!(tracked.kind, TrackedKind::Knife { .. }) && tracked.claimed)
         {
             self.retire(impact.projectile);
         }
@@ -1017,11 +1096,18 @@ impl Projectiles {
         let active_handle = self.active_impact.map(|impact| impact.projectile);
         let stale = self
             .tracked
-            .iter()
+            .iter_mut()
             .filter_map(|(handle, tracked)| {
+                let valid = s2sdk::IsValidEntHandle(*handle);
+                if !tracked.claimed && valid && matches!(tracked.kind, TrackedKind::Knife { .. }) {
+                    let velocity = s2sdk::GetEntityAbsVelocity(*handle);
+                    if finite_vec(velocity) && length_squared(velocity) > f32::EPSILON {
+                        tracked.last_velocity = Some(velocity);
+                    }
+                }
                 let expired = tracked.expires_at.is_some_and(|deadline| now >= deadline);
                 let invalid_task = valid_task(tracked.task, round, players).is_none();
-                (!tracked.claimed && (expired || invalid_task || !s2sdk::IsValidEntHandle(*handle))).then_some(*handle)
+                (!tracked.claimed && (expired || invalid_task || !valid)).then_some(*handle)
             })
             .collect::<Vec<_>>();
         for handle in stale {
@@ -1034,7 +1120,7 @@ impl Projectiles {
                 }
             }
         }
-        self.pending_knives.retain(|(task, _)| valid_task(*task, round, players).is_some());
+        self.pending_knives.retain(|pending| valid_task(pending.task, round, players).is_some());
     }
 
     fn pending_decoy_task(&self, thrower: i32, round: RoundGeneration, players: &PlayerTracker) -> Option<PlayerTask> {
@@ -1057,18 +1143,20 @@ impl Projectiles {
     }
 
     pub(crate) fn knife_is_fan(&self, handle: i32) -> Option<bool> {
-        self.tracked
-            .get(&handle)
-            .filter(|tracked| tracked.kind == Kind::Knife)
-            .map(|tracked| tracked.fan)
+        match self.tracked.get(&handle)?.kind {
+            TrackedKind::Knife { fan, .. } => Some(fan),
+            TrackedKind::Dodgeball => None,
+        }
     }
 
     pub(crate) fn retire_ordinary_knives(&mut self, owner: funrounds_core::PlayerIdentity) {
-        self.pending_knives.retain(|(task, _)| task.player != owner);
+        self.pending_knives.retain(|pending| pending.task.player != owner);
         let handles = self
             .tracked
             .iter()
-            .filter_map(|(handle, tracked)| (tracked.kind == Kind::Knife && !tracked.fan && tracked.task.player == owner).then_some(*handle))
+            .filter_map(|(handle, tracked)| {
+                (matches!(tracked.kind, TrackedKind::Knife { fan: false, .. }) && tracked.task.player == owner).then_some(*handle)
+            })
             .collect();
         self.retire_handles(handles);
     }
@@ -1089,7 +1177,7 @@ impl Projectiles {
             Vec::new()
         };
         self.retire_decoys(slot, undiscovered);
-        self.pending_knives.retain(|(task, _)| task.player.slot != slot);
+        self.pending_knives.retain(|pending| pending.task.player.slot != slot);
         let handles = self
             .tracked
             .iter()
@@ -1147,12 +1235,12 @@ impl Projectiles {
 
 pub fn execute(action: Action, mut current: impl FnMut() -> bool) -> ActionResult {
     match action.kind {
-        ActionKind::SpawnKnife { task, player, fan } => {
+        ActionKind::SpawnKnife { task, player, fan, settings } => {
             if !current() {
                 return ActionResult::Cancelled;
             }
             let mut created = None;
-            let result = spawn_knife(task, player, fan, &mut created, current).map(|mut knife| {
+            let result = spawn_knife(task, player, fan, settings, &mut created, current).map(|mut knife| {
                 if action.visuals {
                     let style = if fan.is_some() { TrailStyle::Fan } else { TrailStyle::Single };
                     knife.trail = Some(Trail::create(knife.handle, style));
@@ -1174,6 +1262,7 @@ fn spawn_knife(
     task: PlayerTask,
     player: LivePlayer,
     fan: Option<FanLaunch>,
+    settings: ThrowingKnivesSettings,
     created: &mut Option<i32>,
     mut current: impl FnMut() -> bool,
 ) -> Result<SpawnedKnife, Fault> {
@@ -1193,25 +1282,26 @@ fn spawn_knife(
         ));
     }
 
-    let (angles, origin, inherited_velocity) = if let Some(fan) = fan {
-        (fan.angles, fan.origin, Vec3::default())
+    let (angles, origin) = if let Some(fan) = fan {
+        (fan.angles, fan.origin)
     } else {
         let angles = s2sdk::GetClientEyeAngles(player.slot);
         let eye = s2sdk::GetClientEyePosition(player.slot);
-        (angles, add(eye, scale(forward(angles), 50.0)), s2sdk::GetClientAbsVelocity(player.slot))
+        (angles, add(eye, scale(forward(angles), 50.0)))
     };
-    let velocity = add(scale(forward(angles), funrounds_core::THROWING_KNIFE_SPEED), inherited_velocity);
+    let mut velocity = scale(forward(angles), settings.speed);
+    if settings.inherit_velocity {
+        velocity = add(velocity, s2sdk::GetClientAbsVelocity(player.slot));
+    }
     let model = match s2sdk::GetClientTeam(player.slot) {
         s2sdk::CSTeam::T => "weapons/models/knife/knife_default_t/weapon_knife_default_t.vmdl",
         _ => "weapons/models/knife/knife_default_ct/weapon_knife_default_ct.vmdl",
     };
 
+    let failed = |error: String| Fault::operation_for_slot("throwing_knives.spawn", player.slot, error);
     let handle = s2sdk::CreateEntityByName(&Str::from_str(KNIFE_ENTITY));
     if !s2sdk::IsValidEntHandle(handle) {
-        return Err(Fault::mechanism(
-            Mechanism::ThrowingKnives,
-            "could not create throwing-knife physics entity",
-        ));
+        return Err(failed("could not create throwing-knife physics entity".into()));
     }
     *created = Some(handle);
     if !current() {
@@ -1219,10 +1309,7 @@ fn spawn_knife(
     }
     let pointer = s2sdk::EntHandleToEntPointer(handle);
     if pointer == 0 {
-        return Err(Fault::mechanism(
-            Mechanism::ThrowingKnives,
-            "throwing-knife grenade pointer unavailable before spawn",
-        ));
+        return Err(failed("throwing-knife grenade pointer unavailable before spawn".into()));
     }
     s2sdk::SetEntityOwner(handle, player.pawn_handle);
     s2sdk::SetEntSchemaEnt2(
@@ -1248,35 +1335,23 @@ fn spawn_knife(
         return Err(Fault::cancelled("throwing-knife task cancelled during spawn"));
     }
     if !s2sdk::IsValidEntHandle(handle) {
-        return Err(Fault::mechanism(
-            Mechanism::ThrowingKnives,
-            "throwing-knife entity disappeared during spawn",
-        ));
+        return Err(failed("throwing-knife entity disappeared during spawn".into()));
     }
     let pointer = s2sdk::EntHandleToEntPointer(handle);
     if pointer == 0 || s2sdk::GetEntSchemaEnt2(pointer, &Str::from_str(DECOY_THROWER_CLASS), &Str::from_str("m_hThrower"), 0) != player.pawn_handle {
-        return Err(Fault::mechanism(
-            Mechanism::ThrowingKnives,
-            "throwing-knife grenade lost its thrower during spawn",
-        ));
+        return Err(failed("throwing-knife grenade lost its thrower during spawn".into()));
     }
     s2sdk::SetEntityModel(handle, &Str::from_str(model));
     s2sdk::SetEntityMoveType(handle, s2sdk::MoveType::Flygravity);
     if s2sdk::GetEntityMoveType(handle) != s2sdk::MoveType::Flygravity {
-        return Err(Fault::mechanism(
-            Mechanism::ThrowingKnives,
-            "throwing-knife MoveType did not change to Flygravity",
-        ));
+        return Err(failed("throwing-knife MoveType did not change to Flygravity".into()));
     }
-    s2sdk::SetEntityGravity(handle, funrounds_core::THROWING_KNIFE_GRAVITY);
-    include_player_interaction(handle).map_err(|error| Fault::mechanism(Mechanism::ThrowingKnives, error))?;
+    s2sdk::SetEntityGravity(handle, settings.gravity);
+    include_player_interaction(handle).map_err(failed)?;
     crate::imomoe_native_base::SetEntityDefaultCollisionGroup(handle);
-    set_elasticity(handle, funrounds_core::THROWING_KNIFE_ELASTICITY).map_err(|error| Fault::mechanism(Mechanism::ThrowingKnives, error))?;
+    set_elasticity(handle, settings.elasticity).map_err(failed)?;
     if !disable_grenade_think(pointer) {
-        return Err(Fault::mechanism(
-            Mechanism::ThrowingKnives,
-            "throwing-knife grenade think was not disabled",
-        ));
+        return Err(failed("throwing-knife grenade think was not disabled".into()));
     }
     s2sdk::SetEntityAngVelocity(handle, &Vec3 { x: 4000.0, y: 0.0, z: 0.0 });
     if !current() {
@@ -1293,15 +1368,13 @@ fn spawn_knife(
         return Err(Fault::cancelled("throwing-knife task cancelled during teleport"));
     }
     if !s2sdk::IsValidEntHandle(handle) {
-        return Err(Fault::mechanism(
-            Mechanism::ThrowingKnives,
-            "throwing-knife entity disappeared during teleport",
-        ));
+        return Err(failed("throwing-knife entity disappeared during teleport".into()));
     }
     Ok(SpawnedKnife {
         task,
         handle,
-        expires_at: s2sdk::GetGameTime() + funrounds_core::THROWING_KNIFE_LIFETIME,
+        expires_at: s2sdk::GetGameTime() + settings.lifetime_seconds,
+        velocity,
         trail: None,
     })
 }
@@ -1383,47 +1456,86 @@ fn claim_tracked_once(projectile: &mut Tracked) -> bool {
 }
 
 fn needs_dodgeball_touch(projectile: Tracked, touch_registered: bool) -> bool {
-    projectile.kind == Kind::Dodgeball && !projectile.claimed && !touch_registered
+    matches!(projectile.kind, TrackedKind::Dodgeball) && !projectile.claimed && !touch_registered
+}
+
+fn knife_damage(settings: ThrowingKnivesSettings, headshot: bool) -> (f32, bool) {
+    (if headshot { settings.head_damage } else { settings.body_damage }, headshot)
+}
+
+fn effective_velocity(current: Vec3, last: Option<Vec3>) -> Option<Vec3> {
+    if finite_vec(current) && length_squared(current) > f32::EPSILON {
+        Some(current)
+    } else {
+        last.filter(|&v| finite_vec(v) && length_squared(v) > f32::EPSILON)
+    }
+}
+
+fn trace_direction(position: Vec3, current_velocity: Vec3, last_velocity: Option<Vec3>, victim_eye: Vec3) -> Vec3 {
+    let current_ok = finite_vec(current_velocity) && length_squared(current_velocity) > f32::EPSILON;
+    let last_ok = last_velocity.filter(|&v| finite_vec(v) && length_squared(v) > f32::EPSILON);
+    match (current_ok, last_ok) {
+        (true, Some(prev)) if finite_vec(position) && finite_vec(victim_eye) => {
+            let to_victim = Vec3 {
+                x: victim_eye.x - position.x,
+                y: victim_eye.y - position.y,
+                z: victim_eye.z - position.z,
+            };
+            if length_squared(to_victim) > f32::EPSILON && dot(current_velocity, to_victim) < 0.0 {
+                prev
+            } else {
+                current_velocity
+            }
+        }
+        (true, _) => current_velocity,
+        (false, Some(prev)) => prev,
+        (false, None) => current_velocity,
+    }
+}
+
+fn trace_projectile_head_hit(projectile: i32, victim_pawn: i32, position: Vec3, direction: Vec3) -> bool {
+    if !finite_vec(position) || !finite_vec(direction) || length_squared(direction) <= f32::EPSILON {
+        return false;
+    }
+    let Some(trace) = (unsafe { std::ptr::addr_of!(crate::imomoe_native_base::__imomoe_native_base_TraceProjectileHeadHit).read() }) else {
+        return false;
+    };
+    unsafe { trace(projectile, victim_pawn, &position, &direction, KNIFE_HEAD_TRACE_DISTANCE) }
 }
 
 fn knife_impact(
+    settings: ThrowingKnivesSettings,
     task: PlayerTask,
     projectile: i32,
-    victim: LivePlayer,
-    victim_task: PlayerTask,
+    (victim, victim_task): (LivePlayer, PlayerTask),
     position: Vec3,
     velocity: Vec3,
-    eye: Vec3,
+    headshot: bool,
 ) -> Option<Impact> {
     if victim.slot != victim_task.player.slot
         || victim.pawn_handle as u32 != victim_task.player.pawn_handle
         || task.round != victim_task.round
         || !finite_vec(position)
         || !finite_vec(velocity)
-        || !finite_vec(eye)
         || length_squared(velocity) <= f32::EPSILON
     {
         return None;
     }
-    let headshot = distance_squared(position, eye) <= funrounds_core::THROWING_KNIFE_HEADSHOT_DISTANCE.powi(2);
+    let (amount, headshot) = knife_damage(settings, headshot);
     Some(Impact {
         task,
         projectile,
         victim,
         victim_task,
         kind: Kind::Knife,
-        amount: if headshot {
-            funrounds_core::THROWING_KNIFE_HEAD_DAMAGE
-        } else {
-            funrounds_core::THROWING_KNIFE_BODY_DAMAGE
-        },
+        amount,
         headshot,
         force: velocity,
         hit_position: position,
     })
 }
 
-fn knife_chicken_impact(task: PlayerTask, projectile: i32, chicken: i32, position: Vec3, velocity: Vec3) -> Option<ChickenImpact> {
+fn knife_chicken_impact(amount: f32, task: PlayerTask, projectile: i32, chicken: i32, position: Vec3, velocity: Vec3) -> Option<ChickenImpact> {
     if !finite_vec(position) || !finite_vec(velocity) || length_squared(velocity) <= f32::EPSILON {
         return None;
     }
@@ -1431,7 +1543,7 @@ fn knife_chicken_impact(task: PlayerTask, projectile: i32, chicken: i32, positio
         task,
         projectile,
         chicken,
-        amount: funrounds_core::THROWING_KNIFE_BODY_DAMAGE,
+        amount,
         force: velocity,
         hit_position: position,
     })
@@ -1565,12 +1677,8 @@ fn length_squared(vector: Vec3) -> f32 {
     vector.x * vector.x + vector.y * vector.y + vector.z * vector.z
 }
 
-fn distance_squared(left: Vec3, right: Vec3) -> f32 {
-    length_squared(Vec3 {
-        x: left.x - right.x,
-        y: left.y - right.y,
-        z: left.z - right.z,
-    })
+fn dot(left: Vec3, right: Vec3) -> f32 {
+    left.x * right.x + left.y * right.y + left.z * right.z
 }
 
 fn finite_vec(vector: Vec3) -> bool {
@@ -1580,7 +1688,7 @@ fn finite_vec(vector: Vec3) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use funrounds_core::{Capabilities, RoundController};
+    use funrounds_core::v2::{Capabilities, Config, OverlayPriority, OverlayStack, RoundController};
 
     const TEST_PROJECTILE: i32 = 0x3300;
     const TEST_CHICKEN: i32 = 0x3301;
@@ -1712,6 +1820,10 @@ mod tests {
         Vec3 { x: 400.0, y: 0.0, z: 0.0 }
     }
 
+    unsafe extern "C" fn test_client_eye_position(_: i32) -> Vec3 {
+        Vec3 { x: 100.0, y: 20.0, z: 30.0 }
+    }
+
     fn install_claim_imports() {
         unsafe {
             s2sdk::__s2sdk_GetMaxClients = Some(test_max_clients);
@@ -1719,6 +1831,7 @@ mod tests {
             s2sdk::__s2sdk_IsClientAlive = Some(test_client_alive);
             s2sdk::__s2sdk_GetClientHealth = Some(test_client_health);
             s2sdk::__s2sdk_GetClientPawn = Some(test_client_pawn);
+            s2sdk::__s2sdk_GetClientEyePosition = Some(test_client_eye_position);
             s2sdk::__s2sdk_PlayerSlotToEntHandle = Some(test_slot_to_controller);
             s2sdk::__s2sdk_EntPointerToEntHandle = Some(test_pointer_to_handle);
             s2sdk::__s2sdk_EntHandleToEntPointer = Some(test_handle_to_pointer);
@@ -1737,6 +1850,7 @@ mod tests {
             s2sdk::__s2sdk_IsClientAlive = None;
             s2sdk::__s2sdk_GetClientHealth = None;
             s2sdk::__s2sdk_GetClientPawn = None;
+            s2sdk::__s2sdk_GetClientEyePosition = None;
             s2sdk::__s2sdk_PlayerSlotToEntHandle = None;
             s2sdk::__s2sdk_EntPointerToEntHandle = None;
             s2sdk::__s2sdk_EntHandleToEntPointer = None;
@@ -1745,6 +1859,7 @@ mod tests {
             s2sdk::__s2sdk_GetEntityAbsVelocity = None;
             s2sdk::__s2sdk_GetEntSchemaEnt2 = None;
             s2sdk::__s2sdk_GetSchemaOffset = None;
+            crate::imomoe_native_base::__imomoe_native_base_TraceProjectileHeadHit = None;
         }
     }
 
@@ -1816,10 +1931,10 @@ mod tests {
     fn tracked_dodgeball(task: PlayerTask) -> Tracked {
         Tracked {
             task,
-            kind: Kind::Dodgeball,
+            kind: TrackedKind::Dodgeball,
             expires_at: None,
             claimed: false,
-            fan: false,
+            last_velocity: None,
         }
     }
 
@@ -1868,6 +1983,7 @@ mod tests {
         let (_, _, _, task) = sample_task();
         projectiles.action(ActionKind::SpawnKnife {
             fan: None,
+            settings: ThrowingKnivesSettings::default(),
             task,
             player: LivePlayer {
                 slot: task.player.slot,
@@ -1889,10 +2005,13 @@ mod tests {
             handle,
             Tracked {
                 task,
-                kind: Kind::Knife,
+                kind: TrackedKind::Knife {
+                    fan: false,
+                    settings: ThrowingKnivesSettings::default(),
+                },
                 expires_at: Some(10.0),
                 claimed: false,
-                fan: false,
+                last_velocity: None,
             },
         );
         let error = projectiles
@@ -1904,6 +2023,7 @@ mod tests {
                         task,
                         handle,
                         expires_at: 10.0,
+                        velocity: Vec3::default(),
                         trail: None,
                     }),
                 },
@@ -2056,95 +2176,140 @@ mod tests {
     }
 
     #[test]
-    fn eye_distance_uses_inclusive_legacy_headshot_boundary() {
-        let eye = Vec3 {
-            x: 100.0,
-            y: 200.0,
-            z: 300.0,
-        };
-        let edge = Vec3 {
-            x: 118.0,
-            y: 200.0,
-            z: 300.0,
-        };
-        let outside = Vec3 {
-            x: 118.001,
-            y: 200.0,
-            z: 300.0,
-        };
-        let limit = funrounds_core::THROWING_KNIFE_HEADSHOT_DISTANCE.powi(2);
-        assert!(distance_squared(eye, edge) <= limit);
-        assert!(distance_squared(eye, outside) > limit);
-    }
-
-    #[test]
-    fn knife_touch_damage_uses_exact_legacy_eye_distance_and_damage_values() {
-        let (mut players, _, _, task) = sample_task();
-        let victim = LivePlayer {
-            slot: 2,
-            controller_handle: 0x2200,
-            pawn_handle: 0x2201,
-        };
-        let victim_task = sample_victim_task(&mut players, task.round, victim);
-        let eye = Vec3 {
-            x: 100.0,
-            y: 200.0,
-            z: 300.0,
-        };
-        let velocity = Vec3 { x: 3500.0, y: 2.0, z: 0.0 };
-        let at_boundary = knife_impact(
-            task,
-            0x3300,
-            victim,
-            victim_task,
-            Vec3 {
-                x: 118.0,
-                y: 200.0,
-                z: 300.0,
-            },
-            velocity,
-            eye,
-        )
-        .unwrap();
-        assert!(at_boundary.headshot);
-        assert_eq!(at_boundary.amount, 250.0);
-        assert_eq!(
-            at_boundary.hit_position,
-            Vec3 {
-                x: 118.0,
-                y: 200.0,
-                z: 300.0
-            }
-        );
-
-        let outside = knife_impact(
-            task,
-            0x3301,
-            victim,
-            victim_task,
-            Vec3 {
-                x: 118.001,
-                y: 200.0,
-                z: 300.0,
-            },
-            velocity,
-            eye,
-        )
-        .unwrap();
-        assert!(!outside.headshot);
-        assert_eq!(outside.amount, 80.0);
-    }
-
-    #[test]
-    fn knife_claims_only_an_explicitly_validated_chicken_touch_once() {
+    fn knife_touch_damage_uses_native_head_trace_and_last_velocity_fallback() {
         let _imports = crate::NATIVE_IMPORT_TEST.lock().unwrap();
         crate::test_support::init_plugify_strings();
         install_claim_imports();
+
+        static HEAD_TRACE_MATCH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        static LAST_TRACE_DIR_X: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+        unsafe extern "C" fn mock_head_trace(projectile: i32, victim: i32, _pos: &Vec3, dir: &Vec3, max_dist: f32) -> bool {
+            assert_eq!(projectile, TEST_PROJECTILE);
+            assert_eq!(victim, TEST_VICTIM_PAWN);
+            assert_eq!(max_dist, KNIFE_HEAD_TRACE_DISTANCE);
+            LAST_TRACE_DIR_X.store(dir.x as i32, std::sync::atomic::Ordering::SeqCst);
+            HEAD_TRACE_MATCH.load(std::sync::atomic::Ordering::SeqCst)
+        }
+        unsafe extern "C" fn bounced_back_velocity(_: i32) -> Vec3 {
+            Vec3 { x: -1200.0, y: 0.0, z: 0.0 }
+        }
+
+        unsafe {
+            crate::imomoe_native_base::__imomoe_native_base_TraceProjectileHeadHit = Some(mock_head_trace);
+        }
+
+        let (mut players, _, _, task) = sample_task();
+        let victim = LivePlayer {
+            slot: 2,
+            controller_handle: 0x1002,
+            pawn_handle: TEST_VICTIM_PAWN,
+        };
+        let _victim_task = sample_victim_task(&mut players, task.round, victim);
+        let settings = ThrowingKnivesSettings {
+            body_damage: 45.0,
+            head_damage: 90.0,
+            ..ThrowingKnivesSettings::default()
+        };
+        let knife_touch = TouchContext {
+            dodgeball_enabled: false,
+            remove_dodgeball_on_world_hit: false,
+            knives: KnifeModes { throwing: true, fan: false },
+            damageable_chicken: false,
+        };
+
+        // 1. Headshot confirmed by native trace -> head_damage, headshot=true.
+        HEAD_TRACE_MATCH.store(true, std::sync::atomic::Ordering::SeqCst);
+        let mut head_proj = Projectiles::default();
+        head_proj.tracked.insert(
+            TEST_PROJECTILE,
+            Tracked {
+                task,
+                kind: TrackedKind::Knife { fan: false, settings },
+                expires_at: None,
+                claimed: false,
+                last_velocity: Some(Vec3 { x: 3500.0, y: 0.0, z: 0.0 }),
+            },
+        );
+        unsafe { s2sdk::__s2sdk_GetEntityAbsVelocity = Some(bounced_back_velocity) };
+        let Claim::Apply(head_impact) = head_proj.claim_touch(TEST_PROJECTILE, TEST_VICTIM_PAWN, task.round, &players, knife_touch) else {
+            panic!("knife touch on player must enqueue impact");
+        };
+        assert!(head_impact.headshot);
+        assert_eq!(head_impact.amount, 90.0);
+        // Bounced-back velocity (-1200) points away from victim eye (100 - 10 = +90), so last_velocity (+3500) is traced.
+        assert_eq!(LAST_TRACE_DIR_X.load(std::sync::atomic::Ordering::SeqCst), 3500);
+
+        // 2. Non-head hitbox (e.g. chest / chicken) -> body_damage, headshot=false.
+        HEAD_TRACE_MATCH.store(false, std::sync::atomic::Ordering::SeqCst);
+        let mut body_proj = Projectiles::default();
+        body_proj.tracked.insert(
+            TEST_PROJECTILE,
+            Tracked {
+                task,
+                kind: TrackedKind::Knife { fan: false, settings },
+                expires_at: None,
+                claimed: false,
+                last_velocity: Some(Vec3 { x: 3500.0, y: 0.0, z: 0.0 }),
+            },
+        );
+        unsafe { s2sdk::__s2sdk_GetEntityAbsVelocity = Some(test_entity_velocity) };
+        let Claim::Apply(body_impact) = body_proj.claim_touch(TEST_PROJECTILE, TEST_VICTIM_PAWN, task.round, &players, knife_touch) else {
+            panic!("knife touch on player body must enqueue impact");
+        };
+        assert!(!body_impact.headshot);
+        assert_eq!(body_impact.amount, 45.0);
+        assert_eq!(LAST_TRACE_DIR_X.load(std::sync::atomic::Ordering::SeqCst), 400);
+
+        clear_claim_imports();
+    }
+
+    #[test]
+    fn v2_knife_settings_survive_queueing_and_apply_to_chicken_touch_once() {
+        use rand::{SeedableRng, rngs::StdRng};
+
+        let config = Config::parse(
+            r#"{
+                "schema_version": 2,
+                "modes": [{
+                    "id": "knives",
+                    "enabled": true,
+                    "name": "Knives",
+                    "description": "Ordinary and fan projectile policies",
+                    "base": {
+                        "loadout": { "knives": 1 },
+                        "mechanisms": {
+                            "throwing_knives": { "body_damage": 32, "allow_self_hit": false },
+                            "knife_fan": { "knives": 4, "cooldown_seconds": 1, "knife": { "body_damage": 40 } }
+                        }
+                    }
+                }]
+            }"#,
+        )
+        .unwrap();
+        let mut overlays = OverlayStack::default();
+        overlays.push(OverlayPriority::ModeBase, &config.modes[0].base);
+        let mechanisms = overlays.resolve(&mut StdRng::seed_from_u64(1)).mechanisms;
+        let ordinary = mechanisms.throwing_knives.unwrap();
+        let fan = mechanisms.knife_fan.unwrap().knife;
+
+        unsafe extern "C" fn time() -> f32 {
+            1.0
+        }
+        let _imports = crate::NATIVE_IMPORT_TEST.lock().unwrap();
+        crate::test_support::init_plugify_strings();
+        install_claim_imports();
+        unsafe { s2sdk::__s2sdk_GetGameTime = Some(time) };
         let (players, _rounds, _key, task) = sample_task();
-        for fan in [false, true] {
+        let player = LivePlayer::resolve(task.player.slot).unwrap();
+        for (is_fan, settings, expected_damage) in [(false, ordinary, 32.0), (true, fan, 40.0)] {
             let knife_touch = TouchContext {
                 dodgeball_enabled: false,
-                knives: KnifeModes { throwing: !fan, fan },
+                remove_dodgeball_on_world_hit: false,
+                knives: KnifeModes {
+                    throwing: !is_fan,
+                    fan: is_fan,
+                },
                 damageable_chicken: true,
             };
             let non_chicken_touch = TouchContext {
@@ -2152,14 +2317,39 @@ mod tests {
                 ..knife_touch
             };
             let mut projectiles = Projectiles::default();
-            projectiles.tracked.insert(
-                TEST_PROJECTILE,
-                Tracked {
-                    task,
-                    kind: Kind::Knife,
-                    expires_at: None,
-                    claimed: false,
-                    fan,
+            let actions = if is_fan {
+                let launch = FanLaunch {
+                    weapon: 0x2001,
+                    target: None,
+                    angles: Vec3::default(),
+                    origin: Vec3::default(),
+                };
+                projectiles.queue_fan(task, player, vec![launch], settings)
+            } else {
+                projectiles.schedule_knife(task, 1, settings);
+                projectiles.take_due_knives(2, task.round, &players)
+            };
+            projectiles
+                .action_finished(
+                    actions[0],
+                    ActionResult::Spawned {
+                        created: Some(TEST_PROJECTILE),
+                        result: Ok(SpawnedKnife {
+                            task,
+                            handle: TEST_PROJECTILE,
+                            expires_at: 3.5,
+                            velocity: Vec3::default(),
+                            trail: None,
+                        }),
+                    },
+                    true,
+                )
+                .unwrap();
+            assert_eq!(
+                projectiles.claim_touch(TEST_PROJECTILE, task.player.pawn_handle as i32, task.round, &players, knife_touch),
+                Claim::Block {
+                    projectile: TEST_PROJECTILE,
+                    remove: false
                 },
             );
 
@@ -2174,7 +2364,7 @@ mod tests {
             assert_eq!(impact.task, task);
             assert_eq!(impact.projectile, TEST_PROJECTILE);
             assert_eq!(impact.chicken, TEST_CHICKEN);
-            assert_eq!(impact.amount, funrounds_core::THROWING_KNIFE_BODY_DAMAGE);
+            assert_eq!(impact.amount, expected_damage);
             assert_eq!(
                 projectiles.claim_touch(TEST_PROJECTILE, TEST_CHICKEN, task.round, &players, knife_touch),
                 Claim::Block {
@@ -2189,6 +2379,8 @@ mod tests {
             assert!(!projectiles.tracked.contains_key(&TEST_PROJECTILE));
             assert!(projectiles.retired.contains(&TEST_PROJECTILE));
         }
+        crate::touch::forget(TEST_PROJECTILE);
+        unsafe { s2sdk::__s2sdk_GetGameTime = None };
         clear_claim_imports();
     }
 
@@ -2208,6 +2400,7 @@ mod tests {
         let (mut players, _rounds, _key, task) = sample_task();
         let dodgeball_touch = TouchContext {
             dodgeball_enabled: true,
+            remove_dodgeball_on_world_hit: true,
             knives: KnifeModes::default(),
             damageable_chicken: false,
         };
@@ -2223,6 +2416,20 @@ mod tests {
         // synthetic native damage call is recognized as re-entry, not a new hit.
         let mut touch_first = Projectiles::default();
         touch_first.tracked.insert(TEST_PROJECTILE, tracked_dodgeball(task));
+        assert_eq!(
+            touch_first.claim_touch(
+                TEST_PROJECTILE,
+                0,
+                task.round,
+                &players,
+                TouchContext {
+                    remove_dodgeball_on_world_hit: false,
+                    ..dodgeball_touch
+                }
+            ),
+            Claim::Ignore,
+            "an enabled world bounce must leave the projectile available for the next collision"
+        );
         let Claim::Apply(touch_impact) = touch_first.claim_touch(TEST_PROJECTILE, TEST_VICTIM_PAWN, task.round, &players, dodgeball_touch) else {
             panic!("player Touch must own the first collision");
         };
@@ -2318,10 +2525,10 @@ mod tests {
         let (_players, _rounds, _key, task) = sample_task();
         let mut tracked = Tracked {
             task,
-            kind: Kind::Dodgeball,
+            kind: TrackedKind::Dodgeball,
             expires_at: None,
             claimed: false,
-            fan: false,
+            last_velocity: None,
         };
         assert!(needs_dodgeball_touch(tracked, false));
         assert!(!needs_dodgeball_touch(tracked, true));
@@ -2341,7 +2548,7 @@ mod tests {
             projectiles
                 .tracked
                 .get(&handle)
-                .is_some_and(|tracked| tracked.kind == Kind::Dodgeball && tracked.task == task)
+                .is_some_and(|tracked| matches!(tracked.kind, TrackedKind::Dodgeball) && tracked.task == task)
         );
         assert!(projectiles.recent_decoys.is_empty());
     }
@@ -2481,10 +2688,13 @@ mod tests {
             impact.projectile,
             Tracked {
                 task,
-                kind: Kind::Knife,
+                kind: TrackedKind::Knife {
+                    fan: false,
+                    settings: ThrowingKnivesSettings::default(),
+                },
                 expires_at: None,
                 claimed: true,
-                fan: false,
+                last_velocity: None,
             },
         );
         assert!(projectiles.begin_native_impact(impact));
@@ -2516,10 +2726,10 @@ mod tests {
                 damage.traced_head = !physical_head;
                 damage.hit_group = if physical_head { 0 } else { 1 };
                 let impact = projectiles.attribute_synthetic_impact(&mut damage).unwrap();
-                use funrounds_core::Headshots;
+                use funrounds_core::v2::HeadshotsMode as Headshots;
                 assert_eq!(damage.headshot_policy(Headshots::Disabled, true, true).0, i32::from(physical_head));
                 let rule = damage.headshot_policy(Headshots::Only, true, true);
-                assert_eq!(rule, if physical_head { (0, 1.5, true) } else { (1, 1.0, false) });
+                assert_eq!(rule, if physical_head { (0, 1.0, true) } else { (1, 1.0, false) });
                 assert_eq!(damage.headshot_policy(Headshots::Normal, true, true), (0, 1.0, physical_head));
                 assert_eq!(impact.headshot, physical_head);
                 assert_eq!(damage.has_head_contact(), physical_head);
@@ -2602,13 +2812,13 @@ mod tests {
         };
         let victim_task = sample_victim_task(&mut players, rounds.generation(), victim);
         let impact = knife_impact(
+            ThrowingKnivesSettings::default(),
             attacker_task,
             0x3300,
-            victim,
-            victim_task,
+            (victim, victim_task),
             Vec3 { x: 118.0, y: 0.0, z: 0.0 },
             Vec3 { x: 3500.0, y: 0.0, z: 0.0 },
-            Vec3 { x: 100.0, y: 0.0, z: 0.0 },
+            true,
         )
         .unwrap();
         assert!(players.validates(impact.victim_task, rounds.generation(), victim.pawn_handle as u32));
@@ -2697,15 +2907,18 @@ mod tests {
             impact.projectile,
             Tracked {
                 task,
-                kind: Kind::Knife,
+                kind: TrackedKind::Knife {
+                    fan: false,
+                    settings: ThrowingKnivesSettings::default(),
+                },
                 expires_at: Some(1.0),
                 claimed: true,
-                fan: false,
+                last_velocity: None,
             },
         );
         projectiles.retired.insert(0x4400);
         projectiles.baseline_decoys.insert(0x5500);
-        projectiles.pending_knives.push((task, 1));
+        projectiles.schedule_knife(task, 1, ThrowingKnivesSettings::default());
         projectiles.seen_decoys.insert(0x6600);
         projectiles.pending_decoys.push(PendingDecoy { task, expires_at: 1.0 });
         projectiles.recent_decoys.push(RecentDecoy {
@@ -2716,14 +2929,14 @@ mod tests {
         projectiles.active_impact = Some(impact);
 
         crate::touch::track(impact.projectile);
-        assert!(crate::touch::owns(impact.projectile));
-        assert!(!crate::touch::owns(impact.projectile + (1 << 15)));
+        assert!(crate::touch::owns_projectile(impact.projectile));
+        assert!(!crate::touch::owns_projectile(impact.projectile + (1 << 15)));
         crate::touch::forget(impact.projectile);
-        assert!(!crate::touch::owns(impact.projectile));
+        assert!(!crate::touch::owns_projectile(impact.projectile));
         crate::touch::track(impact.projectile);
         projectiles.discard_map_state();
 
-        assert!(!crate::touch::owns(impact.projectile));
+        assert!(!crate::touch::owns_projectile(impact.projectile));
         assert!(projectiles.tracked.is_empty());
         assert!(projectiles.retired.is_empty());
         assert!(projectiles.baseline_decoys.is_empty());

@@ -4,7 +4,6 @@
 use super::input::*;
 
 #[derive(Debug, Default, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(default, deny_unknown_fields)]
 pub(super) struct AbilitiesInput {
     /// Enable Zeus spatial transfer (requires `taser` and positive `combat.taser_charge`).

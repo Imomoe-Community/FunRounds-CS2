@@ -9,16 +9,26 @@ use crate::{
     identification::{ghost_opponents, teammates_are_enemies},
     imomoe_native_base, s2sdk,
 };
-use funrounds_core::{GhostFrame, GhostPose, GhostSettings, GhostState, PlayerIdentity, RoundGeneration, TeamFilter};
+use funrounds_core::{GhostFrame, GhostHopInput, GhostPose, GhostState, PlayerIdentity, RoundGeneration, v2};
 use plugify::{Arr, Str, Vec3};
 use std::{
     collections::{BTreeMap, HashMap},
     sync::OnceLock,
 };
+use v2::GhostSettings;
+#[cfg(test)]
+use v2::GhostTeamFilter;
 
+#[cfg(test)]
 const IN_ATTACK: u64 = 1 << 0;
 const IN_DUCK: u64 = 1 << 2;
+const IN_FORWARD: u64 = 1 << 3;
+const IN_BACK: u64 = 1 << 4;
+#[cfg(test)]
 const IN_USE: u64 = 1 << 5;
+const IN_MOVELEFT: u64 = 1 << 9;
+const IN_MOVERIGHT: u64 = 1 << 10;
+#[cfg(test)]
 const IN_ATTACK2: u64 = 1 << 11;
 const IN_RELOAD: u64 = 1 << 13;
 const IN_SPEED: u64 = 1 << 16;
@@ -121,6 +131,7 @@ impl BreathState {
 #[derive(Default)]
 pub(crate) struct GhostRuntime {
     published_targets: BTreeMap<i32, i32>,
+    transmit_targets: BTreeMap<i32, i32>,
     target_update_pending: bool,
     empty_target_clear_pending: bool,
     transmit: TransmitLease,
@@ -130,9 +141,12 @@ pub(crate) struct GhostRuntime {
 }
 
 impl GhostRuntime {
-    pub(crate) fn publish_targets(&mut self, desired: &[(i32, i32)]) -> Result<(), Fault> {
-        let desired = normalize_targets(desired.iter().copied());
-        self.publish_target_map(desired)?;
+    pub(crate) fn publish_targets(&mut self, desired: &[(i32, i32, bool)]) -> Result<(), Fault> {
+        // The provider's ghost target list also suppresses native passive noise.
+        self.publish_target_map(normalize_targets(
+            desired.iter().filter_map(|&(slot, pawn, suppress)| suppress.then_some((slot, pawn))),
+        ))?;
+        self.transmit_targets = normalize_targets(desired.iter().map(|&(slot, pawn, _)| (slot, pawn)));
         self.sync_transmit_targets()
     }
 
@@ -172,6 +186,7 @@ impl GhostRuntime {
             let _ = self.publish_radar_map(BTreeMap::new());
         }
         self.transmit = TransmitLease::default();
+        self.transmit_targets.clear();
         self.published_targets.clear();
         self.target_update_pending = false;
         if !had_native_targets {
@@ -187,17 +202,18 @@ impl GhostRuntime {
     }
 
     // Radar uses every active Ghost source, not the alpha-zero BOT/transmit list.
-    pub(crate) fn sync_radar(&mut self, sources: &[GhostBreathSource]) -> Result<(), Fault> {
-        if sources.is_empty() && self.radar_targets.is_empty() && !self.radar_update_pending {
+    pub(crate) fn sync_radar(&mut self, sources: &[GhostBreathSource], hidden_pawns: &[(i32, i32)]) -> Result<(), Fault> {
+        if sources.is_empty() && hidden_pawns.is_empty() && self.radar_targets.is_empty() && !self.radar_update_pending {
             return Ok(());
         }
         let ghosts = sources
             .iter()
             .filter_map(|source| {
                 let player = source.player;
-                (ghost_source_matches(source)
+                (source.settings.hide_on_radar
+                    && ghost_source_matches(source)
                     && LivePlayer::resolve(player.slot) == Some(player)
-                    && source.settings.team.matches(s2sdk::GetClientTeam(player.slot) as i32))
+                    && source.settings.team_filter.matches_team(s2sdk::GetClientTeam(player.slot) as i32))
                 .then_some((player.slot, player.pawn_handle))
             })
             .collect::<Vec<_>>();
@@ -205,8 +221,13 @@ impl GhostRuntime {
             .filter(|&slot| s2sdk::IsClientInGame(slot))
             .map(|slot| (slot, s2sdk::GetClientTeam(slot) as i32, LivePlayer::resolve(slot).is_some()))
             .collect::<Vec<_>>();
-        let desired = desired_radar_targets(&ghosts, &players, teammates_are_enemies()?)
+        let mut desired = desired_radar_targets(&ghosts, &players, teammates_are_enemies()?)
             .map_err(|error| Fault::mechanism(Mechanism::GhostVisibility, error))?;
+        for &(slot, handle) in hidden_pawns {
+            if handle != -1 {
+                desired.insert(slot, (handle, u64::MAX));
+            }
+        }
         self.publish_radar_map(desired)
     }
 
@@ -278,6 +299,7 @@ impl GhostRuntime {
 
     pub(crate) fn remove_player(&mut self, slot: i32) -> Result<(), Fault> {
         self.stop_breath(slot);
+        self.transmit_targets.remove(&slot);
         let mut failure = None;
         if self.published_targets.contains_key(&slot) || self.target_update_pending || self.empty_target_clear_pending {
             let mut targets = self.published_targets.clone();
@@ -312,6 +334,7 @@ impl GhostRuntime {
     }
 
     pub(crate) fn clear(&mut self) -> Result<(), Fault> {
+        self.transmit_targets.clear();
         let mut failure = None;
         for (_, mut breath) in self.breaths.drain() {
             stop_clip(&mut breath);
@@ -336,6 +359,7 @@ impl GhostRuntime {
 
     pub(crate) fn is_clean(&self) -> bool {
         self.published_targets.is_empty()
+            && self.transmit_targets.is_empty()
             && !self.target_update_pending
             && !self.empty_target_clear_pending
             && self.transmit.is_empty()
@@ -345,7 +369,7 @@ impl GhostRuntime {
     }
 
     fn sync_transmit_targets(&mut self) -> Result<(), Fault> {
-        if self.published_targets.is_empty() {
+        if self.transmit_targets.is_empty() {
             return self.sync_transmit(std::iter::empty());
         }
         let max_clients = s2sdk::GetMaxClients();
@@ -355,7 +379,7 @@ impl GhostRuntime {
             .collect::<Vec<_>>();
         // The pawn's transmit hide does not cover separately networked world attachments.
         let mut targets = Vec::new();
-        for (&slot, &handle) in &self.published_targets {
+        for (&slot, &handle) in &self.transmit_targets {
             targets.push((slot, handle));
             let Some(player) = LivePlayer::resolve(slot).filter(|player| player.pawn_handle == handle) else {
                 continue;
@@ -381,16 +405,6 @@ impl GhostRuntime {
 
 fn ghost_source_matches(source: &GhostBreathSource) -> bool {
     source.identity.pawn_handle == source.player.pawn_handle as u32
-}
-
-pub(crate) fn team_names(settings: GhostSettings) -> Result<Option<(&'static str, &'static str)>, Fault> {
-    // mp_teamname_1 is CT; mp_teamname_2 is T.
-    let names = match settings.team {
-        TeamFilter::Terrorists => ("保卫者", "潜伏者"),
-        TeamFilter::CounterTerrorists => ("潜伏者", "保卫者"),
-        TeamFilter::None | TeamFilter::All => return Ok(None),
-    };
-    Ok((!teammates_are_enemies()?).then_some(names))
 }
 
 fn stop_clip(breath: &mut BreathState) {
@@ -474,18 +488,75 @@ impl GhostEffect {
         self.alpha = 127;
     }
 
-    pub(crate) fn update(&mut self, player: LivePlayer, settings: GhostSettings, now: f32) -> u8 {
+    pub(crate) fn update(&mut self, player: LivePlayer, settings: GhostSettings, now: f32, can_boost: bool) -> u8 {
         let buttons = s2sdk::GetClientButtons(player.slot, 0);
         let flags = s2sdk::GetClientFlags(player.slot);
         let weapon_reloading = active_weapon_reloading(player);
-        let velocity = s2sdk::GetClientAbsVelocity(player.slot);
+        let mut velocity = s2sdk::GetClientAbsVelocity(player.slot);
+        let grounded = flags & FL_ONGROUND != 0;
+        let crouching = buttons & IN_DUCK != 0 || (grounded && flags & FL_DUCKING != 0);
+        let get_angles = unsafe { std::ptr::addr_of!(s2sdk::__s2sdk_GetClientEyeAngles).read() };
+        let set_velocity = unsafe { std::ptr::addr_of!(s2sdk::__s2sdk_SetClientAbsVelocity).read() };
+        let yaw_degrees = get_angles.map_or(f32::NAN, |f| unsafe { f(player.slot) }.y);
+        let wish_forward = if buttons & IN_FORWARD != 0 { 1.0 } else { 0.0 } - if buttons & IN_BACK != 0 { 1.0 } else { 0.0 };
+        let wish_right = if buttons & IN_MOVERIGHT != 0 { 1.0 } else { 0.0 } - if buttons & IN_MOVELEFT != 0 { 1.0 } else { 0.0 };
+        if let Some((vx, vy)) = self.state.hop_velocity_v2(
+            settings,
+            GhostHopInput {
+                grounded,
+                crouching,
+                wish_forward,
+                wish_right,
+                yaw_degrees,
+                vx: velocity.x,
+                vy: velocity.y,
+                vz: velocity.z,
+                can_boost: can_boost && set_velocity.is_some(),
+            },
+            now,
+        ) && let Some(apply_velocity) = set_velocity
+        {
+            velocity.x = vx;
+            velocity.y = vy;
+            unsafe { apply_velocity(player.slot, &velocity) };
+            clear_ghost_hop_stamina(player.pawn_handle);
+        }
         let input = frame(buttons, flags, weapon_reloading, velocity);
-        self.alpha = self.state.alpha(settings, input, now);
+        self.alpha = self.state.alpha_v2(settings, input, now);
         self.alpha
     }
 
     pub(crate) fn fully_invisible(&self) -> bool {
         self.alpha == 0
+    }
+}
+
+fn clear_ghost_hop_stamina(pawn_handle: i32) {
+    let (Some(lookup), Some(set_float), Some(to_ptr), Some(to_handle), Some(get_schema)) = (unsafe {
+        (
+            std::ptr::addr_of!(s2sdk::__s2sdk_GetSchemaOffset).read(),
+            std::ptr::addr_of!(s2sdk::__s2sdk_SetEntSchemaFloat2).read(),
+            std::ptr::addr_of!(s2sdk::__s2sdk_EntHandleToEntPointer).read(),
+            std::ptr::addr_of!(s2sdk::__s2sdk_EntPointerToEntHandle).read(),
+            std::ptr::addr_of!(s2sdk::__s2sdk_GetEntSchema2).read(),
+        )
+    }) else {
+        return;
+    };
+    let pawn_class = Str::from_str("CBasePlayerPawn");
+    let services_field = Str::from_str("m_pMovementServices");
+    let move_class = Str::from_str("CCSPlayer_MovementServices");
+    let stamina_field = Str::from_str("m_flStamina");
+    if unsafe { lookup(&pawn_class, &services_field) < 0 || lookup(&move_class, &stamina_field) < 0 } {
+        return;
+    }
+    let pawn = unsafe { to_ptr(pawn_handle) };
+    if pawn == 0 || unsafe { to_handle(pawn) } != pawn_handle {
+        return;
+    }
+    let movement = unsafe { get_schema(pawn, &pawn_class, &services_field, 0) } as usize;
+    if movement != 0 {
+        unsafe { set_float(movement, &move_class, &stamina_field, 0.0, true, 0) };
     }
 }
 
@@ -515,9 +586,7 @@ fn frame(buttons: u64, flags: i32, weapon_reloading: bool, velocity: Vec3) -> Gh
         },
         grounded: on_ground,
         crouching: buttons & IN_DUCK != 0,
-        attacking: buttons & (IN_ATTACK | IN_ATTACK2) != 0,
         reloading: buttons & IN_RELOAD != 0 || weapon_reloading,
-        using: buttons & IN_USE != 0,
     }
 }
 
@@ -527,10 +596,9 @@ fn active_weapon_reloading(player: LivePlayer) -> bool {
     if !s2sdk::IsValidEntHandle(weapon) || s2sdk::GetEntityOwner(weapon) != player.pawn_handle {
         return false;
     }
-    let pointer = s2sdk::EntHandleToEntPointer(weapon);
-    if pointer == 0 || s2sdk::EntPointerToEntHandle(pointer) != weapon {
+    let Some(pointer) = crate::game::live_entity_pointer(weapon) else {
         return false;
-    }
+    };
     s2sdk::GetEntSchema2(pointer, &Str::from_str(class), &Str::from_str(WEAPON_IN_RELOAD), 0) != 0
 }
 
@@ -547,7 +615,7 @@ fn reload_schema_class() -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use funrounds_core::{Capabilities, PlayerTracker, RoundController};
+    use funrounds_core::{Capabilities, PlayerTracker, v2::RoundController};
     use std::sync::Mutex;
 
     #[cfg(test)]
@@ -911,7 +979,6 @@ mod tests {
         assert!(crouch_jump.crouching);
         assert!(frame(IN_DUCK, 0, false, MOVING).crouching, "jump button is unnecessary");
         assert!((crouch_jump.horizontal_speed - 100.0).abs() < f32::EPSILON);
-        assert!(!crouch_jump.attacking);
 
         let airborne_stale_duck_flag = frame(0, FL_DUCKING, false, MOVING);
         assert_eq!(airborne_stale_duck_flag.pose, GhostPose::Normal);
@@ -937,9 +1004,7 @@ mod tests {
         assert_eq!(grounded_stale_duck.pose, GhostPose::Crouching);
 
         let actions = frame(IN_ATTACK | IN_ATTACK2 | IN_RELOAD | IN_USE, 0, false, MOVING);
-        assert!(actions.attacking);
         assert!(actions.reloading);
-        assert!(actions.using);
     }
 
     #[test]
@@ -948,10 +1013,10 @@ mod tests {
         let mut state = GhostState::default();
 
         for (buttons, flags) in [(0, FL_DUCKING), (IN_SPEED, 0), (IN_SPEED, FL_ONGROUND), (IN_DUCK, FL_ONGROUND)] {
-            for (speed, expected) in [(0.0, 0), (100.0, 0), (150.0, 64), (200.0, 127), (250.0, 127)] {
+            for (speed, expected) in [(0.0, 0), (50.0, 32), (100.0, 64), (150.0, 95), (200.0, 127), (250.0, 127)] {
                 // Vertical velocity never changes the horizontal speed gate.
                 let input = frame(buttons, flags, false, Vec3 { x: speed, y: 0.0, z: 300.0 });
-                assert_eq!(state.alpha(settings, input, 1.0), expected, "{input:?}");
+                assert_eq!(state.alpha_v2(settings, input, 1.0), expected, "{input:?}");
             }
         }
     }
@@ -963,12 +1028,13 @@ mod tests {
         let crouching = FL_ONGROUND | FL_DUCKING;
 
         // R is released, but the active weapon's native reload state is still set.
-        assert_eq!(state.alpha(settings, frame(0, crouching, true, MOVING), 1.0), 127);
-        assert_eq!(state.alpha(settings, frame(0, crouching, true, MOVING), 1.1), 127);
-        // Native reload finished: the 0.25-second release delay still reveals the player.
-        assert_eq!(state.alpha(settings, frame(0, crouching, false, MOVING), 1.2), 127);
-        assert_eq!(state.alpha(settings, frame(0, crouching, false, MOVING), 1.44), 127);
-        assert_eq!(state.alpha(settings, frame(0, crouching, false, MOVING), 1.45), 0);
+        assert_eq!(state.alpha_v2(settings, frame(0, crouching, true, MOVING), 1.0), 127);
+        assert_eq!(state.alpha_v2(settings, frame(0, crouching, true, MOVING), 1.1), 127);
+        // Native reload finished: the 0.25-second release delay still reveals the player, then falls back to speed-based alpha.
+        assert_eq!(state.alpha_v2(settings, frame(0, crouching, false, MOVING), 1.2), 127);
+        assert_eq!(state.alpha_v2(settings, frame(0, crouching, false, MOVING), 1.44), 127);
+        assert_eq!(state.alpha_v2(settings, frame(0, crouching, false, MOVING), 1.45), 64);
+        assert_eq!(state.alpha_v2(settings, frame(0, crouching, false, STILL), 1.46), 0);
     }
 
     #[test]
@@ -1377,9 +1443,8 @@ mod tests {
             source
         }
         fn sync(runtime: &mut GhostRuntime, names: &mut crate::identification::Identification) {
-            names.sync_opponents(&[source().player]).unwrap();
-            runtime.publish_target_map(BTreeMap::from([(1, 201)])).unwrap();
-            runtime.sync_transmit_targets().unwrap();
+            names.sync_opponents(&[source().player], &[]).unwrap();
+            runtime.publish_targets(&[(1, 201, false)]).unwrap();
         }
         fn receiver_hidden() -> bool {
             MOCK_HIDDEN.lock().unwrap().get(&2).is_some_and(|handles| handles.contains(&201))
@@ -1428,7 +1493,7 @@ mod tests {
             MOCK_HIDDEN.lock().unwrap().entry(2).or_default().insert(externally_hidden);
 
             let mut runtime = GhostRuntime::default();
-            runtime.publish_targets(&[(1, 201)]).unwrap();
+            runtime.publish_targets(&[(1, 201, true)]).unwrap();
             let hidden = MOCK_HIDDEN.lock().unwrap();
             assert_eq!(
                 hidden[&2],
@@ -1447,7 +1512,7 @@ mod tests {
 
             // FFA makes the same-team alive client hostile, but not the observer or dead enemy.
             FFA.store(true, Ordering::Relaxed);
-            runtime.publish_targets(&[(1, 201)]).unwrap();
+            runtime.publish_targets(&[(1, 201, true)]).unwrap();
             let hidden = MOCK_HIDDEN.lock().unwrap();
             assert_eq!(
                 hidden[&0],
@@ -1465,7 +1530,7 @@ mod tests {
                 .unwrap()
                 .insert(1, vec![carried, stale_owner, externally_hidden, reused_index_new_serial]);
             WEAPON_OWNERS.lock().unwrap().remove(&carried);
-            runtime.publish_targets(&[(1, 201)]).unwrap();
+            runtime.publish_targets(&[(1, 201, true)]).unwrap();
             let hidden = MOCK_HIDDEN.lock().unwrap();
             assert_eq!(
                 hidden[&2],
@@ -1504,11 +1569,11 @@ mod tests {
             let mut ghost = source();
             ghost.player = participant(0); // CT Ghost; slot 2 is also CT.
             ghost.identity.pawn_handle = 200;
-            ghost.settings.team = funrounds_core::TeamFilter::CounterTerrorists;
+            ghost.settings.team_filter = GhostTeamFilter::CounterTerrorists;
             let sync = |runtime: &mut GhostRuntime, names: &mut crate::identification::Identification| {
-                runtime.publish_targets(&[(0, 200)]).unwrap();
-                runtime.sync_radar(&[ghost]).unwrap();
-                names.sync_opponents(&[ghost.player]).unwrap();
+                runtime.publish_targets(&[(0, 200, true)]).unwrap();
+                runtime.sync_radar(&[ghost], &[]).unwrap();
+                names.sync_opponents(&[ghost.player], &[]).unwrap();
             };
             sync(&mut runtime, &mut names);
             assert_eq!(MOCK_RADAR_CALLS.lock().unwrap().last(), Some(&(vec![200], vec![1 << 1])));
@@ -1538,21 +1603,21 @@ mod tests {
             let _imports = crate::NATIVE_IMPORT_TEST.lock().unwrap();
             let _scene = Scene::install();
             let mut runtime = GhostRuntime::default();
-            runtime.sync_radar(&[source()]).unwrap();
+            runtime.sync_radar(&[source()], &[]).unwrap();
             assert_eq!(MOCK_RADAR_CALLS.lock().unwrap().last(), Some(&(vec![201], vec![1_u64 << 2])));
             // No alpha-zero/BOT-visibility targets are published; radar still protects this Ghost.
             assert!(runtime.published_targets.is_empty());
             TAKEOVER_SLOT.store(2, Ordering::Relaxed);
-            runtime.sync_radar(&[source()]).unwrap();
+            runtime.sync_radar(&[source()], &[]).unwrap();
             assert_eq!(MOCK_RADAR_CALLS.lock().unwrap().last(), Some(&(vec![201], vec![1_u64 << 2])));
             TAKEOVER_HEALTH.store(0, Ordering::Relaxed);
-            runtime.sync_radar(&[source()]).unwrap();
+            runtime.sync_radar(&[source()], &[]).unwrap();
             assert_eq!(MOCK_RADAR_CALLS.lock().unwrap().last(), Some(&(vec![], vec![])));
             TAKEOVER_HEALTH.store(100, Ordering::Relaxed);
-            runtime.sync_radar(&[source()]).unwrap();
+            runtime.sync_radar(&[source()], &[]).unwrap();
             runtime.remove_player(2).unwrap();
             assert_eq!(MOCK_RADAR_CALLS.lock().unwrap().last(), Some(&(vec![], vec![])));
-            runtime.sync_radar(&[source()]).unwrap();
+            runtime.sync_radar(&[source()], &[]).unwrap();
             runtime.remove_player(1).unwrap();
             assert!(runtime.is_clean());
         }
@@ -1624,6 +1689,26 @@ mod tests {
             assert_eq!(*MOCK_PLAYER_ID_CALLS.lock().unwrap(), [(2, 73, "0".to_owned())]);
             assert!(!receiver_hidden());
         }
+
+        #[test]
+        fn sync_radar_merges_and_clears_extra_hidden_pawns() {
+            let _imports = crate::NATIVE_IMPORT_TEST.lock().unwrap();
+            let _scene = Scene::install();
+            let mut runtime = GhostRuntime::default();
+
+            runtime.sync_radar(&[source()], &[(2, 202)]).unwrap();
+            assert_eq!(
+                MOCK_RADAR_CALLS.lock().unwrap().last(),
+                Some(&(vec![201, 202], vec![1_u64 << 2, u64::MAX]))
+            );
+
+            runtime.sync_radar(&[], &[(2, 202)]).unwrap();
+            assert_eq!(MOCK_RADAR_CALLS.lock().unwrap().last(), Some(&(vec![202], vec![u64::MAX])));
+
+            runtime.sync_radar(&[], &[]).unwrap();
+            assert_eq!(MOCK_RADAR_CALLS.lock().unwrap().last(), Some(&(vec![], vec![])));
+            assert!(runtime.is_clean());
+        }
     }
 
     #[test]
@@ -1632,12 +1717,170 @@ mod tests {
         for buttons in [IN_ATTACK, IN_ATTACK2, IN_USE, IN_ATTACK | IN_USE] {
             let mut state = GhostState::default();
             let input = frame(buttons, FL_ONGROUND, false, Vec3 { x: 0.0, y: 0.0, z: 0.0 });
-            assert_eq!(state.alpha(settings, input, 1.0), 0);
+            assert_eq!(state.alpha_v2(settings, input, 1.0), 0);
         }
         for (buttons, weapon_reloading) in [(IN_RELOAD, false), (0, true)] {
             let mut state = GhostState::default();
             let input = frame(buttons, FL_ONGROUND, weapon_reloading, Vec3 { x: 0.0, y: 0.0, z: 0.0 });
-            assert_eq!(state.alpha(settings, input, 1.0), settings.normal_alpha);
+            assert_eq!(state.alpha_v2(settings, input, 1.0), settings.normal_alpha);
         }
+    }
+
+    #[test]
+    fn ghost_effect_update_boosts_backwards_crouch_hop_and_holds_landing_stealth() {
+        use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
+        let _imports = crate::NATIVE_IMPORT_TEST.lock().unwrap();
+        crate::test_support::init_plugify_strings();
+        static BUTTONS: AtomicU64 = AtomicU64::new(0);
+        static FLAGS: AtomicI32 = AtomicI32::new(FL_ONGROUND | FL_DUCKING);
+        static YAW_BITS: AtomicU64 = AtomicU64::new(0);
+        static VEL: Mutex<Vec3> = Mutex::new(Vec3 { x: 0.0, y: 0.0, z: 0.0 });
+        static APPLIED: Mutex<Vec<Vec3>> = Mutex::new(Vec::new());
+        static STAMINA_WRITES: Mutex<Vec<f64>> = Mutex::new(Vec::new());
+
+        unsafe extern "C" fn mock_buttons(_: i32, _: i32) -> u64 {
+            BUTTONS.load(Ordering::Relaxed)
+        }
+        unsafe extern "C" fn mock_flags(_: i32) -> i32 {
+            FLAGS.load(Ordering::Relaxed)
+        }
+        unsafe extern "C" fn mock_active_weapon(_: i32) -> i32 {
+            -1
+        }
+        unsafe extern "C" fn mock_valid(_: i32) -> bool {
+            false
+        }
+        unsafe extern "C" fn mock_vel(_: i32) -> Vec3 {
+            *VEL.lock().unwrap()
+        }
+        unsafe extern "C" fn mock_set_vel(_: i32, v: &Vec3) {
+            APPLIED.lock().unwrap().push(*v);
+            *VEL.lock().unwrap() = *v;
+        }
+        unsafe extern "C" fn mock_angles(_: i32) -> Vec3 {
+            Vec3 {
+                x: 0.0,
+                y: f32::from_bits(YAW_BITS.load(Ordering::Relaxed) as u32),
+                z: 0.0,
+            }
+        }
+        unsafe extern "C" fn mock_offset(_: &Str, _: &Str) -> i32 {
+            8
+        }
+        unsafe extern "C" fn mock_to_ptr(handle: i32) -> usize {
+            handle as usize
+        }
+        unsafe extern "C" fn mock_to_handle(ptr: usize) -> i32 {
+            ptr as i32
+        }
+        unsafe extern "C" fn mock_get_schema(ptr: usize, _: &Str, field: &Str, _: i32) -> i64 {
+            if ptr == 201 && field.as_str() == "m_pMovementServices" { 901 } else { 0 }
+        }
+        unsafe extern "C" fn mock_set_float(ptr: usize, _: &Str, field: &Str, value: f64, _: bool, _: i32) {
+            if ptr == 901 && field.as_str() == "m_flStamina" {
+                STAMINA_WRITES.lock().unwrap().push(value);
+            }
+        }
+
+        struct Restore;
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                unsafe {
+                    s2sdk::__s2sdk_GetClientButtons = None;
+                    s2sdk::__s2sdk_GetClientFlags = None;
+                    s2sdk::__s2sdk_GetClientActiveWeapon = None;
+                    s2sdk::__s2sdk_IsValidEntHandle = None;
+                    s2sdk::__s2sdk_GetClientAbsVelocity = None;
+                    s2sdk::__s2sdk_SetClientAbsVelocity = None;
+                    s2sdk::__s2sdk_GetClientEyeAngles = None;
+                    s2sdk::__s2sdk_GetSchemaOffset = None;
+                    s2sdk::__s2sdk_EntHandleToEntPointer = None;
+                    s2sdk::__s2sdk_EntPointerToEntHandle = None;
+                    s2sdk::__s2sdk_GetEntSchema2 = None;
+                    s2sdk::__s2sdk_SetEntSchemaFloat2 = None;
+                }
+                APPLIED.lock().unwrap().clear();
+                STAMINA_WRITES.lock().unwrap().clear();
+            }
+        }
+
+        let _restore = Restore;
+        unsafe {
+            s2sdk::__s2sdk_GetClientButtons = Some(mock_buttons);
+            s2sdk::__s2sdk_GetClientFlags = Some(mock_flags);
+            s2sdk::__s2sdk_GetClientActiveWeapon = Some(mock_active_weapon);
+            s2sdk::__s2sdk_IsValidEntHandle = Some(mock_valid);
+            s2sdk::__s2sdk_GetClientAbsVelocity = Some(mock_vel);
+            s2sdk::__s2sdk_SetClientAbsVelocity = Some(mock_set_vel);
+            s2sdk::__s2sdk_GetClientEyeAngles = Some(mock_angles);
+            s2sdk::__s2sdk_GetSchemaOffset = Some(mock_offset);
+            s2sdk::__s2sdk_EntHandleToEntPointer = Some(mock_to_ptr);
+            s2sdk::__s2sdk_EntPointerToEntHandle = Some(mock_to_handle);
+            s2sdk::__s2sdk_GetEntSchema2 = Some(mock_get_schema);
+            s2sdk::__s2sdk_SetEntSchemaFloat2 = Some(mock_set_float);
+        }
+
+        let settings = GhostSettings::default();
+        let mut tracker = PlayerTracker::default();
+        tracker.connect(1);
+        let id = tracker.spawn(1, 1, 201).unwrap();
+        let player = LivePlayer {
+            slot: 1,
+            controller_handle: 101,
+            pawn_handle: id.pawn_handle as i32,
+        };
+        let mut effect = GhostEffect::default();
+
+        // Grounded crouched tick before jump.
+        BUTTONS.store(IN_DUCK | IN_BACK, Ordering::Relaxed);
+        FLAGS.store(FL_ONGROUND | FL_DUCKING, Ordering::Relaxed);
+        *VEL.lock().unwrap() = STILL;
+        assert_eq!(effect.update(player, settings, 1.00, true), 0);
+
+        // Takeoff backwards while crouched -> boosted to (-260, 0) and stays alpha 0 on first air tick.
+        BUTTONS.store(IN_DUCK | IN_BACK | IN_JUMP, Ordering::Relaxed);
+        FLAGS.store(0, Ordering::Relaxed);
+        *VEL.lock().unwrap() = Vec3 { x: -30.0, y: 0.0, z: 240.0 };
+        assert_eq!(effect.update(player, settings, 1.02, true), 0);
+        assert!(effect.fully_invisible());
+        assert_eq!(*APPLIED.lock().unwrap(), [Vec3 { x: -260.0, y: 0.0, z: 240.0 }]);
+        assert_eq!(*STAMINA_WRITES.lock().unwrap(), [0.0]);
+
+        // Landing while holding crouch stays invisible throughout grace window even above reveal threshold.
+        FLAGS.store(FL_ONGROUND | FL_DUCKING, Ordering::Relaxed);
+        *VEL.lock().unwrap() = Vec3 { x: -240.0, y: 0.0, z: 0.0 };
+        assert_eq!(effect.update(player, settings, 1.40, true), 0);
+        assert!(effect.fully_invisible());
+
+        // When can_boost == false, velocity is left untouched even on crouch jump takeoff.
+        APPLIED.lock().unwrap().clear();
+        FLAGS.store(0, Ordering::Relaxed);
+        *VEL.lock().unwrap() = Vec3 { x: -40.0, y: 0.0, z: 240.0 };
+        effect.update(player, settings, 1.45, false);
+        assert!(APPLIED.lock().unwrap().is_empty());
+
+        // Forward crouch-hop under default Backwards direction does not boost and reveals by speed.
+        FLAGS.store(FL_ONGROUND | FL_DUCKING, Ordering::Relaxed);
+        BUTTONS.store(IN_DUCK | IN_FORWARD, Ordering::Relaxed);
+        *VEL.lock().unwrap() = STILL;
+        effect.update(player, settings, 2.00, true);
+        BUTTONS.store(IN_DUCK | IN_FORWARD | IN_JUMP, Ordering::Relaxed);
+        FLAGS.store(0, Ordering::Relaxed);
+        *VEL.lock().unwrap() = Vec3 { x: 160.0, y: 0.0, z: 240.0 };
+        assert_eq!(effect.update(player, settings, 2.02, true), 102);
+        assert!(APPLIED.lock().unwrap().is_empty());
+
+        // Backwards crouch-hop then spinning 180 degrees mid-air to face travel direction breaks stealth immediately.
+        FLAGS.store(FL_ONGROUND | FL_DUCKING, Ordering::Relaxed);
+        BUTTONS.store(IN_DUCK | IN_BACK, Ordering::Relaxed);
+        YAW_BITS.store(0.0f32.to_bits() as u64, Ordering::Relaxed);
+        *VEL.lock().unwrap() = STILL;
+        effect.update(player, settings, 3.00, true);
+        BUTTONS.store(IN_DUCK | IN_BACK | IN_JUMP, Ordering::Relaxed);
+        FLAGS.store(0, Ordering::Relaxed);
+        *VEL.lock().unwrap() = Vec3 { x: -30.0, y: 0.0, z: 240.0 };
+        assert_eq!(effect.update(player, settings, 3.02, true), 0);
+        YAW_BITS.store(180.0f32.to_bits() as u64, Ordering::Relaxed);
+        assert_eq!(effect.update(player, settings, 3.05, true), 127);
     }
 }

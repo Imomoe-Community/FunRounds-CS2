@@ -47,14 +47,14 @@ pub(crate) struct BodyRender {
 }
 
 impl BodyRender {
-    pub(super) fn capture_hidden(pawn: i32) -> Result<Self, String> {
+    pub(crate) fn capture_hidden(pawn: i32) -> Result<Self, String> {
         Ok(Self {
             pawn,
             owned: OwnedRender::capture(pawn, |_| Some(0))?,
         })
     }
 
-    pub(super) fn hide(&mut self) -> Result<(), String> {
+    pub(crate) fn hide(&mut self) -> Result<(), String> {
         self.owned.update(self.pawn, 0)
     }
 
@@ -131,10 +131,6 @@ impl Translucent {
         } else {
             Err(translucent_fault(errors.join("; ")))
         }
-    }
-
-    pub(super) fn clear_visual_hidden(&mut self) {
-        self.visual_hidden_until = None;
     }
 
     pub(super) fn visually_hidden(&self) -> bool {
@@ -292,7 +288,7 @@ pub(crate) fn probe() -> Probe {
     imports!(probe; __s2sdk_GetClientWeapons, __s2sdk_GetEntityOwner);
     probe
 }
-pub(super) fn carried_renderables(player: LivePlayer) -> HashSet<i32> {
+pub(crate) fn carried_renderables(player: LivePlayer) -> HashSet<i32> {
     let mut carried = carried_weapons(player);
     extend_world_wearables(player, &mut carried);
     carried
@@ -492,7 +488,7 @@ mod tests {
     use super::*;
 
     fn probe_render() -> (Translucent, funrounds_core::PlayerTracker) {
-        use funrounds_core::{PlayerTracker, RoundController};
+        use funrounds_core::{PlayerTracker, v2::RoundController};
         let mut tracker = PlayerTracker::default();
         assert!(tracker.connect(0));
         let identity = tracker.spawn(0, 1, 300).unwrap();

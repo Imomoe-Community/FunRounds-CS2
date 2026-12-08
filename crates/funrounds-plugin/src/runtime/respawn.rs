@@ -4,14 +4,35 @@
 use super::{EngineAction, Runtime};
 use crate::{damage, execute_valid_action, fault};
 use crate::{game::LivePlayer, imomoe_native_base, s2sdk};
-use funrounds_core::{Phase, PlayerTask, PlayerTracker, RespawnSettings, RespawnTiming, RoundGeneration, RoundRespawn};
+use funrounds_core::{Phase, PlayerTask, PlayerTracker, RespawnTiming, RoundGeneration, RoundRespawn};
+use std::collections::HashMap;
 
 #[derive(Default)]
 pub(super) struct State {
     pub(super) dead: Vec<(PlayerTask, DeathTarget, i32, f32)>,
     pub(super) round: Vec<(PlayerTask, LivePlayer, i32, f32)>,
     pub(super) finishes: Vec<PlayerTask>,
+    pub(super) personal: Vec<(PlayerTask, i32, i32, Option<plugify::Vec3>)>,
     pub(super) wave_start: Option<f32>,
+    pub(super) death_spots: HashMap<i32, DeathSpot>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct DeathSpot {
+    dead: PlayerTask,
+    controller: i32,
+    team: i32,
+    position: plugify::Vec3,
+}
+
+impl DeathSpot {
+    fn landing(self, task: PlayerTask, player: LivePlayer, team: i32) -> Option<Action> {
+        (task.round == self.dead.round
+            && task.player.is_spawn_after(self.dead.player)
+            && player.controller_handle == self.controller
+            && team == self.team)
+            .then_some(Action::Landing(task, player, team, self.position))
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -21,10 +42,8 @@ pub(super) enum DeathTarget {
 }
 
 impl State {
-    pub(super) fn start_wave(&mut self, settings: Option<RespawnSettings>) {
-        self.wave_start = settings
-            .is_some_and(|settings| matches!(settings.timing, RespawnTiming::Wave(_)))
-            .then(s2sdk::GetGameTime);
+    pub(super) fn start_wave(&mut self) {
+        self.wave_start = Some(s2sdk::GetGameTime());
     }
 
     pub(super) fn queue_finish(&mut self, task: PlayerTask) {
@@ -39,17 +58,23 @@ impl State {
 
     pub(super) fn cancel_player_respawns(&mut self, slot: i32) {
         self.dead.retain(|(task, ..)| task.player.slot != slot);
+        self.personal.retain(|(task, ..)| task.player.slot != slot);
+        self.death_spots.remove(&slot);
         self.cancel_round_respawn(slot);
     }
 
     pub(super) fn cancel_slots(&mut self, slots: &[i32]) {
         self.dead.retain(|(task, ..)| !slots.contains(&task.player.slot));
+        self.personal.retain(|(task, ..)| !slots.contains(&task.player.slot));
+        self.death_spots.retain(|slot, _| !slots.contains(slot));
         self.round.retain(|(task, ..)| !slots.contains(&task.player.slot));
         self.finishes.retain(|task| !slots.contains(&task.player.slot));
     }
 
     pub(super) fn clear_respawns(&mut self) {
         self.dead.clear();
+        self.personal.clear();
+        self.death_spots.clear();
         self.round.clear();
         self.wave_start = None;
     }
@@ -61,15 +86,64 @@ impl State {
 }
 
 impl Runtime {
-    pub(super) fn queue_respawn(&mut self, slot: i32, settings: RespawnSettings) {
+    pub(super) fn respawn_settings(&self, slot: i32) -> Option<RespawnTiming> {
+        if !s2sdk::IsClientInGame(slot) {
+            return None;
+        }
+        let mode = self.controller.current_mode()?;
+        let team = self.original_team_for_respawn(slot).unwrap_or_else(|| s2sdk::GetClientTeam(slot));
+        if !matches!(team, s2sdk::CSTeam::T | s2sdk::CSTeam::CT) {
+            return None;
+        }
+        if let Some(battle) = &mode.world.boss_battle {
+            return (team == s2sdk::CSTeam::CT && self.boss_battle_allows_respawn(team as i32))
+                .then_some(battle.ct_respawn)
+                .flatten();
+        }
+        if let Some(state) = self.life_state(slot) {
+            return state.mechanisms.respawn;
+        }
+        // Dead clients already on a team at activation have no sampled life.
+        // Respawn is discrete, so reading the stack does not alter live RNG.
+        let mut rng = <rand::rngs::StdRng as rand::SeedableRng>::seed_from_u64(0);
+        funrounds_core::v2::OverlayStack::team_base(mode, team == s2sdk::CSTeam::T)
+            .resolve(&mut rng)
+            .mechanisms
+            .respawn
+    }
+
+    pub(super) fn queue_rule_revive(&mut self, death: super::rules::DeathReceipt, at_death_spot: bool) -> bool {
+        let Some(task) = death.dead_task(self) else { return false };
+        self.respawning
+            .personal
+            .push((task, death.player.controller_handle, death.team, at_death_spot.then_some(death.origin)));
+        true
+    }
+
+    pub(super) fn bind_personal_death_spot(&mut self, identity: funrounds_core::PlayerIdentity, player: LivePlayer) {
+        if let Some(spot) = self.respawning.death_spots.remove(&player.slot)
+            && let Some(action) = spot.landing(
+                PlayerTask {
+                    player: identity,
+                    round: self.controller.generation(),
+                },
+                player,
+                s2sdk::GetClientTeam(player.slot) as i32,
+            )
+        {
+            self.engine_actions.push(EngineAction::Respawn(action));
+        }
+    }
+
+    pub(super) fn queue_respawn(&mut self, slot: i32, timing: RespawnTiming) {
         if self.controller.phase() == Phase::Idle
             || !s2sdk::IsClientInGame(slot)
-            || (matches!(settings.timing, RespawnTiming::Delay(_)) && LivePlayer::resolve(slot).is_some())
+            || (matches!(timing, RespawnTiming::Delay(_)) && LivePlayer::resolve(slot).is_some())
         {
             return;
         }
         let team = self.original_team_for_respawn(slot).unwrap_or_else(|| s2sdk::GetClientTeam(slot)) as i32;
-        if !settings.team.matches(team) || !self.boss_battle_allows_respawn(team) {
+        if !matches!(team, 2 | 3) || !self.boss_battle_allows_respawn(team) {
             return;
         }
         self.connect(slot);
@@ -79,13 +153,13 @@ impl Runtime {
         if self.respawning.dead.iter().any(|(pending, ..)| *pending == task) {
             return;
         }
-        let target = match settings.timing {
+        let target = match timing {
             RespawnTiming::Delay(_) => LivePlayer::resolve_present(slot).map(DeathTarget::ExactPawn),
             // A dead connection can temporarily have no Pawn, or receive a different dead Pawn.
             RespawnTiming::Wave(_) => self.controllers.get(&slot).copied().map(DeathTarget::WaveController),
         };
         if let Some(target) = target
-            && let Some(due) = settings.timing.due_at(s2sdk::GetGameTime(), self.respawning.wave_start)
+            && let Some(due) = timing.due_at(s2sdk::GetGameTime(), self.respawning.wave_start)
         {
             self.respawning.dead.push((task, target, team, due));
         }
@@ -93,7 +167,10 @@ impl Runtime {
 
     pub(super) fn queue_round_respawn(&mut self, slot: i32, tick: i32, delay: f32) {
         if self.controller.phase() == Phase::Idle
-            || !self.controller.current_mode().is_some_and(|mode| mode.round_respawn == RoundRespawn::All)
+            || !self
+                .controller
+                .current_mode()
+                .is_some_and(|mode| mode.world.round_respawn == RoundRespawn::All)
             || !s2sdk::IsClientInGame(slot)
         {
             return;
@@ -152,7 +229,9 @@ impl Runtime {
             && respawn_window_open(self.controller.phase(), self.team_match.as_ref().map(|game| game.remaining(now)))
             && LivePlayer::resolve_present(task.player.slot).is_some_and(|current| {
                 round_respawn_target_valid(
-                    self.controller.current_mode().is_some_and(|mode| mode.round_respawn == RoundRespawn::All),
+                    self.controller
+                        .current_mode()
+                        .is_some_and(|mode| mode.world.round_respawn == RoundRespawn::All),
                     self.controller.phase(),
                     player,
                     Some(current),
@@ -164,10 +243,19 @@ impl Runtime {
 
     pub(super) fn low_health_finish_current(&self, task: PlayerTask, player: LivePlayer) -> bool {
         self.controller.phase() != Phase::Idle
-            && self.controller.current_mode().is_some_and(|mode| mode.self_damage_finish_enabled())
+            && self.controller.current_mode().is_some_and(|mode| {
+                matches!(
+                    mode.world.self_damage,
+                    Some(funrounds_core::SelfDamage::MissPenalty) | Some(funrounds_core::SelfDamage::Native { .. })
+                )
+            })
             && self.players.validates(task, self.controller.generation(), player.pawn_handle as u32)
             && LivePlayer::resolve(player.slot) == Some(player)
             && funrounds_core::low_health_finish(s2sdk::GetClientHealth(player.slot))
+    }
+
+    fn personal_respawn_current(&self, task: PlayerTask, controller: i32, team: i32, now: f32) -> bool {
+        self.wave_respawn_eligible(task, controller, team, now) && LivePlayer::resolve(task.player.slot).is_none()
     }
 
     fn wave_respawn_eligible(&self, task: PlayerTask, controller: i32, team: i32, now: f32) -> bool {
@@ -182,6 +270,11 @@ impl Runtime {
     }
 
     pub(super) fn collect_respawn_actions(&mut self, now: f32, actions: &mut Vec<EngineAction>) {
+        for (task, controller, team, position) in std::mem::take(&mut self.respawning.personal) {
+            if self.personal_respawn_current(task, controller, team, now) {
+                actions.push(EngineAction::Respawn(Action::Personal(task, controller, team, position)));
+            }
+        }
         for (task, target, team, due) in std::mem::take(&mut self.respawning.dead) {
             if let DeathTarget::WaveController(controller) = target {
                 if !self.wave_respawn_eligible(task, controller, team, now) {
@@ -225,13 +318,20 @@ impl Runtime {
         for task in std::mem::take(&mut self.respawning.finishes) {
             if let Some(player) = LivePlayer::resolve(task.player.slot)
                 && self.players.validates(task, self.controller.generation(), player.pawn_handle as u32)
-                && self.controller.current_mode().is_some_and(|mode| mode.self_damage_finish_enabled())
+                && self.controller.current_mode().is_some_and(|mode| {
+                    matches!(
+                        mode.world.self_damage,
+                        Some(funrounds_core::SelfDamage::MissPenalty) | Some(funrounds_core::SelfDamage::Native { .. })
+                    )
+                })
                 && funrounds_core::low_health_finish(s2sdk::GetClientHealth(player.slot))
             {
                 actions.push(EngineAction::Respawn(Action::LowHealthFinish(
                     task,
                     player,
-                    self.controller.current_mode().is_some_and(|mode| mode.native_self_damage_enabled()),
+                    self.controller
+                        .current_mode()
+                        .is_some_and(|mode| matches!(mode.world.self_damage, Some(funrounds_core::SelfDamage::Native { amount }) if amount > 0.0)),
                 )));
             }
         }
@@ -287,6 +387,8 @@ fn respawn_window_open(phase: Phase, remaining: Option<f32>) -> bool {
 pub enum Action {
     Player(PlayerTask, LivePlayer, i32),
     Wave(PlayerTask, i32, i32),
+    Personal(PlayerTask, i32, i32, Option<plugify::Vec3>),
+    Landing(PlayerTask, LivePlayer, i32, plugify::Vec3),
     RoundStart(PlayerTask, LivePlayer, i32),
     LowHealthFinish(PlayerTask, LivePlayer, bool),
 }
@@ -294,9 +396,12 @@ pub enum Action {
 impl Action {
     pub(super) fn involves(&self, slots: &[i32]) -> bool {
         match self {
-            Self::Player(task, ..) | Self::Wave(task, ..) | Self::RoundStart(task, ..) | Self::LowHealthFinish(task, ..) => {
-                slots.contains(&task.player.slot)
-            }
+            Self::Player(task, ..)
+            | Self::Personal(task, ..)
+            | Self::Landing(task, ..)
+            | Self::Wave(task, ..)
+            | Self::RoundStart(task, ..)
+            | Self::LowHealthFinish(task, ..) => slots.contains(&task.player.slot),
         }
     }
 }
@@ -307,6 +412,13 @@ impl Runtime {
             Action::Player(task, player, team) => self
                 .respawn_current(*task, DeathTarget::ExactPawn(*player), *team, s2sdk::GetGameTime())
                 .is_some(),
+            Action::Personal(task, controller, team, _) => self.personal_respawn_current(*task, *controller, *team, s2sdk::GetGameTime()),
+            Action::Landing(task, player, team, _) => {
+                self.classic_round()
+                    && LivePlayer::resolve(player.slot) == Some(*player)
+                    && self.combat_task(*player) == Some(*task)
+                    && s2sdk::GetClientTeam(player.slot) as i32 == *team
+            }
             Action::Wave(task, controller, team) => self.wave_respawn_index(*task, *controller, *team).is_some(),
             Action::RoundStart(task, player, team) => self.round_respawn_current(*task, *player, *team, s2sdk::GetGameTime()),
             Action::LowHealthFinish(task, player, _) => self.low_health_finish_current(*task, *player),
@@ -339,6 +451,42 @@ pub(crate) fn execute(action: Action) -> Result<(), Box<dyn std::error::Error>> 
             s2sdk::RespawnClient(task.player.slot);
             Ok(())
         })?,
+        Action::Personal(task, controller, team, position) => {
+            let current = {
+                let mut guard = crate::RUNTIME.lock().unwrap_or_else(|p| p.into_inner());
+                guard.as_mut().is_some_and(|runtime| {
+                    if !crate::callbacks_active()
+                        || !runtime.on_game_thread()
+                        || !runtime.action_valid(&EngineAction::Respawn(Action::Personal(task, controller, team, position)))
+                    {
+                        return false;
+                    }
+                    if let Some(position) = position {
+                        runtime.respawning.death_spots.insert(
+                            task.player.slot,
+                            DeathSpot {
+                                dead: task,
+                                controller,
+                                team,
+                                position,
+                            },
+                        );
+                    }
+                    true
+                })
+            };
+            if current {
+                s2sdk::RespawnClient(task.player.slot);
+            }
+        }
+        Action::Landing(task, player, team, position) => {
+            execute_valid_action(EngineAction::Respawn(Action::Landing(task, player, team, position)), || {
+                settle_death_spot(player, super::spatial_transfer::historical_destination_clear(player, position), || {
+                    let angles = s2sdk::GetClientEyeAngles(player.slot);
+                    s2sdk::TeleportEntity(player.pawn_handle, &position, &angles, &plugify::Vec3::default());
+                })
+            })?
+        }
         Action::Wave(task, controller, team) => {
             let claimed = {
                 let mut guard = crate::RUNTIME.lock().unwrap_or_else(|p| p.into_inner());
@@ -387,9 +535,43 @@ pub(crate) fn execute(action: Action) -> Result<(), Box<dyn std::error::Error>> 
     Ok(())
 }
 
+fn settle_death_spot(player: LivePlayer, destination: Result<bool, &'static str>, teleport: impl FnOnce()) -> Result<(), fault::Fault> {
+    match destination {
+        Ok(true) => teleport(),
+        Ok(false) => crate::logging::emit!(
+            Debug,
+            "respawn",
+            "revive death spot occupied; using spawn slot={} pawn={}",
+            player.slot,
+            player.pawn_handle
+        ),
+        Err(error) => {
+            return Err(fault::Fault::operation_for_slot(
+                "revive_death_spot",
+                player.slot,
+                format!("hull query failed pawn={}: {error}; using spawn", player.pawn_handle),
+            ));
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::{DeathTarget, respawn_target};
+
+    #[test]
+    fn an_occupied_death_spot_and_a_failed_hull_query_both_keep_spawn_but_only_failure_faults() {
+        let player = super::LivePlayer {
+            slot: 2,
+            controller_handle: 102,
+            pawn_handle: 200,
+        };
+        super::settle_death_spot(player, Ok(true), || ()).unwrap();
+        super::settle_death_spot(player, Ok(false), || panic!("must not use occupied spot")).unwrap();
+        let error = super::settle_death_spot(player, Err("trace unavailable"), || panic!("must not use unchecked spot")).unwrap_err();
+        assert!(error.to_string().contains("hull query failed pawn=200: trace unavailable"));
+    }
 
     #[test]
     fn team_respawn_works_during_freeze_without_starting_the_score_timer() {
@@ -472,7 +654,7 @@ mod tests {
 
     #[test]
     fn all_round_respawn_builds_live_and_dead_tasks_and_cancels_after_external_spawn() {
-        let round = funrounds_core::RoundController::new(None, funrounds_core::Capabilities::default())
+        let round = funrounds_core::v2::RoundController::new(None, funrounds_core::Capabilities::default())
             .unwrap()
             .generation();
         let mut players = funrounds_core::PlayerTracker::default();

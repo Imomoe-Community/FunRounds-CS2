@@ -191,7 +191,7 @@ impl Access {
         }
         Ok(game::entity_handles("func_hostage_rescue")
             .into_iter()
-            .filter(|&handle| entity_pointer(handle).is_some_and(|entity| read::<u8>(entity, self.trigger_disabled) == 0))
+            .filter(|&handle| game::live_entity_pointer(handle).is_some_and(|entity| read::<u8>(entity, self.trigger_disabled) == 0))
             .collect())
     }
 
@@ -200,11 +200,11 @@ impl Access {
         if !self.rescue_flag().ok()? {
             return None;
         }
-        let trigger_pointer = entity_pointer(trigger)?;
+        let trigger_pointer = game::live_entity_pointer(trigger)?;
         if s2sdk::GetEntityClassname(trigger).as_str() != "func_hostage_rescue" || read::<u8>(trigger_pointer, self.trigger_disabled) != 0 {
             return None;
         }
-        let pawn = entity_pointer(player.pawn_handle)?;
+        let pawn = game::live_entity_pointer(player.pawn_handle)?;
         if s2sdk::GetEntityClassname(player.pawn_handle).as_str() != "player" {
             return None;
         }
@@ -214,8 +214,8 @@ impl Access {
         }
         let hostage_handle = read::<i32>(services, self.carried_hostage);
         let prop_handle = read::<i32>(services, self.carried_prop);
-        let hostage = entity_pointer(hostage_handle)?;
-        entity_pointer(prop_handle)?;
+        let hostage = game::live_entity_pointer(hostage_handle)?;
+        game::live_entity_pointer(prop_handle)?;
         if s2sdk::GetEntityClassname(hostage_handle).as_str() != "hostage_entity"
             || read::<u8>(hostage, self.rescued) != 0
             || read::<i32>(hostage, self.hostage_state) != 3
@@ -232,18 +232,11 @@ fn read<T: Copy>(entity: usize, offset: usize) -> T {
     unsafe { (entity as *const u8).add(offset).cast::<T>().read_unaligned() }
 }
 
-fn entity_pointer(handle: i32) -> Option<usize> {
-    if !s2sdk::IsValidEntHandle(handle) {
-        return None;
-    }
-    let pointer = s2sdk::EntHandleToEntPointer(handle);
-    (pointer != 0 && s2sdk::EntPointerToEntHandle(pointer) == handle).then_some(pointer)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use funrounds_core::{Capabilities, Config, PlayerTracker, RoundController};
+    use funrounds_core::v2::RoundController;
+    use funrounds_core::{Capabilities, PlayerTracker};
     use rand::SeedableRng;
 
     fn action(task: PlayerTask) -> ForwardAction {
@@ -315,7 +308,7 @@ mod tests {
     fn state_deduplicates_same_attempt_but_allows_a_new_life_and_round_reset() {
         let mut controller = RoundController::new(
             Some(
-                Config::parse(
+                crate::runtime::parse_test_config(
                     r#"{
     "modes": [
         {

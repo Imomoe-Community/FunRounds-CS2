@@ -219,6 +219,116 @@
       }
     },
     {
+      "name": "GetClientListening",
+      "group": "Clients",
+      "description": "Gets the listen override between a receiver and a sender.",
+      "funcName": "GetClientListening",
+      "paramTypes": [
+        {
+          "name": "receiverSlot",
+          "type": "int32",
+          "ref": false,
+          "description": "The slot of the player who listens."
+        },
+        {
+          "name": "senderSlot",
+          "type": "int32",
+          "ref": false,
+          "description": "The slot of the player who speaks."
+        }
+      ],
+      "retType": {
+        "type": "uint8",
+        "description": "The listen override for this pair.",
+        "enum": "ListenOverride"
+      }
+    },
+    {
+      "name": "SetClientListening",
+      "group": "Clients",
+      "description": "Sets the listen override between a receiver and a sender until the receiver disconnects.",
+      "funcName": "SetClientListening",
+      "paramTypes": [
+        {
+          "name": "receiverSlot",
+          "type": "int32",
+          "ref": false,
+          "description": "The slot of the player who listens."
+        },
+        {
+          "name": "senderSlot",
+          "type": "int32",
+          "ref": false,
+          "description": "The slot of the player who speaks."
+        },
+        {
+          "name": "listen",
+          "type": "uint8",
+          "ref": false,
+          "description": "The listen override to set.",
+          "enum": "ListenOverride"
+        }
+      ],
+      "retType": {
+        "type": "void"
+      }
+    },
+    {
+      "name": "GetClientChatListening",
+      "group": "Clients",
+      "description": "Gets the chat override between a receiver and a sender.",
+      "funcName": "GetClientChatListening",
+      "paramTypes": [
+        {
+          "name": "receiverSlot",
+          "type": "int32",
+          "ref": false,
+          "description": "The slot of the player who reads."
+        },
+        {
+          "name": "senderSlot",
+          "type": "int32",
+          "ref": false,
+          "description": "The slot of the player who writes."
+        }
+      ],
+      "retType": {
+        "type": "uint8",
+        "description": "The chat override for this pair.",
+        "enum": "ListenOverride"
+      }
+    },
+    {
+      "name": "SetClientChatListening",
+      "group": "Clients",
+      "description": "Sets the chat override between a receiver and a sender until the receiver disconnects.",
+      "funcName": "SetClientChatListening",
+      "paramTypes": [
+        {
+          "name": "receiverSlot",
+          "type": "int32",
+          "ref": false,
+          "description": "The slot of the player who reads."
+        },
+        {
+          "name": "senderSlot",
+          "type": "int32",
+          "ref": false,
+          "description": "The slot of the player who writes."
+        },
+        {
+          "name": "listen",
+          "type": "uint8",
+          "ref": false,
+          "description": "The chat override to set.",
+          "enum": "ListenOverride"
+        }
+      ],
+      "retType": {
+        "type": "void"
+      }
+    },
+    {
       "name": "RemoveWeapon",
       "group": "Clients",
       "description": "Removes a player's weapon.",
@@ -4210,6 +4320,357 @@
         "type": "void",
         "description": "A color value at the given schema offset."
       }
+    },
+    {
+      "name": "IsMenuTypeRegistered",
+      "funcName": "IsMenuTypeRegistered",
+      "paramTypes": [
+        {
+          "name": "name",
+          "type": "string",
+          "ref": false,
+          "description": "The name of the menu type."
+        }
+      ],
+      "retType": {
+        "type": "bool",
+        "description": "True if the menu type is registered."
+      },
+      "group": "Menus",
+      "description": "Checks whether a menu type with the given name is currently registered."
+    },
+    {
+      "name": "CreateMenu",
+      "funcName": "CreateMenu",
+      "paramTypes": [
+        {
+          "name": "title",
+          "type": "string",
+          "ref": false,
+          "description": "The title shown at the top of the menu."
+        },
+        {
+          "name": "handler",
+          "type": "function",
+          "ref": false,
+          "description": "Callback invoked with Start/Select/Cancel/End actions as the menu is displayed and interacted with.",
+          "prototype": "MenuHandlerCallback"
+        },
+        {
+          "name": "menuType",
+          "type": "string",
+          "ref": false,
+          "description": "The name of the menu type backend to render with. Empty uses the current default menu type."
+        }
+      ],
+      "retType": {
+        "type": "uint32",
+        "description": "A handle to the created menu, or 0 if creating fails.",
+        "alias": {
+          "name": "MenuId"
+        }
+      },
+      "group": "Menus",
+      "description": "Creates a new menu."
+    },
+    {
+      "name": "DestroyMenu",
+      "funcName": "DestroyMenu",
+      "paramTypes": [
+        {
+          "name": "id",
+          "type": "uint32",
+          "ref": false,
+          "description": "The handle to the menu.",
+          "alias": {
+            "name": "MenuId"
+          }
+        }
+      ],
+      "retType": {
+        "type": "bool",
+        "description": "True if the menu existed and was destroyed."
+      },
+      "group": "Menus",
+      "description": "Destroys a menu. Any client currently viewing it is cancelled first (MenuCancelReason::Destroyed)."
+    },
+    {
+      "name": "SetMenuPagination",
+      "funcName": "SetMenuPagination",
+      "paramTypes": [
+        {
+          "name": "id",
+          "type": "uint32",
+          "ref": false,
+          "description": "The handle to the menu.",
+          "alias": {
+            "name": "MenuId"
+          }
+        },
+        {
+          "name": "itemsPerPage",
+          "type": "int32",
+          "ref": false,
+          "description": "The number of items per page, or 0 to disable pagination (show every item on one page)."
+        }
+      ],
+      "retType": {
+        "type": "bool",
+        "description": "True if the menu exists and itemsPerPage is not negative."
+      },
+      "group": "Menus",
+      "description": "Sets how many items are shown per page."
+    },
+    {
+      "name": "SetMenuExitBackButton",
+      "funcName": "SetMenuExitBackButton",
+      "paramTypes": [
+        {
+          "name": "id",
+          "type": "uint32",
+          "ref": false,
+          "description": "The handle to the menu.",
+          "alias": {
+            "name": "MenuId"
+          }
+        },
+        {
+          "name": "enabled",
+          "type": "bool",
+          "ref": false,
+          "description": "True to show a back option instead of the exit option."
+        }
+      ],
+      "retType": {
+        "type": "bool",
+        "description": "True if the menu exists."
+      },
+      "group": "Menus",
+      "description": "Sets whether the menu shows a \"back\" option in place of the exit option. Selecting it cancels the display with MenuCancelReason::ExitBack instead of MenuCancelReason::Exit, which a handler can use to redisplay a parent menu (SourceMod-style ExitBack)."
+    },
+    {
+      "name": "SetMenuCloseOnSelect",
+      "funcName": "SetMenuCloseOnSelect",
+      "paramTypes": [
+        {
+          "name": "id",
+          "type": "uint32",
+          "ref": false,
+          "description": "The handle to the menu.",
+          "alias": {
+            "name": "MenuId"
+          }
+        },
+        {
+          "name": "enabled",
+          "type": "bool",
+          "ref": false,
+          "description": "True to auto-close on selection (the default)."
+        }
+      ],
+      "retType": {
+        "type": "bool",
+        "description": "True if the menu exists."
+      },
+      "group": "Menus",
+      "description": "Sets whether selecting an item automatically closes the menu display for that client. When disabled, the display stays open after MenuAction::Select and the handler is responsible for closing/redisplaying it if desired."
+    },
+    {
+      "name": "AddMenuItem",
+      "funcName": "AddMenuItem",
+      "paramTypes": [
+        {
+          "name": "id",
+          "type": "uint32",
+          "ref": false,
+          "description": "The handle to the menu.",
+          "alias": {
+            "name": "MenuId"
+          }
+        },
+        {
+          "name": "info",
+          "type": "string",
+          "ref": false,
+          "description": "An internal identifier for the item, not shown to the client; retrieve it with GetMenuItemInfo from within the handler callback."
+        },
+        {
+          "name": "display",
+          "type": "string",
+          "ref": false,
+          "description": "The text shown to the client."
+        },
+        {
+          "name": "style",
+          "type": "int32",
+          "ref": false,
+          "description": "The item's draw style (Default/Disabled/Spacer).",
+          "enum": "MenuItemStyle"
+        }
+      ],
+      "retType": {
+        "type": "int32",
+        "description": "The index of the newly added item, or -1 if the menu handle is invalid."
+      },
+      "group": "Menus",
+      "description": "Appends an item to the end of a menu."
+    },
+    {
+      "name": "SetMenuItemDisplay",
+      "funcName": "SetMenuItemDisplay",
+      "paramTypes": [
+        {
+          "name": "id",
+          "type": "uint32",
+          "ref": false,
+          "description": "The handle to the menu.",
+          "alias": {
+            "name": "MenuId"
+          }
+        },
+        {
+          "name": "index",
+          "type": "int32",
+          "ref": false,
+          "description": "The index of the item."
+        },
+        {
+          "name": "display",
+          "type": "string",
+          "ref": false,
+          "description": "The new display text."
+        }
+      ],
+      "retType": {
+        "type": "bool",
+        "description": "True if the item exists."
+      },
+      "group": "Menus",
+      "description": "Changes an item's display text."
+    },
+    {
+      "name": "SetMenuItemStyle",
+      "funcName": "SetMenuItemStyle",
+      "paramTypes": [
+        {
+          "name": "id",
+          "type": "uint32",
+          "ref": false,
+          "description": "The handle to the menu.",
+          "alias": {
+            "name": "MenuId"
+          }
+        },
+        {
+          "name": "index",
+          "type": "int32",
+          "ref": false,
+          "description": "The index of the item."
+        },
+        {
+          "name": "style",
+          "type": "int32",
+          "ref": false,
+          "description": "The new style.",
+          "enum": "MenuItemStyle"
+        }
+      ],
+      "retType": {
+        "type": "bool",
+        "description": "True if the item exists."
+      },
+      "group": "Menus",
+      "description": "Changes an item's draw style."
+    },
+    {
+      "name": "DisplayMenu",
+      "funcName": "DisplayMenu",
+      "paramTypes": [
+        {
+          "name": "id",
+          "type": "uint32",
+          "ref": false,
+          "description": "The handle to the menu.",
+          "alias": {
+            "name": "MenuId"
+          }
+        },
+        {
+          "name": "playerSlot",
+          "type": "int32",
+          "ref": false,
+          "description": "The client's player slot."
+        },
+        {
+          "name": "time",
+          "type": "int32",
+          "ref": false,
+          "description": "How long, in seconds, before the menu auto-closes (MenuCancelReason::Timeout). 0 or negative means no timeout."
+        }
+      ],
+      "retType": {
+        "type": "bool",
+        "description": "True if the menu was displayed."
+      },
+      "group": "Menus",
+      "description": "Displays a menu to a client, starting at the first item. Replaces whatever menu the client currently has open, if any."
+    },
+    {
+      "name": "GetClientMenu",
+      "funcName": "GetClientMenu",
+      "paramTypes": [
+        {
+          "name": "playerSlot",
+          "type": "int32",
+          "ref": false,
+          "description": "The client's player slot."
+        }
+      ],
+      "retType": {
+        "type": "uint32",
+        "description": "The open menu's handle, or 0 if none.",
+        "alias": {
+          "name": "MenuId"
+        }
+      },
+      "group": "Menus",
+      "description": "Gets the menu a client currently has open."
+    },
+    {
+      "name": "GetClientMenuOffset",
+      "funcName": "GetClientMenuOffset",
+      "paramTypes": [
+        {
+          "name": "playerSlot",
+          "type": "int32",
+          "ref": false,
+          "description": "The client's player slot."
+        }
+      ],
+      "retType": {
+        "type": "int32",
+        "description": "The current page offset."
+      },
+      "group": "Menus",
+      "description": "Gets the index of the first item shown on the client's current page."
+    },
+    {
+      "name": "MenuNextPage",
+      "funcName": "MenuNextPage",
+      "paramTypes": [
+        {
+          "name": "playerSlot",
+          "type": "int32",
+          "ref": false,
+          "description": "The client's player slot."
+        }
+      ],
+      "retType": {
+        "type": "bool",
+        "description": "True if there was a next page to move to."
+      },
+      "group": "Menus",
+      "description": "Advances the client's current menu display to the next page and redraws it."
     }
   ],
   "classes": [],
@@ -4359,6 +4820,39 @@
       "retType": {
         "type": "void",
         "description": ""
+      }
+    },
+    {
+      "name": "MenuHandlerCallback",
+      "funcName": "MenuHandlerCallback",
+      "paramTypes": [
+        {
+          "name": "id",
+          "type": "uint32",
+          "ref": false,
+          "alias": {
+            "name": "MenuId"
+          }
+        },
+        {
+          "name": "action",
+          "type": "int32",
+          "ref": false,
+          "enum": "MenuAction"
+        },
+        {
+          "name": "playerSlot",
+          "type": "int32",
+          "ref": false
+        },
+        {
+          "name": "param",
+          "type": "int32",
+          "ref": false
+        }
+      ],
+      "retType": {
+        "type": "void"
       }
     }
   ],
@@ -5754,6 +6248,27 @@
       ]
     },
     {
+      "name": "ListenOverride",
+      "description": "Override of whether a receiver hears a sender.",
+      "values": [
+        {
+          "name": "Default",
+          "description": "Voice flags decide.",
+          "value": 0
+        },
+        {
+          "name": "Mute",
+          "description": "The receiver doesn't hear the sender.",
+          "value": 1
+        },
+        {
+          "name": "Hear",
+          "description": "The receiver hears the sender.",
+          "value": 2
+        }
+      ]
+    },
+    {
       "name": "MoveType",
       "description": "Enum representing various movement types for entities.",
       "values": [
@@ -5811,6 +6326,76 @@
           "value": 10,
           "name": "Custom",
           "description": "Allows the entity to describe its own physics."
+        }
+      ]
+    },
+    {
+      "name": "MenuAction",
+      "description": "Action passed to a menu's handler callback.",
+      "values": [
+        {
+          "name": "Start",
+          "value": 0
+        },
+        {
+          "name": "Select",
+          "value": 1
+        },
+        {
+          "name": "Cancel",
+          "value": 2
+        },
+        {
+          "name": "End",
+          "value": 3
+        }
+      ]
+    },
+    {
+      "name": "MenuItemStyle",
+      "description": "Draw style for an individual menu item.",
+      "values": [
+        {
+          "name": "Default",
+          "value": 0
+        },
+        {
+          "name": "Disabled",
+          "value": 1
+        },
+        {
+          "name": "Spacer",
+          "value": 2
+        }
+      ]
+    },
+    {
+      "name": "MenuCancelReason",
+      "description": "Reason a menu display session was cancelled, passed as `param` on MenuAction::Cancel.",
+      "values": [
+        {
+          "name": "Exit",
+          "value": 0
+        },
+        {
+          "name": "Timeout",
+          "value": 1
+        },
+        {
+          "name": "Disconnect",
+          "value": 2
+        },
+        {
+          "name": "Interrupted",
+          "value": 3
+        },
+        {
+          "name": "Destroyed",
+          "value": 4
+        },
+        {
+          "name": "ExitBack",
+          "value": 5
         }
       ]
     }

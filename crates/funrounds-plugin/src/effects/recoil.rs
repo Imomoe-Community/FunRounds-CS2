@@ -6,7 +6,6 @@ use crate::{
     game::LivePlayer,
     s2sdk,
 };
-use funrounds_core::Mode;
 use plugify::Str;
 
 const SHAKE_MESSAGE: &str = "CUserMessageShake";
@@ -45,7 +44,7 @@ impl super::Effect {
         ))
     }
 
-    pub fn weapon_fire(&mut self, player: LivePlayer, mode: &Mode) -> Result<Option<String>, Fault> {
+    pub fn weapon_fire(&mut self, player: LivePlayer) -> Result<Option<String>, Fault> {
         if player != self.player || LivePlayer::resolve(player.slot) != Some(player) {
             return Err(Fault::cancelled("player identity changed before shooting effects"));
         }
@@ -55,9 +54,9 @@ impl super::Effect {
         }
         let classname = s2sdk::GetEntityClassname(handle).to_string();
         let weapon = weapon_pointer(handle, &classname).map_err(Fault::cancelled)?;
-        let shake = if let Some(view) = mode.recoil_view.filter(|_| is_firearm(&classname)) {
+        let shake = if let Some(view) = self.state.modifiers.recoil_view_scale.filter(|_| is_firearm(&classname)) {
             let amplitude = shake_amplitude(view);
-            send_recoil_shake(player.slot, amplitude).map_err(|error| Fault::mechanism(Mechanism::RecoilView, error))?;
+            send_recoil_shake(player.slot, amplitude)?;
             Some(amplitude)
         } else {
             None
@@ -67,7 +66,7 @@ impl super::Effect {
             let shake = shake.map_or_else(|| "none".to_owned(), |amplitude| format!("requested:{amplitude:.3}"));
             format!(
                 "weapon_fire mode={} slot={} weapon={} handle={} clip={} reserve_primary={} tick={} time={} view_shake={shake}",
-                mode.id,
+                self.mode_id,
                 player.slot,
                 classname,
                 handle,
@@ -126,25 +125,29 @@ fn shake_amplitude(recoil_view: f32) -> f32 {
     recoil_view / 10.0
 }
 
-fn send_recoil_shake(slot: i32, amplitude: f32) -> Result<(), String> {
+fn send_recoil_shake(slot: i32, amplitude: f32) -> Result<(), Fault> {
+    let failed = |reason| Fault::operation_for_slot("recoil.shake", slot, reason);
     let message_id = s2sdk::UserMessageFindMessageIdByName(&Str::from_str(SHAKE_MESSAGE));
     if message_id <= 0 {
-        return Err(format!("{SHAKE_MESSAGE} user message unavailable"));
+        return Err(Fault::mechanism(
+            Mechanism::RecoilView,
+            format!("{SHAKE_MESSAGE} user message unavailable"),
+        ));
     }
     let message = s2sdk::UserMessageCreateFromId(message_id);
     if message == 0 {
-        return Err(format!("could not create {SHAKE_MESSAGE} user message"));
+        return Err(failed(format!("could not create {SHAKE_MESSAGE} user message")));
     }
     let result = (|| {
         if s2sdk::UserMessageGetMessageID(message) != message_id {
-            return Err(format!("created user message ID changed for {SHAKE_MESSAGE}"));
+            return Err(failed(format!("created user message ID changed for {SHAKE_MESSAGE}")));
         }
         if !s2sdk::PbSetUInt32(message, &Str::from_str("command"), SHAKE_START_COMMAND)
             || !s2sdk::PbSetFloat(message, &Str::from_str("amplitude"), amplitude)
             || !s2sdk::PbSetFloat(message, &Str::from_str("frequency"), SHAKE_FREQUENCY)
             || !s2sdk::PbSetFloat(message, &Str::from_str("duration"), SHAKE_DURATION)
         {
-            return Err(format!("could not populate {SHAKE_MESSAGE} payload"));
+            return Err(failed(format!("could not populate {SHAKE_MESSAGE} payload")));
         }
         s2sdk::UserMessageAddRecipient(message, slot);
         s2sdk::UserMessageSend(message);

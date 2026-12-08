@@ -22,12 +22,12 @@ pub(crate) fn probe() -> Probe {
 // through the death stack; the non-ragdoll client also needs the dead body hidden.
 #[derive(Default)]
 pub(crate) struct DeathPresentation {
-    suppressed_pawns: Vec<(i32, Mechanism)>,
+    suppressed_pawns: Vec<i32>,
     hidden_bodies: Vec<(BodyRender, Mechanism)>,
 }
 
 impl DeathPresentation {
-    pub(super) fn retain_body(&mut self, body: BodyRender, mechanism: Mechanism) {
+    pub(crate) fn retain_body(&mut self, body: BodyRender, mechanism: Mechanism) {
         self.hidden_bodies.retain(|(old, _)| s2sdk::IsValidEntHandle(old.pawn));
         self.hidden_bodies.push((body, mechanism));
     }
@@ -65,7 +65,7 @@ impl DeathPresentation {
         fault.map_or(Ok(()), Err)
     }
 
-    pub(crate) fn suppress_ragdoll(&mut self, pawn: i32, mechanism: Mechanism) -> Result<(), Fault> {
+    pub(crate) fn suppress_ragdoll(&mut self, pawn: i32) -> Result<(), Fault> {
         let Some(entity) = render::entity_pointer(pawn).ok() else {
             return Ok(());
         };
@@ -76,9 +76,12 @@ impl DeathPresentation {
         }
         s2sdk::SetEntSchema2(entity, &class, &field, 0, true, 0);
         if s2sdk::GetEntSchema2(entity, &class, &field, 0) != 0 {
-            return Err(Fault::mechanism(mechanism, format!("could not suppress client ragdoll for pawn {pawn}")));
+            return Err(Fault::operation(
+                "ragdoll.suppress",
+                format!("could not suppress client ragdoll for pawn {pawn}"),
+            ));
         }
-        self.suppressed_pawns.push((pawn, mechanism));
+        self.suppressed_pawns.push(pawn);
         Ok(())
     }
 
@@ -88,7 +91,7 @@ impl DeathPresentation {
         }
         let class = Str::from_str(RAGDOLL_CLASS);
         let field = Str::from_str(RAGDOLL_ENABLED);
-        self.suppressed_pawns.retain(|&(pawn, _)| {
+        self.suppressed_pawns.retain(|&pawn| {
             let Some(entity) = render::entity_pointer(pawn).ok() else { return false };
             if s2sdk::GetEntSchema2(entity, &class, &field, 0) != 0 {
                 return false;
@@ -96,9 +99,9 @@ impl DeathPresentation {
             s2sdk::SetEntSchema2(entity, &class, &field, 1, true, 0);
             s2sdk::GetEntSchema2(entity, &class, &field, 0) == 0
         });
-        self.suppressed_pawns.first().map_or(Ok(()), |&(pawn, mechanism)| {
-            Err(Fault::mechanism(
-                mechanism,
+        self.suppressed_pawns.first().map_or(Ok(()), |&pawn| {
+            Err(Fault::operation(
+                "ragdoll.restore",
                 format!("could not restore the client ragdoll gate for pawn {pawn}"),
             ))
         })

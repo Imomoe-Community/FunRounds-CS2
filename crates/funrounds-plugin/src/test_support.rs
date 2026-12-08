@@ -32,6 +32,23 @@ pub(crate) fn init_plugify_uint64_vectors() {
     plugify::vector::init_get_vector_data_uint64(test_get_vector_data::<u64> as *const () as usize);
 }
 
+pub(crate) fn init_plugify_variants() {
+    plugify::variant::init_destroy_variant(test_destroy_variant as *const () as usize);
+    plugify::vector::init_construct_vector_variant(test_construct_vector::<plugify::Var> as *const () as usize);
+    plugify::vector::init_destroy_vector_variant(test_destroy_vector::<plugify::Var> as *const () as usize);
+}
+
+unsafe extern "C" fn test_destroy_variant(value: *mut plugify::Var) {
+    // SAFETY: the mock receives a live repr(C) Var. Its first field is the
+    // tagged payload, which owns a Str only for the String variant used here.
+    match unsafe { (*value).current() } {
+        plugify::variant::Type::String => unsafe { std::ptr::drop_in_place(value.cast::<plugify::Str>()) },
+        plugify::variant::Type::Invalid | plugify::variant::Type::Vector3 => (),
+        other => panic!("unhandled test variant {other:?}"),
+    }
+    unsafe { value.write(plugify::Var::default()) };
+}
+
 unsafe extern "C" fn test_construct_vector<T: Clone + plugify::vector::ArrOps>(data: *const T, size: usize) -> plugify::Arr<T> {
     let values = if size == 0 {
         Vec::new()

@@ -1,8 +1,8 @@
 {
   "$schema": "https://raw.githubusercontent.com/untrustedmodders/plugify/refs/tags/v3.1.0/schemas/plugin.schema.json",
-  "version": "0.5.1",
+  "version": "0.8.0",
   "name": "imomoe_native_base",
-  "description": "Shared Source 2 engine bridges",
+  "description": "Shared Source 2 engine bridges for Imomoe plugins",
   "author": "Mai Ooizumi",
   "website": "https://github.com/Imomoe-Community/Imomoe-NativeBase-CS2",
   "license": "AGPL-3.0-or-later",
@@ -12,7 +12,7 @@
   "dependencies": [
     {
       "name": "s2sdk",
-      "constraints": "3.5.2"
+      "constraints": ">=3.5.2"
     },
     {
       "name": "polyhook",
@@ -20,6 +20,274 @@
     }
   ],
   "methods": [
+    {
+      "name": "HudRegisterOwner",
+      "funcName": "HudRegisterOwner",
+      "group": "CustomHud",
+      "description": "Registers game-thread HUD callbacks. Returns an opaque owner ID or zero if the bridge is unavailable. Either callback may be null.",
+      "paramTypes": [
+        {
+          "name": "onClick",
+          "type": "function",
+          "prototype": "HudClickCallback",
+          "ref": false
+        },
+        {
+          "name": "onClosed",
+          "type": "function",
+          "prototype": "HudClosedCallback",
+          "ref": false
+        }
+      ],
+      "retType": {
+        "type": "uint64"
+      }
+    },
+    {
+      "name": "HudUnregisterOwner",
+      "funcName": "HudUnregisterOwner",
+      "group": "CustomHud",
+      "description": "Call on the game thread to close the owner's layouts and unregister its callbacks. On consumer unload, wait for this call to return before releasing callback state; no new callbacks are dispatched after return.",
+      "paramTypes": [
+        {
+          "name": "owner",
+          "type": "uint64"
+        }
+      ],
+      "retType": {
+        "type": "void"
+      }
+    },
+    {
+      "name": "HudOpen",
+      "funcName": "HudOpen",
+      "group": "CustomHud",
+      "description": "Creates a hidden, uncaptured layout for the current connection and map, returning an opaque HUD ID or zero. Pass the mounted compiled addon resource name ending in .vxml_c. The first class write or capture enable publishes it.",
+      "paramTypes": [
+        {
+          "name": "owner",
+          "type": "uint64"
+        },
+        {
+          "name": "slot",
+          "type": "int32"
+        },
+        {
+          "name": "layoutResource",
+          "type": "string"
+        }
+      ],
+      "retType": {
+        "type": "uint64"
+      }
+    },
+    {
+      "name": "HudOpenConnection",
+      "funcName": "HudOpenConnection",
+      "group": "CustomHud",
+      "description": "Creates a hidden, uncaptured layout for the current connection and map that survives death, respawn, team switches and bot takeover. Pass the mounted compiled addon resource name ending in .vxml_c. Returns an opaque HUD ID or zero.",
+      "paramTypes": [
+        {
+          "name": "owner",
+          "type": "uint64"
+        },
+        {
+          "name": "slot",
+          "type": "int32"
+        },
+        {
+          "name": "layoutResource",
+          "type": "string"
+        }
+      ],
+      "retType": {
+        "type": "uint64"
+      }
+    },
+    {
+      "name": "HasHudCapture",
+      "funcName": "HasHudCapture",
+      "group": "CustomHud",
+      "description": "On the game thread, returns true if the slot currently holds NativeBase input capture on an active custom HUD or menu.",
+      "paramTypes": [
+        {
+          "name": "slot",
+          "type": "int32"
+        }
+      ],
+      "retType": {
+        "type": "bool"
+      }
+    },
+    {
+      "name": "HudClose",
+      "funcName": "HudClose",
+      "group": "CustomHud",
+      "description": "Idempotently revokes clicks and capture, then hides and retires the layout.",
+      "paramTypes": [
+        {
+          "name": "hud",
+          "type": "uint64"
+        }
+      ],
+      "retType": {
+        "type": "void"
+      }
+    },
+    {
+      "name": "HudSetClass",
+      "funcName": "HudSetClass",
+      "group": "CustomHud",
+      "description": "Applies a native class override to one player and publishes the layout to them. Returns true if the setter was issued.",
+      "paramTypes": [
+        {
+          "name": "hud",
+          "type": "uint64"
+        },
+        {
+          "name": "panelId",
+          "type": "string"
+        },
+        {
+          "name": "className",
+          "type": "string"
+        },
+        {
+          "name": "enabled",
+          "type": "bool"
+        }
+      ],
+      "retType": {
+        "type": "bool"
+      }
+    },
+    {
+      "name": "HudSetText",
+      "funcName": "HudSetText",
+      "group": "CustomHud",
+      "description": "Applies a native dialog variable string override for one player. Returns true if the setter was issued.",
+      "paramTypes": [
+        {
+          "name": "hud",
+          "type": "uint64"
+        },
+        {
+          "name": "panelId",
+          "type": "string"
+        },
+        {
+          "name": "variable",
+          "type": "string"
+        },
+        {
+          "name": "value",
+          "type": "string"
+        }
+      ],
+      "retType": {
+        "type": "bool"
+      }
+    },
+    {
+      "name": "HudSetCapture",
+      "funcName": "HudSetCapture",
+      "group": "CustomHud",
+      "description": "Enables or releases one connection's capture. Enabling closes any other NativeBase HUD holding its lease. Disabling leaves this layout visible. Re-enabling the same HUD does not start a new wire click generation; close it and open a new HUD for a confirmation that must reject older clicks. Map and third-party layouts are untouched.",
+      "paramTypes": [
+        {
+          "name": "hud",
+          "type": "uint64"
+        },
+        {
+          "name": "enabled",
+          "type": "bool"
+        }
+      ],
+      "retType": {
+        "type": "bool"
+      }
+    },
+    {
+      "name": "RefreshCustomHudMenu",
+      "funcName": "RefreshCustomHudMenu",
+      "group": "CustomHud",
+      "description": "On the game thread, redraw the current custom_hud or custom_hud_passive display in place after changing SDK items or the footer toggle. Preserves the SDK session's page, navigation history, timeout and capture state. Returns false if the slot does not have this displayed menu or the redraw failed.",
+      "paramTypes": [
+        { "name": "slot", "type": "int32" },
+        { "name": "menuId", "type": "uint32" }
+      ],
+      "retType": { "type": "bool" }
+    },
+    {
+      "name": "SetCustomHudMenuCapture",
+      "funcName": "SetCustomHudMenuCapture",
+      "group": "CustomHud",
+      "description": "On the game thread, change capture on the slot's current custom_hud or custom_hud_passive menu without replacing its HUD. Enabling replaces any other NativeBase capture holder; releasing leaves the menu visible. Returns false if the display does not match or could not be updated.",
+      "paramTypes": [
+        { "name": "slot", "type": "int32" },
+        { "name": "menuId", "type": "uint32" },
+        { "name": "captured", "type": "bool" }
+      ],
+      "retType": { "type": "bool" }
+    },
+    {
+      "name": "SetCustomHudMenuToggle",
+      "funcName": "SetCustomHudMenuToggle",
+      "group": "CustomHud",
+      "description": "On the game thread, configure the optional footer toggle for a valid S2SDK menu handle. An empty label or null callback clears it. Set before display or follow with RefreshCustomHudMenu for each displayed slot. The last display closing clears the configuration. Clear or destroy the menu before releasing callback state.",
+      "paramTypes": [
+        { "name": "menuId", "type": "uint32" },
+        { "name": "label", "type": "string" },
+        { "name": "checked", "type": "bool" },
+        { "name": "onToggle", "type": "function", "prototype": "CustomHudMenuToggleCallback", "ref": false }
+      ],
+      "retType": { "type": "bool" }
+    },
+    {
+      "name": "SetCustomHudMenuSubtitle",
+      "funcName": "SetCustomHudMenuSubtitle",
+      "group": "CustomHud",
+      "description": "On the game thread, set or clear an optional subtitle suffix for a valid S2SDK menu handle (appended after the page indicator, for example '1 / 2 · 28s'). An empty subtitle clears the suffix. Updates active custom_hud displays for that menu in place without redrawing rows or changing capture, and clears when the last display closes.",
+      "paramTypes": [
+        { "name": "menuId", "type": "uint32" },
+        { "name": "subtitle", "type": "string" }
+      ],
+      "retType": { "type": "bool" }
+    },
+    {
+      "name": "SetCustomHudMenuTimeout",
+      "funcName": "SetCustomHudMenuTimeout",
+      "group": "CustomHud",
+      "description": "On the game thread, configure or clear (<= 0) an idle timeout in seconds for a valid S2SDK menu handle displayed through custom_hud or custom_hud_passive. Displays a 1 Hz countdown suffix, renews on interactive clicks (item, page turn, footer toggle) rather than RefreshCustomHudMenu, and cancels with MenuCancelReason::Timeout when expired.",
+      "paramTypes": [
+        { "name": "menuId", "type": "uint32" },
+        { "name": "timeoutSeconds", "type": "int32" }
+      ],
+      "retType": { "type": "bool" }
+    },
+    {
+      "name": "SetCustomHudMenuPassiveHint",
+      "funcName": "SetCustomHudMenuPassiveHint",
+      "group": "CustomHud",
+      "description": "On the game thread, set or clear (empty reverts to default) the PassiveHint text shown on uncaptured custom_hud_passive displays for a valid S2SDK menu handle. Updates active uncaptured displays in place and clears when the last display closes.",
+      "paramTypes": [
+        { "name": "menuId", "type": "uint32" },
+        { "name": "hint", "type": "string" }
+      ],
+      "retType": { "type": "bool" }
+    },
+    {
+      "name": "SetCustomHudMenuRootClass",
+      "funcName": "SetCustomHudMenuRootClass",
+      "group": "CustomHud",
+      "description": "On the game thread, enable or disable a custom CSS class (such as pos-center or info-view) on MenuRoot for a valid S2SDK menu handle. Reserved classes ('hidden', 'passive') and invalid names are rejected. Clears when the last display closes.",
+      "paramTypes": [
+        { "name": "menuId", "type": "uint32" },
+        { "name": "className", "type": "string" },
+        { "name": "enabled", "type": "bool" }
+      ],
+      "retType": { "type": "bool" }
+    },
     {
       "name": "SetPrivateVolumeRecipient",
       "funcName": "SetPrivateVolumeRecipient",
@@ -714,6 +982,28 @@
       "retType": { "type": "float" }
     },
     {
+      "name": "HasProjectileHeadTrace",
+      "funcName": "HasProjectileHeadTrace",
+      "group": "Damage",
+      "description": "Reports whether CNavPhysicsInterface hitbox trace resolution is available for projectile head checks.",
+      "paramTypes": [],
+      "retType": { "type": "bool" }
+    },
+    {
+      "name": "TraceProjectileHeadHit",
+      "funcName": "TraceProjectileHeadHit",
+      "group": "Damage",
+      "description": "Traces along a projectile impact ray through the player hull and reports whether it hits victimPawnHandle's head hitbox.",
+      "paramTypes": [
+        { "name": "projectileHandle", "type": "int32", "ref": false },
+        { "name": "victimPawnHandle", "type": "int32", "ref": false },
+        { "name": "position", "type": "vec3", "ref": false },
+        { "name": "direction", "type": "vec3", "ref": false },
+        { "name": "maxDistance", "type": "float", "ref": false }
+      ],
+      "retType": { "type": "bool" }
+    },
+    {
       "name": "TakeEntityDamageWithWeapon",
       "funcName": "TakeEntityDamageWithWeapon",
       "group": "Damage",
@@ -1084,9 +1374,184 @@
         { "name": "effect", "type": "function", "prototype": "HealthshotEffectCallback", "ref": false }
       ],
       "retType": { "type": "bool" }
+    },
+    {
+      "name": "HasEntityGlowSupport",
+      "funcName": "HasEntityGlowSupport",
+      "group": "SilhouetteGlow",
+      "description": "Reports whether CBaseModelEntity::m_Glow and CGlowProperty schema fields are resolved for non-pawn entities.",
+      "paramTypes": [],
+      "retType": { "type": "bool" }
+    },
+    {
+      "name": "SetEntityGlow",
+      "funcName": "SetEntityGlow",
+      "group": "SilhouetteGlow",
+      "description": "Configures CGlowProperty fields on a non-pawn model entity by full entity handle and notifies network state.",
+      "paramTypes": [
+        { "name": "entityHandle", "type": "int32", "ref": false },
+        { "name": "enabled", "type": "bool", "ref": false },
+        { "name": "rgba", "type": "uint32", "ref": false },
+        { "name": "glowType", "type": "int32", "ref": false },
+        { "name": "range", "type": "int32", "ref": false },
+        { "name": "rangeMin", "type": "int32", "ref": false },
+        { "name": "team", "type": "int32", "ref": false }
+      ],
+      "retType": { "type": "bool" }
+    },
+    {
+      "name": "HasEntityViewerTransmitSupport",
+      "funcName": "HasEntityViewerTransmitSupport",
+      "group": "SilhouetteGlow",
+      "description": "Reports whether CheckTransmit per-viewer entity filtering and safe shutdown hooks are available.",
+      "paramTypes": [],
+      "retType": { "type": "bool" }
+    },
+    {
+      "name": "SetEntityViewerTransmitTable",
+      "funcName": "SetEntityViewerTransmitTable",
+      "group": "SilhouetteGlow",
+      "description": "On the game thread, atomically replaces the per-viewer transmit and cross-PVS masks for active non-retired entities.",
+      "paramTypes": [
+        { "name": "handles", "type": "int32[]", "ref": false },
+        { "name": "viewerMasks", "type": "uint64[]", "ref": false },
+        { "name": "forcePvsMasks", "type": "uint64[]", "ref": false }
+      ],
+      "retType": { "type": "bool" }
+    },
+    {
+      "name": "RetireEntityViewerTransmit",
+      "funcName": "RetireEntityViewerTransmit",
+      "group": "SilhouetteGlow",
+      "description": "On the game thread, denies an entity from all viewers until engine deletion completes.",
+      "paramTypes": [
+        { "name": "entityHandle", "type": "int32", "ref": false }
+      ],
+      "retType": { "type": "bool" }
+    },
+    {
+      "name": "HasEyeTargetTraceSupport",
+      "funcName": "HasEyeTargetTraceSupport",
+      "group": "Assist",
+      "description": "Reports whether CNavPhysicsInterface eye-line target tracing is available.",
+      "paramTypes": [],
+      "retType": { "type": "bool" }
+    },
+    {
+      "name": "TraceEyeTarget",
+      "funcName": "TraceEyeTarget",
+      "group": "Assist",
+      "description": "Traces a MASK_SHOT eye line ignoring one optional pawn handle, returning first non-solid hit entity handle, hitgroup and fraction.",
+      "paramTypes": [
+        { "name": "ignorePawnHandle", "type": "int32", "ref": false },
+        { "name": "start", "type": "vec3", "ref": false },
+        { "name": "end", "type": "vec3", "ref": false },
+        { "name": "outHitHandle", "type": "int32", "ref": true },
+        { "name": "outHitGroup", "type": "int32", "ref": true },
+        { "name": "outFraction", "type": "float", "ref": true }
+      ],
+      "retType": { "type": "bool" }
+    },
+    {
+      "name": "HasSmokeLineOfSightSupport",
+      "funcName": "HasSmokeLineOfSightSupport",
+      "group": "Assist",
+      "description": "Reports whether the native volumetric smoke density line query is available.",
+      "paramTypes": [],
+      "retType": { "type": "bool" }
+    },
+    {
+      "name": "IsLineBlockedBySmoke",
+      "funcName": "IsLineBlockedBySmoke",
+      "group": "Assist",
+      "description": "Returns true if volumetric smoke blocks line of sight between from and to (fails closed when unsupported or invalid).",
+      "paramTypes": [
+        { "name": "from", "type": "vec3", "ref": false },
+        { "name": "to", "type": "vec3", "ref": false }
+      ],
+      "retType": { "type": "bool" }
+    },
+    {
+      "name": "HasCommandAssistSupport",
+      "funcName": "HasCommandAssistSupport",
+      "group": "Assist",
+      "description": "Reports whether the RunPlayerCommand pre assist callback bridge is available.",
+      "paramTypes": [],
+      "retType": { "type": "bool" }
+    },
+    {
+      "name": "SetCommandAssistCallback",
+      "funcName": "SetCommandAssistCallback",
+      "group": "Assist",
+      "description": "Registers a game-thread callback during RunPlayerCommand Pre after AttackPolicies suppression; returns action flags.",
+      "paramTypes": [
+        { "name": "enabled", "type": "bool", "ref": false },
+        { "name": "callback", "type": "function", "prototype": "CommandAssistCallback", "ref": false }
+      ],
+      "retType": { "type": "bool" }
     }
   ],
   "prototypes": [
+    {
+      "name": "HudClickCallback",
+      "funcName": "HudClickCallback",
+      "description": "Game-thread click from the current recipient of a captured HUD. The button ID is a client claim; validate it against the active view before running an action.",
+      "paramTypes": [
+        {
+          "name": "hud",
+          "type": "uint64",
+          "ref": false
+        },
+        {
+          "name": "slot",
+          "type": "int32",
+          "ref": false
+        },
+        {
+          "name": "buttonId",
+          "type": "string",
+          "ref": false
+        }
+      ],
+      "retType": {
+        "type": "void"
+      }
+    },
+    {
+      "name": "HudClosedCallback",
+      "funcName": "HudClosedCallback",
+      "description": "Game-thread close notification after the HUD ID is retired. Reasons: 0 Explicit, 1 Replaced, 2 Death, 3 TeamChange, 4 PawnChange, 5 Disconnect, 6 MapEnd, 7 OwnerUnload, 8 ProviderUnload, 9 EntityRemoved.",
+      "paramTypes": [
+        {
+          "name": "hud",
+          "type": "uint64",
+          "ref": false
+        },
+        {
+          "name": "slot",
+          "type": "int32",
+          "ref": false
+        },
+        {
+          "name": "reason",
+          "type": "int32",
+          "ref": false
+        }
+      ],
+      "retType": {
+        "type": "void"
+      }
+    },
+    {
+      "name": "CustomHudMenuToggleCallback",
+      "funcName": "CustomHudMenuToggleCallback",
+      "description": "Game-thread activation of the captured menu's footer toggle.",
+      "paramTypes": [
+        { "name": "slot", "type": "int32" },
+        { "name": "menuId", "type": "uint32" }
+      ],
+      "retType": { "type": "void" }
+    },
     {
       "name": "NativeWeaponCommandCallback",
       "funcName": "NativeWeaponCommandCallback",
@@ -1270,6 +1735,21 @@
         { "name": "weaponHandle", "type": "int32" }
       ],
       "retType": { "type": "void" }
+    },
+    {
+      "name": "CommandAssistCallback",
+      "funcName": "CommandAssistCallback",
+      "description": "Synchronous pre-command assist decision for one live player pawn after suppression masks are computed.",
+      "paramTypes": [
+        { "name": "pawnHandle", "type": "int32", "ref": false },
+        { "name": "rawButtons", "type": "uint64", "ref": false },
+        { "name": "suppressedAttackMask", "type": "uint64", "ref": false },
+        { "name": "pitch", "type": "float", "ref": true },
+        { "name": "yaw", "type": "float", "ref": true },
+        { "name": "outInjectButtons", "type": "uint64", "ref": true },
+        { "name": "outClearButtons", "type": "uint64", "ref": true }
+      ],
+      "retType": { "type": "uint32" }
     }
   ]
 }

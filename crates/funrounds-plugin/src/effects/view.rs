@@ -4,11 +4,11 @@
 use super::weapon_rules::{AttackDeadline, SECONDARY, WEAPON, read};
 use crate::{
     capability::{Probe, imports},
-    fault::{Fault, Mechanism, PlayerFailure, PlayerResult},
+    fault::{Fault, PlayerFailure, PlayerResult},
     game::{LivePlayer, live_entity_pointer},
     s2sdk,
 };
-use funrounds_core::{Mode, PlayerIdentity, RoundGeneration};
+use funrounds_core::{PlayerIdentity, RoundGeneration, v2};
 use plugify::Str;
 
 const FOV_CLASS: &str = "CBasePlayerController";
@@ -59,8 +59,8 @@ pub(crate) struct ViewEffects {
 }
 
 impl ViewEffects {
-    pub(crate) fn capture(player: LivePlayer, identity: PlayerIdentity, round: RoundGeneration, mode: &Mode) -> PlayerResult<Self> {
-        let fov = mode
+    pub(crate) fn capture(player: LivePlayer, identity: PlayerIdentity, round: RoundGeneration, visual: v2::VisualPack) -> PlayerResult<Self> {
+        let fov = visual
             .fov
             .map(|_| {
                 read_controller_value(player, FOV_CLASS, FOV_FIELD)
@@ -72,7 +72,8 @@ impl ViewEffects {
                     .map_err(|error| PlayerFailure::failed("loadout.fov", error))
             })
             .transpose()?;
-        let crosshair = mode
+        let crosshair = visual
+            .hud
             .hide_crosshair
             .then(|| {
                 read_pawn_value(player, HUD_CLASS, HUD_FIELD)
@@ -83,8 +84,9 @@ impl ViewEffects {
                     .map_err(|error| PlayerFailure::failed("loadout.crosshair", error))
             })
             .transpose()?;
-        let all_hud = mode
-            .hide_all_hud
+        let all_hud = visual
+            .hud
+            .hide_all
             .then(|| {
                 read_pawn_value(player, HUD_CLASS, HUD_FIELD)
                     .map(|flags| AllHudSnapshot {
@@ -106,11 +108,11 @@ impl ViewEffects {
         })
     }
 
-    pub(crate) fn apply(&mut self, player: LivePlayer, round: RoundGeneration, mode: &Mode) -> PlayerResult<()> {
+    pub(crate) fn apply(&mut self, player: LivePlayer, round: RoundGeneration, visual: v2::VisualPack) -> PlayerResult<()> {
         if !self.is_current(player, self.identity, round) {
             return Err(PlayerFailure::stale("view effect identity changed before birth"));
         }
-        if let (Some(snapshot), Some(desired)) = (&mut self.fov, mode.fov) {
+        if let (Some(snapshot), Some(desired)) = (&mut self.fov, visual.fov) {
             snapshot.applied = Some(desired);
             write_controller_value(player, FOV_CLASS, FOV_FIELD, desired).map_err(|error| PlayerFailure::failed("loadout.fov", error))?;
         }
@@ -127,9 +129,104 @@ impl ViewEffects {
         Ok(())
     }
 
-    pub(crate) fn update(&mut self, player: LivePlayer, identity: PlayerIdentity, round: RoundGeneration, mode: &Mode) -> Result<(), Fault> {
+    pub(crate) fn reconfigure(&mut self, player: LivePlayer, round: RoundGeneration, visual: v2::VisualPack) -> PlayerResult<()> {
+        if !self.is_current(player, self.identity, round) {
+            return Err(PlayerFailure::stale("view effect identity changed before overlay update"));
+        }
+        match (self.fov, visual.fov) {
+            (Some(mut snapshot), Some(desired)) => {
+                snapshot.applied = Some(desired);
+                write_controller_value(player, FOV_CLASS, FOV_FIELD, desired).map_err(|error| PlayerFailure::failed("overlay.fov", error))?;
+                self.fov = Some(snapshot);
+            }
+            (Some(snapshot), None) => {
+                restore_fov_snapshot(snapshot).map_err(|error| PlayerFailure::failed("overlay.fov", error))?;
+                self.fov = None;
+            }
+            (None, Some(desired)) => {
+                self.restore_retired_fov(Some(player.controller_handle))
+                    .map_err(|error| PlayerFailure::failed("overlay.fov", error))?;
+                let original = read_controller_value(player, FOV_CLASS, FOV_FIELD).map_err(|error| PlayerFailure::failed("overlay.fov", error))?;
+                write_controller_value(player, FOV_CLASS, FOV_FIELD, desired).map_err(|error| PlayerFailure::failed("overlay.fov", error))?;
+                self.fov = Some(FovSnapshot {
+                    controller_handle: player.controller_handle,
+                    original,
+                    applied: Some(desired),
+                });
+            }
+            (None, None) => {}
+        }
+        self.reconfigure_all_hud(player, visual.hud.hide_all)?;
+        self.reconfigure_crosshair(player, visual.hud.hide_crosshair)?;
+        Ok(())
+    }
+
+    fn reconfigure_all_hud(&mut self, player: LivePlayer, desired: bool) -> PlayerResult<()> {
+        match (self.all_hud, desired) {
+            (Some(mut snapshot), true) => {
+                if !snapshot.hidden_by_us {
+                    hide_hud_bit(player, ALL_HUD_BIT, &mut snapshot.hidden_by_us).map_err(|error| PlayerFailure::failed("overlay.hud", error))?;
+                }
+                self.all_hud = Some(snapshot);
+            }
+            (Some(mut snapshot), false) => {
+                if snapshot.hidden_by_us {
+                    restore_hud_bit(player, ALL_HUD_BIT, snapshot.originally_hidden, &mut snapshot.hidden_by_us)
+                        .map_err(|error| PlayerFailure::failed("overlay.hud", error))?;
+                }
+                self.all_hud = None;
+            }
+            (None, true) => {
+                let flags = read_pawn_value(player, HUD_CLASS, HUD_FIELD).map_err(|error| PlayerFailure::failed("overlay.hud", error))? as u32;
+                let mut snapshot = AllHudSnapshot {
+                    originally_hidden: flags & ALL_HUD_BIT != 0,
+                    hidden_by_us: false,
+                };
+                hide_hud_bit(player, ALL_HUD_BIT, &mut snapshot.hidden_by_us).map_err(|error| PlayerFailure::failed("overlay.hud", error))?;
+                self.all_hud = Some(snapshot);
+            }
+            (None, false) => {}
+        }
+        Ok(())
+    }
+
+    fn reconfigure_crosshair(&mut self, player: LivePlayer, desired: bool) -> PlayerResult<()> {
+        match (self.crosshair, desired) {
+            (Some(mut snapshot), true) => {
+                if !snapshot.hidden_by_us {
+                    hide_hud_bit(player, CROSSHAIR_HUD_BIT, &mut snapshot.hidden_by_us)
+                        .map_err(|error| PlayerFailure::failed("overlay.crosshair", error))?;
+                }
+                self.crosshair = Some(snapshot);
+            }
+            (Some(mut snapshot), false) => {
+                if snapshot.hidden_by_us {
+                    restore_hud_bit(player, CROSSHAIR_HUD_BIT, snapshot.originally_hidden, &mut snapshot.hidden_by_us)
+                        .map_err(|error| PlayerFailure::failed("overlay.crosshair", error))?;
+                }
+                self.crosshair = None;
+            }
+            (None, true) => {
+                let flags = read_pawn_value(player, HUD_CLASS, HUD_FIELD).map_err(|error| PlayerFailure::failed("overlay.crosshair", error))? as u32;
+                let mut snapshot = CrosshairSnapshot {
+                    originally_hidden: flags & CROSSHAIR_HUD_BIT != 0,
+                    hidden_by_us: false,
+                };
+                hide_hud_bit(player, CROSSHAIR_HUD_BIT, &mut snapshot.hidden_by_us)
+                    .map_err(|error| PlayerFailure::failed("overlay.crosshair", error))?;
+                self.crosshair = Some(snapshot);
+            }
+            (None, false) => {}
+        }
+        Ok(())
+    }
+
+    pub(crate) fn update(&mut self, player: LivePlayer, identity: PlayerIdentity, round: RoundGeneration, no_scope: bool) -> Result<(), Fault> {
         self.validate(player, identity, round)?;
-        if mode.no_scope {
+        if let Err(error) = self.restore_retired_fov(None) {
+            crate::logging::warning("player", i64::from(player.slot), "fov_restore", &error);
+        }
+        if no_scope {
             self.update_secondary_attack(player)?;
         } else {
             self.restore_secondary_attack();
@@ -147,7 +244,7 @@ impl ViewEffects {
         Ok(())
     }
 
-    pub(crate) fn takeover(&mut self, player: LivePlayer, identity: PlayerIdentity, round: RoundGeneration, mode: &Mode) -> Result<(), Fault> {
+    pub(crate) fn takeover(&mut self, player: LivePlayer, identity: PlayerIdentity, round: RoundGeneration, fov: Option<i32>) -> Result<(), Fault> {
         if self.round != round || self.identity.pawn_handle != identity.pawn_handle || player.pawn_handle as u32 != identity.pawn_handle {
             return Err(Fault::cancelled("view pawn or round changed during bot takeover"));
         }
@@ -166,23 +263,27 @@ impl ViewEffects {
                 self.retired_fov.push(previous);
                 deferred_fov_error = Some(error);
             }
-            self.fov = if let Some(desired) = mode.fov {
-                let original = read_controller_value(player, FOV_CLASS, FOV_FIELD).map_err(|error| Fault::mechanism(Mechanism::Fov, error))?;
+            // This controller may be adopted again before a previous restore succeeds.
+            self.restore_retired_fov(Some(player.controller_handle))
+                .map_err(|error| Fault::operation_for_slot("fov.takeover", player.slot, error))?;
+            self.fov = if fov.is_some() {
+                let original = read_controller_value(player, FOV_CLASS, FOV_FIELD)
+                    .map_err(|error| Fault::operation_for_slot("fov.takeover", player.slot, error))?;
                 Some(FovSnapshot {
                     controller_handle: player.controller_handle,
                     original,
-                    applied: Some(desired),
+                    applied: None,
                 })
             } else {
                 None
             };
-            if self.fov.is_some()
-                && let Some(desired) = mode.fov
-            {
-                write_controller_value(player, FOV_CLASS, FOV_FIELD, desired).map_err(|error| Fault::mechanism(Mechanism::Fov, error))?;
+            if let (Some(snapshot), Some(desired)) = (&mut self.fov, fov) {
+                write_controller_value(player, FOV_CLASS, FOV_FIELD, desired)
+                    .map_err(|error| Fault::operation_for_slot("fov.takeover", player.slot, error))?;
+                snapshot.applied = Some(desired);
             }
             if let Some(error) = deferred_fov_error {
-                return Err(Fault::mechanism(Mechanism::Fov, error));
+                return Err(Fault::operation_for_slot("fov.takeover", player.slot, error));
             }
         }
         Ok(())
@@ -203,7 +304,12 @@ impl ViewEffects {
             .any(|snapshot| snapshot.controller_handle == handle && snapshot.applied.is_some())
     }
 
-    fn restore_for_owner(&mut self, controller: bool, pawn: bool) -> Result<(), String> {
+    pub(super) fn rebind_pawn(&mut self, player: LivePlayer, identity: PlayerIdentity) {
+        self.identity = identity;
+        self.controller_handle = player.controller_handle;
+    }
+
+    pub(super) fn restore_for_owner(&mut self, controller: bool, pawn: bool) -> Result<(), String> {
         let mut errors = Vec::new();
         if controller && let Err(error) = self.restore_controller_fov() {
             errors.push(error);
@@ -234,13 +340,26 @@ impl ViewEffects {
                 Err(error) => errors.push(error),
             }
         }
-        let retired = self.retired_fov.clone();
-        for snapshot in retired {
-            match restore_fov_snapshot(snapshot) {
-                Err(error) => errors.push(error),
-                Ok(()) => self.retired_fov.retain(|retained| *retained != snapshot),
-            }
+        if let Err(error) = self.restore_retired_fov(None) {
+            errors.push(error);
         }
+        if errors.is_empty() { Ok(()) } else { Err(errors.join("; ")) }
+    }
+
+    fn restore_retired_fov(&mut self, only: Option<i32>) -> Result<(), String> {
+        let mut errors = Vec::new();
+        self.retired_fov.retain(|snapshot| {
+            if only.is_some_and(|handle| snapshot.controller_handle != handle) {
+                return true;
+            }
+            match restore_fov_snapshot(*snapshot) {
+                Ok(()) => false,
+                Err(error) => {
+                    errors.push(error);
+                    true
+                }
+            }
+        });
         if errors.is_empty() { Ok(()) } else { Err(errors.join("; ")) }
     }
 
@@ -447,7 +566,7 @@ fn scoped_weapon(player: LivePlayer) -> Option<i32> {
     .then_some(active)
 }
 
-pub(super) fn is_scoped_weapon(classname: &str) -> bool {
+pub(crate) fn is_scoped_weapon(classname: &str) -> bool {
     SCOPED_WEAPONS.contains(&classname)
 }
 
@@ -489,9 +608,29 @@ fn owns_value(current: i32, applied: i32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use funrounds_core::v2::{self, HudPolicy, VisualPack};
     use std::sync::atomic::{AtomicI32, AtomicI64, AtomicU32, Ordering};
 
+    fn visual(fov: Option<i32>, hide_all: bool, hide_crosshair: bool) -> VisualPack {
+        VisualPack {
+            fov,
+            hud: HudPolicy {
+                hide_all,
+                hide_radar: false,
+                hide_radar_override: None,
+                hide_crosshair,
+                hide_player_identification: None,
+            },
+            ..VisualPack::default()
+        }
+    }
+
+    fn round() -> funrounds_core::RoundGeneration {
+        v2::RoundController::new(None, v2::Capabilities::default()).unwrap().generation()
+    }
+
     static VIEW_TEST_OLD_FOV: AtomicI32 = AtomicI32::new(90);
+    static VIEW_TEST_OLD_CONTROLLER_LOOKUP_FAILS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     static VIEW_TEST_NEW_FOV: AtomicI32 = AtomicI32::new(110);
     static VIEW_TEST_OVERSIZED_FOV: AtomicI64 = AtomicI64::new(0);
     static VIEW_TEST_PLAYER_ONE_PAWN: AtomicI32 = AtomicI32::new(20);
@@ -531,6 +670,9 @@ mod tests {
     }
 
     unsafe extern "C" fn view_test_to_pointer(handle: i32) -> usize {
+        if handle == 10 && VIEW_TEST_OLD_CONTROLLER_LOOKUP_FAILS.load(Ordering::Relaxed) {
+            return 0;
+        }
         handle as usize
     }
 
@@ -623,7 +765,7 @@ mod tests {
 
     #[test]
     fn no_scope_renews_only_near_expiry_and_restores_latest_native_deadline() {
-        use funrounds_core::{Capabilities, Config, PlayerTracker, RoundController};
+        use funrounds_core::PlayerTracker;
         use std::sync::atomic::Ordering::Relaxed;
 
         static ACTIVE: AtomicI32 = AtomicI32::new(30);
@@ -671,31 +813,26 @@ mod tests {
             s2sdk::__s2sdk_GetEntSchema2 = Some(read_field);
             s2sdk::__s2sdk_SetEntSchema2 = Some(set_secondary);
         }
-        let config =
-            Config::parse(r#"{"modes":[{"id":"no-scope","enabled":true,"name":"No scope","description":"No scope","combat":{"no_scope":true}}]}"#)
-                .unwrap();
-        let mode = config.modes[0].clone();
-        assert!(mode.no_scope);
-        let round = RoundController::new(None, Capabilities::default()).unwrap().generation();
+        let round = round();
         let mut players = PlayerTracker::default();
         players.connect(0);
         let identity = players.spawn(0, 10, 20).unwrap();
         let player = LivePlayer::resolve(0).unwrap();
-        let mut view = ViewEffects::capture(player, identity, round, &mode).unwrap();
+        let mut view = ViewEffects::capture(player, identity, round, visual(None, false, false)).unwrap();
 
         for at in 100..104 {
             TICK.store(at, Relaxed);
-            view.update(player, identity, round, &mode).unwrap();
+            view.update(player, identity, round, true).unwrap();
         }
         assert_eq!((DEADLINE.load(Relaxed), WRITES.load(Relaxed)), (4196, 1));
 
         TICK.store(2200, Relaxed);
-        view.update(player, identity, round, &mode).unwrap();
+        view.update(player, identity, round, true).unwrap();
         assert_eq!((DEADLINE.load(Relaxed), WRITES.load(Relaxed)), (6296, 2));
 
         DEADLINE.store(2300, Relaxed); // Native deploy / another writer updates an active weapon.
         TICK.store(2201, Relaxed);
-        view.update(player, identity, round, &mode).unwrap();
+        view.update(player, identity, round, true).unwrap();
         assert_eq!((DEADLINE.load(Relaxed), WRITES.load(Relaxed)), (6297, 3));
 
         ACTIVE.store(31, Relaxed);
@@ -703,7 +840,7 @@ mod tests {
         assert_eq!((DEADLINE.load(Relaxed), WRITES.load(Relaxed)), (2300, 4));
 
         ACTIVE.store(30, Relaxed);
-        view.update(player, identity, round, &mode).unwrap();
+        view.update(player, identity, round, true).unwrap();
         DEADLINE.store(2400, Relaxed);
         view.restore().unwrap();
         assert_eq!((DEADLINE.load(Relaxed), WRITES.load(Relaxed)), (2400, 5));
@@ -740,7 +877,7 @@ mod tests {
 
     #[test]
     fn all_hud_and_crosshair_hide_immediately_and_restore_only_owned_bits() {
-        use funrounds_core::{Capabilities, Config, PlayerTracker, RoundController};
+        use funrounds_core::PlayerTracker;
 
         let _imports = crate::NATIVE_IMPORT_TEST.lock().unwrap();
         crate::test_support::init_plugify_strings();
@@ -751,28 +888,8 @@ mod tests {
         VIEW_TEST_HUD_NEW_PAWN.store(0, Ordering::Relaxed);
         install_view_test_imports();
 
-        let mode = Config::parse(
-            r#"{
-    "modes": [
-        {
-            "id": "hud-all",
-            "enabled": true,
-            "name": "HUD all",
-            "description": "Hide the HUD and the crosshair",
-            "visual": {
-                "hide_hud": [
-                    "all",
-                    "crosshair"
-                ]
-            }
-        }
-    ]
-}"#,
-        )
-        .unwrap()
-        .modes
-        .remove(0);
-        let round = RoundController::new(None, Capabilities::default()).unwrap().generation();
+        let round = round();
+        let both_hidden = visual(None, true, true);
         let mut tracker = PlayerTracker::default();
         tracker.connect(0);
         let identity = tracker.spawn(0, 10, 20).unwrap();
@@ -782,8 +899,8 @@ mod tests {
             pawn_handle: 20,
         };
 
-        let mut view = ViewEffects::capture(player, identity, round, &mode).unwrap();
-        view.apply(player, round, &mode).unwrap();
+        let mut view = ViewEffects::capture(player, identity, round, both_hidden).unwrap();
+        view.apply(player, round, both_hidden).unwrap();
         assert_eq!(VIEW_TEST_HUD_PAWN.load(Ordering::Relaxed), unrelated | ALL_HUD_BIT | CROSSHAIR_HUD_BIT);
 
         // Simulate another owner changing an unrelated bit while both selected bits are hidden.
@@ -809,28 +926,9 @@ mod tests {
             controller_handle: 11,
             pawn_handle: 21,
         };
-        let all_only_mode = Config::parse(
-            r#"{
-    "modes": [
-        {
-            "id": "hud-all-prehidden",
-            "enabled": true,
-            "name": "HUD all pre-hidden",
-            "description": "Keep pre-hidden HUD state",
-            "visual": {
-                "hide_hud": [
-                    "all"
-                ]
-            }
-        }
-    ]
-}"#,
-        )
-        .unwrap()
-        .modes
-        .remove(0);
-        let mut new_view = ViewEffects::capture(new_player, new_identity, round, &mode).unwrap();
-        new_view.apply(new_player, round, &mode).unwrap();
+        let all_hidden = visual(None, true, false);
+        let mut new_view = ViewEffects::capture(new_player, new_identity, round, both_hidden).unwrap();
+        new_view.apply(new_player, round, both_hidden).unwrap();
         assert_eq!(VIEW_TEST_HUD_NEW_PAWN.load(Ordering::Relaxed), prehidden);
         VIEW_TEST_HUD_NEW_PAWN.fetch_or(external, Ordering::Relaxed);
         new_view.restore().unwrap();
@@ -838,9 +936,9 @@ mod tests {
 
         // If another owner clears the captured bit, the effect can re-hide it, but must not
         // restore its old baseline after that owner clears the bit again.
-        let mut owned_after_external_clear = ViewEffects::capture(new_player, new_identity, round, &all_only_mode).unwrap();
+        let mut owned_after_external_clear = ViewEffects::capture(new_player, new_identity, round, all_hidden).unwrap();
         VIEW_TEST_HUD_NEW_PAWN.store(prehidden & !ALL_HUD_BIT, Ordering::Relaxed);
-        owned_after_external_clear.apply(new_player, round, &all_only_mode).unwrap();
+        owned_after_external_clear.apply(new_player, round, all_hidden).unwrap();
         assert_eq!(VIEW_TEST_HUD_NEW_PAWN.load(Ordering::Relaxed), prehidden);
         let external_clear = (prehidden & !ALL_HUD_BIT) | external;
         VIEW_TEST_HUD_NEW_PAWN.store(external_clear, Ordering::Relaxed);
@@ -850,8 +948,8 @@ mod tests {
         // Losing the bit before the first restore releases ownership as well.
         let baseline = unrelated | external;
         VIEW_TEST_HUD_PAWN.store(baseline, Ordering::Relaxed);
-        let mut lost_ownership = ViewEffects::capture(player, identity, round, &all_only_mode).unwrap();
-        lost_ownership.apply(player, round, &all_only_mode).unwrap();
+        let mut lost_ownership = ViewEffects::capture(player, identity, round, all_hidden).unwrap();
+        lost_ownership.apply(player, round, all_hidden).unwrap();
         VIEW_TEST_HUD_PAWN.store(baseline, Ordering::Relaxed);
         lost_ownership.restore().unwrap();
         assert!(!lost_ownership.all_hud.unwrap().hidden_by_us);
@@ -864,7 +962,7 @@ mod tests {
 
     #[test]
     fn fov_restoration_follows_controller_lifetime_not_pawn_lifetime() {
-        use funrounds_core::{Capabilities, Config, PlayerTracker, RoundController};
+        use funrounds_core::PlayerTracker;
 
         let _imports = crate::NATIVE_IMPORT_TEST.lock().unwrap();
         crate::test_support::init_plugify_strings();
@@ -876,23 +974,8 @@ mod tests {
         VIEW_TEST_HUD_NEW_PAWN.store(1 << 12, Ordering::Relaxed);
         install_view_test_imports();
 
-        let mode = Config::parse(
-            r#"{
-    "modes": [
-        {
-            "id": "fov-life",
-            "enabled": true,
-            "name": "FOV life",
-            "description": "FOV belongs to the connection controller",
-            "visual": { "fov": 135, "hide_hud": ["all"] }
-        }
-    ]
-}"#,
-        )
-        .unwrap()
-        .modes
-        .remove(0);
-        let round = RoundController::new(None, Capabilities::default()).unwrap().generation();
+        let fov_hidden = visual(Some(135), true, false);
+        let round = round();
         let mut tracker = PlayerTracker::default();
         tracker.connect(1);
         let identity = tracker.spawn(1, 11, 20).unwrap();
@@ -902,8 +985,8 @@ mod tests {
             pawn_handle: 20,
         };
 
-        let mut view = ViewEffects::capture(player, identity, round, &mode).unwrap();
-        view.apply(player, round, &mode).unwrap();
+        let mut view = ViewEffects::capture(player, identity, round, fov_hidden).unwrap();
+        view.apply(player, round, fov_hidden).unwrap();
         assert_eq!(VIEW_TEST_NEW_FOV.load(Ordering::Relaxed), 135);
         assert_eq!(VIEW_TEST_HUD_PAWN.load(Ordering::Relaxed), ALL_HUD_BIT);
 
@@ -916,15 +999,15 @@ mod tests {
 
         VIEW_TEST_NEW_FOV.store(90, Ordering::Relaxed);
         let next_player = LivePlayer { pawn_handle: 21, ..player };
-        let mut external_override = ViewEffects::capture(next_player, next_identity, round, &mode).unwrap();
-        external_override.apply(next_player, round, &mode).unwrap();
+        let mut external_override = ViewEffects::capture(next_player, next_identity, round, fov_hidden).unwrap();
+        external_override.apply(next_player, round, fov_hidden).unwrap();
         VIEW_TEST_NEW_FOV.store(120, Ordering::Relaxed);
         external_override.restore_after_life(true).unwrap();
         assert_eq!(VIEW_TEST_NEW_FOV.load(Ordering::Relaxed), 120);
 
         VIEW_TEST_NEW_FOV.store(90, Ordering::Relaxed);
-        let mut disconnected = ViewEffects::capture(next_player, next_identity, round, &mode).unwrap();
-        disconnected.apply(next_player, round, &mode).unwrap();
+        let mut disconnected = ViewEffects::capture(next_player, next_identity, round, fov_hidden).unwrap();
+        disconnected.apply(next_player, round, fov_hidden).unwrap();
         disconnected.restore_after_life(false).unwrap();
         assert_eq!(VIEW_TEST_NEW_FOV.load(Ordering::Relaxed), 135);
 
@@ -933,7 +1016,7 @@ mod tests {
 
     #[test]
     fn takeover_restores_old_controller_fov_and_owns_new_controller_baseline() {
-        use funrounds_core::{Capabilities, Config, PlayerTracker, RoundController};
+        use funrounds_core::PlayerTracker;
 
         let _imports = crate::NATIVE_IMPORT_TEST.lock().unwrap();
         crate::test_support::init_plugify_strings();
@@ -945,28 +1028,8 @@ mod tests {
         VIEW_TEST_HUD_NEW_PAWN.store(0, Ordering::Relaxed);
         install_view_test_imports();
 
-        let mode = Config::parse(
-            r#"{
-    "modes": [
-        {
-            "id": "fov-takeover",
-            "enabled": true,
-            "name": "FOV takeover",
-            "description": "Synthetic controller snapshot transfer",
-            "visual": {
-                "fov": 135,
-                "hide_hud": [
-                    "all"
-                ]
-            }
-        }
-    ]
-}"#,
-        )
-        .unwrap()
-        .modes
-        .remove(0);
-        let round = RoundController::new(None, Capabilities::default()).unwrap().generation();
+        let fov_hidden = visual(Some(135), true, false);
+        let round = round();
         let mut tracker = PlayerTracker::default();
         tracker.connect(0);
         tracker.connect(1);
@@ -983,18 +1046,59 @@ mod tests {
             controller_handle: 11,
             pawn_handle: 20,
         };
-        let mut view = ViewEffects::capture(bot, bot_identity, round, &mode).unwrap();
-        view.apply(bot, round, &mode).unwrap();
-        assert_eq!(VIEW_TEST_OLD_FOV.load(Ordering::Relaxed), 135);
-        assert_eq!(VIEW_TEST_HUD_PAWN.load(Ordering::Relaxed), ALL_HUD_BIT);
+        for (external_fov, readopt) in [(None, false), (Some(125), false), (None, true)] {
+            VIEW_TEST_OLD_FOV.store(90, Ordering::Relaxed);
+            let mut view = ViewEffects::capture(bot, bot_identity, round, fov_hidden).unwrap();
+            view.apply(bot, round, fov_hidden).unwrap();
+            assert_eq!(VIEW_TEST_OLD_FOV.load(Ordering::Relaxed), 135);
+            assert_eq!(VIEW_TEST_HUD_PAWN.load(Ordering::Relaxed), ALL_HUD_BIT);
 
-        view.takeover(human, adopted_identity, round, &mode).unwrap();
-        assert_eq!(VIEW_TEST_OLD_FOV.load(Ordering::Relaxed), 90);
-        assert_eq!(VIEW_TEST_NEW_FOV.load(Ordering::Relaxed), 135);
-        assert_eq!(VIEW_TEST_HUD_PAWN.load(Ordering::Relaxed), ALL_HUD_BIT);
-        view.restore().unwrap();
-        assert_eq!(VIEW_TEST_NEW_FOV.load(Ordering::Relaxed), 110);
-        assert_eq!(VIEW_TEST_HUD_PAWN.load(Ordering::Relaxed), 0);
+            VIEW_TEST_OLD_CONTROLLER_LOOKUP_FAILS.store(true, Ordering::Relaxed);
+            let error = view.takeover(human, adopted_identity, round, Some(135)).unwrap_err();
+            VIEW_TEST_OLD_CONTROLLER_LOOKUP_FAILS.store(false, Ordering::Relaxed);
+            assert_eq!(error.scope, crate::fault::Scope::Operation("fov.takeover"));
+            assert_eq!(VIEW_TEST_OLD_FOV.load(Ordering::Relaxed), 135);
+            if readopt {
+                view.takeover(bot, bot_identity, round, Some(135)).unwrap();
+                view.update(bot, bot_identity, round, false).unwrap();
+                assert_eq!(VIEW_TEST_OLD_FOV.load(Ordering::Relaxed), 135);
+                view.restore().unwrap();
+                assert_eq!(VIEW_TEST_OLD_FOV.load(Ordering::Relaxed), 90);
+                assert_eq!(VIEW_TEST_NEW_FOV.load(Ordering::Relaxed), 110);
+                continue;
+            }
+            if let Some(value) = external_fov {
+                VIEW_TEST_OLD_FOV.store(value, Ordering::Relaxed);
+            }
+            view.update(human, adopted_identity, round, false).unwrap();
+            assert_eq!(VIEW_TEST_OLD_FOV.load(Ordering::Relaxed), external_fov.unwrap_or(90));
+            assert!(view.retired_fov.is_empty());
+            assert_eq!(VIEW_TEST_NEW_FOV.load(Ordering::Relaxed), 135);
+            assert_eq!(VIEW_TEST_HUD_PAWN.load(Ordering::Relaxed), ALL_HUD_BIT);
+            view.restore().unwrap();
+            assert_eq!(VIEW_TEST_NEW_FOV.load(Ordering::Relaxed), 110);
+            assert_eq!(VIEW_TEST_HUD_PAWN.load(Ordering::Relaxed), 0);
+        }
+
+        for restore_on_takeover in [false, true] {
+            VIEW_TEST_OLD_FOV.store(90, Ordering::Relaxed);
+            let mut view = ViewEffects::capture(bot, bot_identity, round, fov_hidden).unwrap();
+            view.apply(bot, round, fov_hidden).unwrap();
+            VIEW_TEST_OLD_CONTROLLER_LOOKUP_FAILS.store(true, Ordering::Relaxed);
+            assert!(view.takeover(human, adopted_identity, round, None).is_err());
+            VIEW_TEST_OLD_CONTROLLER_LOOKUP_FAILS.store(!restore_on_takeover, Ordering::Relaxed);
+            let result = view.takeover(bot, bot_identity, round, None);
+            VIEW_TEST_OLD_CONTROLLER_LOOKUP_FAILS.store(false, Ordering::Relaxed);
+            assert_eq!(result.is_ok(), restore_on_takeover);
+            assert_eq!(VIEW_TEST_OLD_FOV.load(Ordering::Relaxed), if restore_on_takeover { 90 } else { 135 });
+
+            // No view tick before the overlay: reconfigure must settle A's old
+            // receipt itself and capture 90 rather than the old installed 135.
+            view.reconfigure(bot, round, visual(Some(120), true, false)).unwrap();
+            assert_eq!(VIEW_TEST_OLD_FOV.load(Ordering::Relaxed), 120);
+            view.restore().unwrap();
+            assert_eq!(VIEW_TEST_OLD_FOV.load(Ordering::Relaxed), 90);
+        }
 
         VIEW_TEST_OVERSIZED_FOV.store(i64::MAX, Ordering::Relaxed);
         assert_eq!(

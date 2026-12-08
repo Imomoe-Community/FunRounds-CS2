@@ -40,7 +40,7 @@ fn spawn_health_baseline_uses_the_single_combat_sample_before_loadout() {
         );
         runtime.rng = StdRng::seed_from_u64(987);
         let mut expected_rng = StdRng::seed_from_u64(987);
-        let expected = funrounds_core::CombatLife::new(runtime.controller.current_mode().unwrap(), 0.0, &mut expected_rng).attributes();
+        let expected = super::test_combat_life(runtime.controller.current_mode().unwrap(), 0.0, &mut expected_rng).attributes();
         runtime.spawn(2, 2, true);
         let (task, life) = &runtime.combat.lives[&2];
         let task = *task;
@@ -130,6 +130,7 @@ fn eating_damage_replay_reaches_health_without_enabling_ordinary_self_damage() {
             controller_handle: 102,
             pawn_handle: 200,
         };
+        capture_test_life(&mut runtime, 2);
         let task = runtime.combat_task(player).unwrap();
         for _ in 0..2 {
             runtime.chickens.record_chicken_harm(task.player, &runtime.players);
@@ -170,7 +171,7 @@ fn eating_damage_replay_reaches_health_without_enabling_ordinary_self_damage() {
             ));
         }
         // A regular eating penalty retains protection; forced Death does not.
-        let mut life = funrounds_core::CombatLife::new(&mode, 0.0, &mut rand::rngs::StdRng::seed_from_u64(1));
+        let mut life = super::test_combat_life(&mode, 0.0, &mut rand::rngs::StdRng::seed_from_u64(1));
         life.protect(0.0);
         crate::RUNTIME
             .lock()
@@ -450,6 +451,40 @@ fn shield_recharge_updates_both_players_without_changing_the_round() {
 }
 
 #[test]
+fn fall_damage_uses_the_victims_resolved_multiplier() {
+    let _lock = crate::NATIVE_IMPORT_TEST.lock().unwrap();
+    let (mut runtime, _imports) = composed_runtime(
+        r#"{
+          "schema_version": 2,
+          "defaults": {"base":{"modifiers":{"damage_taken_multiplier":0.5}}},
+          "modes":[{"id":"composed","enabled":true,"name":"Fall","description":"Fall fixture",
+            "base":{"modifiers":{"fall_damage_scale": 0.25, "fixed_outgoing_damage": 99.0}}}]
+        }"#,
+    );
+    add_composed_second(&mut runtime);
+    let players = crate::game::DamagePlayers {
+        victim: LivePlayer::resolve(2),
+        attacker: LivePlayer::resolve(5),
+    };
+    let mut hit = crate::damage::Damage {
+        victim: 200,
+        attacker: 500,
+        inflictor: 500,
+        weapon: -1,
+        weapon_kind: 1,
+        hit_group: 1,
+        traced_head: false,
+        amount: 40.0,
+        damage_type: crate::damage::DMG_FALL,
+        weapon_class: None,
+        skip_plugin_rules: false,
+    };
+    assert_eq!(runtime.personal_damage_rules(&hit, &players), (None, 0.125));
+    hit.damage_type = crate::damage::DMG_BULLET;
+    assert_eq!(runtime.personal_damage_rules(&hit, &players), (Some(99.0), 0.5));
+}
+
+#[test]
 fn full_native_shield_absorbs_breaking_hit_and_the_next_hit_reaches_health() {
     use std::sync::atomic::{AtomicI32, Ordering::Relaxed};
     static ARMOR: AtomicI32 = AtomicI32::new(1000);
@@ -490,21 +525,21 @@ fn full_native_shield_absorbs_breaking_hit_and_the_next_hit_reaches_health() {
         skip_plugin_rules: false,
     };
     let round = runtime.controller.generation();
-    assert!(runtime.combat_damage(&hit, &players, 1.0, false, false));
+    assert!(runtime.combat_damage(&hit, &players, &mut 1.0, false, false));
     assert_eq!(ARMOR.load(Relaxed), 900);
     assert_eq!(TAKEOVER_HEALTH.load(Relaxed), 100);
     assert_eq!(runtime.combat.lives[&2].1.shield(), Some(900));
 
     hit.amount = 1500.0;
     assert!(
-        runtime.combat_damage(&hit, &players, 1.0, false, false),
+        runtime.combat_damage(&hit, &players, &mut 1.0, false, false),
         "the breaking hit is fully absorbed"
     );
     assert_eq!(runtime.combat.lives[&2].1.shield(), Some(0));
     assert_eq!(ARMOR.load(Relaxed), 0);
     hit.amount = 25.0;
     assert!(
-        !runtime.combat_damage(&hit, &players, 1.0, false, false),
+        !runtime.combat_damage(&hit, &players, &mut 1.0, false, false),
         "an unshielded hit is not blocked"
     );
     assert_eq!(ARMOR.load(Relaxed), 0);
@@ -533,4 +568,87 @@ fn disabled_shield_does_not_read_any_player_health_during_refresh() {
     }
     assert_eq!(READS.load(Relaxed), 0);
     assert_eq!(runtime.combat.lives.len(), 2);
+}
+
+#[test]
+fn fall_damage_scale_owns_convar_canonicalizes_configured_players_and_preserves_host_baseline_for_unconfigured_players() {
+    use plugify::Str;
+    use std::sync::Mutex;
+    static FALL_CVAR: Mutex<f32> = Mutex::new(0.0);
+    unsafe extern "C" fn find(name: &Str) -> u64 {
+        if name.as_str() == "sv_falldamage_scale" { 1 } else { u64::MAX }
+    }
+    unsafe extern "C" fn get(handle: u64) -> Str {
+        assert_eq!(handle, 1);
+        Str::from_str(&FALL_CVAR.lock().unwrap().to_string())
+    }
+    unsafe extern "C" fn set(handle: u64, value: &Str, _: bool, _: bool) {
+        assert_eq!(handle, 1);
+        *FALL_CVAR.lock().unwrap() = value.as_str().parse().unwrap();
+    }
+    unsafe extern "C" fn mixed_team(slot: i32) -> crate::s2sdk::CSTeam {
+        if slot == 5 { crate::s2sdk::CSTeam::CT } else { crate::s2sdk::CSTeam::T }
+    }
+
+    let _lock = crate::NATIVE_IMPORT_TEST.lock().unwrap();
+    for host_baseline in [0.0f32, 0.5f32] {
+        *FALL_CVAR.lock().unwrap() = host_baseline;
+        let (mut runtime, _imports) = composed_runtime(
+            r#"{
+              "schema_version": 2,
+              "modes": [{
+                "id": "composed",
+                "enabled": true,
+                "name": "Fall",
+                "description": "Mixed fall scale fixture",
+                "teams": {
+                  "t": { "modifiers": { "fall_damage_scale": { "mul": 100.0 } } }
+                }
+              }]
+            }"#,
+        );
+        let _cvars = unsafe {
+            mock_imports! {
+                s2sdk::__s2sdk_GetClientTeam = mixed_team;
+                s2sdk::__s2sdk_FindConVar = find;
+                s2sdk::__s2sdk_GetConVarValue = get;
+                s2sdk::__s2sdk_SetConVarValue = set;
+            }
+        };
+        add_composed_second(&mut runtime);
+        let mode = runtime.controller.current_mode().cloned().unwrap();
+        let demands = runtime.round_parameter_demands();
+        assert!(demands.fall_damage_scale);
+        runtime.parameters.apply(&mode, demands).unwrap();
+        assert_eq!(*FALL_CVAR.lock().unwrap(), 1.0);
+
+        let fall_t = crate::damage::Damage {
+            victim: 200,
+            attacker: 0,
+            inflictor: 0,
+            weapon: -1,
+            weapon_kind: 0,
+            hit_group: 0,
+            traced_head: false,
+            amount: 20.0,
+            damage_type: crate::damage::DMG_FALL,
+            weapon_class: None,
+            skip_plugin_rules: false,
+        };
+        let t_players = crate::game::DamagePlayers {
+            victim: LivePlayer::resolve(2),
+            attacker: None,
+        };
+        assert_eq!(runtime.personal_damage_rules(&fall_t, &t_players), (None, 100.0));
+
+        let fall_ct = crate::damage::Damage { victim: 500, ..fall_t };
+        let ct_players = crate::game::DamagePlayers {
+            victim: LivePlayer::resolve(5),
+            attacker: None,
+        };
+        assert_eq!(runtime.personal_damage_rules(&fall_ct, &ct_players), (None, host_baseline));
+
+        runtime.parameters.restore().unwrap();
+        assert_eq!(*FALL_CVAR.lock().unwrap(), host_baseline);
+    }
 }

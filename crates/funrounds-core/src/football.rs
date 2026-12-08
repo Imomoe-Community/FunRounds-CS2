@@ -84,6 +84,7 @@ impl FootballField {
     }
 
     /// The first goal crossed determines the winning playing team (2 = T, 3 = CT).
+    #[cfg(test)]
     pub fn goal_winner(&self, start: [f32; 3], end: [f32; 3]) -> Option<i32> {
         self.goals().winner(start, end)
     }
@@ -177,23 +178,21 @@ impl FootballSettings {
     }
 }
 
+#[cfg(feature = "legacy-v1-migrate")]
 #[derive(Clone, Debug, Default, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct FootballInput {
-    #[serde(default, deserialize_with = "crate::config::present")]
-    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
+    #[serde(default, deserialize_with = "crate::jsonc::present")]
     reset_drop_height: Option<f32>,
-    #[serde(default, deserialize_with = "crate::config::present")]
-    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
+    #[serde(default, deserialize_with = "crate::jsonc::present")]
     goal_grace_seconds: Option<f64>,
-    #[serde(default, deserialize_with = "crate::config::present")]
-    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
+    #[serde(default, deserialize_with = "crate::jsonc::present")]
     maps: Option<BTreeMap<String, FootballField>>,
-    #[serde(default, deserialize_with = "crate::config::present")]
+    #[serde(default, deserialize_with = "crate::jsonc::present")]
     auto: Option<Option<FootballSite>>,
 }
 
+#[cfg(feature = "legacy-v1-migrate")]
 impl FootballInput {
     pub(crate) fn resolve(self, base: Option<FootballSettings>) -> Result<FootballSettings, String> {
         let settings = FootballSettings {

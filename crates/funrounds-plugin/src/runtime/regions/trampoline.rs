@@ -3,7 +3,9 @@
 
 use super::super::map_geometry::{Bounds, GROUND_MASK, enabled_spawns, handles, trigger_bounds};
 use crate::s2sdk;
-use funrounds_core::regions::{Position, TRAMPOLINE_HALF_HEIGHT, TRAMPOLINE_RADIUS, TrampolineRegion};
+use funrounds_core::regions::{Position, TrampolineRegion};
+#[cfg(test)]
+use funrounds_core::regions::{TRAMPOLINE_HALF_HEIGHT, TRAMPOLINE_RADIUS};
 use plugify::Vec3;
 
 const SPAWN_MARGIN: f32 = 24.0;
@@ -78,18 +80,31 @@ fn spawn_candidates(spawns: &[(i32, [f32; 3])]) -> impl Iterator<Item = Candidat
     })
 }
 
+#[cfg(test)]
 fn select(
     candidates: impl IntoIterator<Item = Candidate>,
     spawns: &[(i32, [f32; 3])],
+    ground: impl FnMut(f32, f32, f32, f32, i32) -> Option<Vec3>,
+    clear: impl FnMut(Vec3, i32) -> bool,
+) -> Option<Pad> {
+    select_with(candidates, spawns, TRAMPOLINE_RADIUS, TRAMPOLINE_HALF_HEIGHT, ground, clear)
+}
+
+fn select_with(
+    candidates: impl IntoIterator<Item = Candidate>,
+    spawns: &[(i32, [f32; 3])],
+    radius: f32,
+    half_height: f32,
     mut ground: impl FnMut(f32, f32, f32, f32, i32) -> Option<Vec3>,
     mut clear: impl FnMut(Vec3, i32) -> bool,
 ) -> Option<Pad> {
     candidates.into_iter().find_map(|candidate| {
         let anchor = candidate.anchor;
         let center = ground(candidate.x, candidate.y, candidate.min_z, candidate.max_z, anchor)?;
-        if spawns.iter().any(|&(_, [x, y, z])| {
-            (center.z - z).abs() <= TRAMPOLINE_HALF_HEIGHT + 16.0 && (center.x - x).hypot(center.y - y) <= TRAMPOLINE_RADIUS + SPAWN_MARGIN
-        }) {
+        if spawns
+            .iter()
+            .any(|&(_, [x, y, z])| (center.z - z).abs() <= half_height + 16.0 && (center.x - x).hypot(center.y - y) <= radius + SPAWN_MARGIN)
+        {
             return None;
         }
         if !clear(center, anchor)
@@ -119,7 +134,7 @@ fn select(
     })
 }
 
-pub(super) fn discover() -> Option<Pad> {
+pub(super) fn discover(radius: f32, half_height: f32) -> Option<Pad> {
     let spawns: Vec<_> = ["info_player_terrorist", "info_player_counterterrorist"]
         .into_iter()
         .flat_map(enabled_spawns)
@@ -131,7 +146,14 @@ pub(super) fn discover() -> Option<Pad> {
             .filter_map(|handle| Some((trigger_bounds(handle)?, handle)))
             .flat_map(move |(bounds, handle)| edge_candidates(bounds, class, handle))
     });
-    select(edges.chain(spawn_candidates(&spawns)), &spawns, landing_floor, placement_clear)
+    select_with(
+        edges.chain(spawn_candidates(&spawns)),
+        &spawns,
+        radius,
+        half_height,
+        landing_floor,
+        placement_clear,
+    )
 }
 
 fn landing_floor(x: f32, y: f32, min_z: f32, max_z: f32, anchor: i32) -> Option<Vec3> {

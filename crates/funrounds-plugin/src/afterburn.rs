@@ -20,14 +20,7 @@ pub(crate) fn attached_effect(player: LivePlayer) -> Option<i32> {
     if LivePlayer::resolve(player.slot) != Some(player) {
         return None;
     }
-    let handle = player.pawn_handle;
-    if !s2sdk::IsValidEntHandle(handle) {
-        return None;
-    }
-    let pawn = s2sdk::EntHandleToEntPointer(handle);
-    if pawn == 0 || s2sdk::EntPointerToEntHandle(pawn) != handle {
-        return None;
-    }
+    let pawn = crate::game::live_entity_pointer(player.pawn_handle)?;
     let effect = attached_effect_handle(pawn);
     (effect != -1 && s2sdk::IsValidEntHandle(effect)).then_some(effect)
 }
@@ -36,8 +29,7 @@ pub(crate) fn flame_attached_to(player: LivePlayer, flame: i32) -> bool {
     if attached_effect(player) != Some(flame) || !s2sdk::IsValidEntHandle(flame) || s2sdk::GetEntityClassname(flame).as_str() != "entityflame" {
         return false;
     }
-    let flame_pointer = s2sdk::EntHandleToEntPointer(flame);
-    flame_pointer != 0 && s2sdk::EntPointerToEntHandle(flame_pointer) == flame && flame_owner_handle(flame_pointer) == player.pawn_handle
+    crate::game::live_entity_pointer(flame).is_some_and(|flame_pointer| flame_owner_handle(flame_pointer) == player.pawn_handle)
 }
 
 pub(crate) fn remove_flame(handle: i32) {
@@ -324,7 +316,8 @@ impl Afterburns {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use funrounds_core::{Capabilities, PlayerTracker, RoundController};
+    use funrounds_core::v2::RoundController;
+    use funrounds_core::{Capabilities, PlayerTracker};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     static SCHEMA_READS: AtomicUsize = AtomicUsize::new(0);

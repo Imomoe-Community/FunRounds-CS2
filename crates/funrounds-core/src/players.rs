@@ -11,12 +11,23 @@ pub struct PlayerIdentity {
     life: u64,
     last_spawn: Option<u64>,
     pending_pawn: bool,
+    team_rebound: bool,
     pub pawn_handle: u32,
 }
 
 impl PlayerIdentity {
     pub fn connection_generation(self) -> u64 {
         self.connection
+    }
+
+    /// Does this bound pawn belong to the first spawn after the captured death?
+    pub fn is_spawn_after(self, dead: Self) -> bool {
+        self.same_connection(dead)
+            && dead.pawn_handle == u32::MAX
+            && !dead.pending_pawn
+            && self.pawn_handle != u32::MAX
+            && dead.life.checked_add(1) == Some(self.life)
+            && self.last_spawn.is_some()
     }
 
     pub fn same_connection(self, other: Self) -> bool {
@@ -74,6 +85,7 @@ impl PlayerTracker {
                 life: 0,
                 last_spawn: None,
                 pending_pawn: false,
+                team_rebound: false,
                 pawn_handle: u32::MAX,
             },
         );
@@ -84,9 +96,10 @@ impl PlayerTracker {
     pub fn spawn(&mut self, slot: i32, spawn_key: u64, pawn_handle: u32) -> Option<PlayerIdentity> {
         let player = self.players.get_mut(&slot)?;
         let life_is_active = player.pending_pawn || player.pawn_handle != u32::MAX;
+        let replacement = player.team_rebound && pawn_handle != u32::MAX && pawn_handle != player.pawn_handle;
         if player
             .last_spawn
-            .is_some_and(|previous| spawn_key < previous || (spawn_key == previous && life_is_active))
+            .is_some_and(|previous| spawn_key < previous || (spawn_key == previous && life_is_active && !replacement))
         {
             return None;
         }
@@ -94,6 +107,7 @@ impl PlayerTracker {
         player.last_spawn = Some(spawn_key);
         player.pawn_handle = pawn_handle;
         player.pending_pawn = pawn_handle == u32::MAX;
+        player.team_rebound = false;
         (pawn_handle != u32::MAX).then_some(*player)
     }
 
@@ -129,6 +143,7 @@ impl PlayerTracker {
             life: current.life.checked_add(1).expect("life generation exhausted"),
             pawn_handle,
             pending_pawn: false,
+            team_rebound: false,
             ..current
         })
     }
@@ -157,6 +172,16 @@ impl PlayerTracker {
         player.pawn_handle = u32::MAX;
         player.pending_pawn = false;
         true
+    }
+
+    /// A live team switch retires the old life without manufacturing a spawn.
+    pub fn change_team(&mut self, slot: i32, retains_live_pawn: bool) {
+        if !retains_live_pawn {
+            self.death(slot);
+        } else if let Some(player) = self.players.get_mut(&slot) {
+            player.life = player.life.checked_add(1).expect("life generation exhausted");
+            player.team_rebound = true;
+        }
     }
 
     pub fn disconnect(&mut self, slot: i32) -> bool {
@@ -247,7 +272,7 @@ impl PlayerTracker {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "legacy-v1-migrate"))]
 mod tests {
     use super::*;
 
@@ -269,7 +294,10 @@ mod tests {
         assert!(!counter.record(victims[0], 1));
         assert!(!counter.record(victims[2], 0));
     }
-    use crate::{Capabilities, Config, RoundController};
+    use crate::{
+        Capabilities,
+        v2::{Config, RoundController},
+    };
     use rand::{SeedableRng, rngs::StdRng};
 
     #[test]
@@ -479,6 +507,34 @@ mod tests {
         assert!(players.bind_spawn(warmup, 0x4001).is_none());
         assert!(players.spawn(0, 10, 0x4001).is_none());
         assert_eq!(players.identity(0), Some(live));
+    }
+
+    #[test]
+    fn a_live_team_switch_only_accepts_a_distinct_same_tick_spawn() {
+        let mut players = PlayerTracker::default();
+        players.connect(0);
+        let first = players.spawn(0, 10, 0x4001).unwrap();
+        players.change_team(0, true);
+        let switched = players.identity(0).unwrap();
+        assert_ne!(switched, first);
+        assert_eq!(switched.pawn_handle, first.pawn_handle);
+        assert!(players.spawn(0, 10, first.pawn_handle).is_none());
+        assert!(players.spawn(0, 10, u32::MAX).is_none());
+        assert!(players.spawn(0, 9, 0x8001).is_none());
+        let replacement = players.spawn(0, 10, 0x8001).unwrap();
+        assert_eq!(replacement.pawn_handle, 0x8001);
+        assert_ne!(replacement, switched);
+        assert!(players.spawn(0, 10, 0x8001).is_none());
+        assert!(players.spawn(0, 10, 0x4001).is_none());
+
+        players.change_team(0, true);
+        let rebound = players.identity(0).unwrap();
+        players.death(0);
+        let round = RoundController::new(None, Capabilities::default()).unwrap().generation();
+        assert_eq!(
+            players.damage_source_task(0, round, rebound.pawn_handle),
+            Some(PlayerTask { round, player: rebound })
+        );
     }
 
     #[test]

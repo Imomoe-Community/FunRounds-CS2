@@ -2,9 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 use super::*;
-use funrounds_core::regions::{
-    MEDICAL_SMOKE_HEAL, MEDICAL_SMOKE_INTERVAL_SECONDS, MEDICAL_SMOKE_RADIUS, Position, TrampolineLatch, TrampolineRegion, medical_smoke_team,
-};
+use funrounds_core::regions::{Position, TrampolineLatch, TrampolineRegion, medical_smoke_team};
 use plugify::{Str, Vec3};
 use std::collections::{HashMap, HashSet};
 
@@ -23,6 +21,14 @@ struct SmokeThrow {
     tick: i32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct SmokeHealing {
+    radius: f32,
+    interval_seconds: f64,
+    heal: funrounds_core::HealingAmount,
+    heal_enemies: bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct SmokeProjectile {
     handle: i32,
@@ -31,9 +37,10 @@ struct SmokeProjectile {
     round: RoundGeneration,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct SmokeReceipt {
     team: i32,
+    player: PlayerIdentity,
     round: RoundGeneration,
 }
 
@@ -60,8 +67,11 @@ struct SmokeCloud {
     handle: i32,
     entity_index: i32,
     team: i32,
+    player: PlayerIdentity,
+    healing: SmokeHealing,
     origin: Position,
     round: RoundGeneration,
+    next_pulse: f64,
 }
 
 #[derive(Default)]
@@ -70,6 +80,7 @@ pub(super) struct State {
     pending_throws: Vec<SmokeThrow>,
     smoke_projectiles: Vec<SmokeProjectile>,
     smoke_receipts: HashMap<i32, SmokeReceipt>,
+    smoke_healing: HashMap<i32, (PlayerIdentity, SmokeHealing)>,
     pending_detonations: HashMap<i32, SmokeDetonation>,
     observed_smokes: HashSet<i32>,
     smokes: HashMap<i32, SmokeCloud>,
@@ -88,6 +99,7 @@ impl State {
         self.pending_throws.clear();
         self.smoke_projectiles.clear();
         self.smoke_receipts.clear();
+        self.smoke_healing.clear();
         self.pending_detonations.clear();
         self.smokes.clear();
         self.next_smoke_pulse = None;
@@ -99,6 +111,7 @@ impl State {
         self.pending_throws.clear();
         self.smoke_projectiles.clear();
         self.smoke_receipts.clear();
+        self.smoke_healing.clear();
         self.pending_detonations.clear();
         self.observed_smokes.clear();
         self.smokes.clear();
@@ -152,11 +165,21 @@ impl State {
             let detonation = self.pending_detonations.remove(&projectile.handle);
             if let Some(team) = throw.team {
                 if let Some(detonation) = detonation {
-                    if detonation.can_wait_for_receipt(tick, round) {
-                        self.open_smoke_cloud(detonation, team);
+                    if detonation.can_wait_for_receipt(tick, round)
+                        && let Some((owner, healing)) = self.smoke_healing.get(&throw.player.slot).copied()
+                        && owner == throw.player
+                    {
+                        self.open_smoke_cloud(detonation, team, throw.player, healing);
                     }
                 } else {
-                    self.smoke_receipts.insert(projectile.handle, SmokeReceipt { team, round: throw.round });
+                    self.smoke_receipts.insert(
+                        projectile.handle,
+                        SmokeReceipt {
+                            team,
+                            player: throw.player,
+                            round: throw.round,
+                        },
+                    );
                 }
             }
             resolved_throws.insert(throw_index);
@@ -194,8 +217,11 @@ impl State {
         if self.smokes.contains_key(&handle) {
             return false;
         }
-        if let Some(team) = self.take_smoke_receipt(handle, detonation.round) {
-            self.open_smoke_cloud(detonation, team);
+        if let Some(receipt) = self.take_smoke_receipt_context(handle, detonation.round)
+            && let Some((owner, healing)) = self.smoke_healing.get(&receipt.player.slot).copied()
+            && owner == receipt.player
+        {
+            self.open_smoke_cloud(detonation, receipt.team, receipt.player, healing);
             return true;
         }
         // Keep the first native event, not a borrowed event pointer. Only a
@@ -204,23 +230,31 @@ impl State {
         false
     }
 
-    fn open_smoke_cloud(&mut self, detonation: SmokeDetonation, team: i32) {
+    fn open_smoke_cloud(&mut self, detonation: SmokeDetonation, team: i32, player: PlayerIdentity, healing: SmokeHealing) {
         self.smokes.insert(
             detonation.handle,
             SmokeCloud {
                 handle: detonation.handle,
                 entity_index: detonation.entity_index,
                 team,
+                player,
+                healing,
                 origin: detonation.origin,
                 round: detonation.round,
+                next_pulse: detonation.time + healing.interval_seconds,
             },
         );
-        self.next_smoke_pulse.get_or_insert(detonation.time + MEDICAL_SMOKE_INTERVAL_SECONDS);
+        self.next_smoke_pulse = self.smokes.values().map(|smoke| smoke.next_pulse).min_by(f64::total_cmp);
     }
 
+    #[cfg(test)]
     fn take_smoke_receipt(&mut self, handle: i32, round: RoundGeneration) -> Option<i32> {
+        self.take_smoke_receipt_context(handle, round).map(|receipt| receipt.team)
+    }
+
+    fn take_smoke_receipt_context(&mut self, handle: i32, round: RoundGeneration) -> Option<SmokeReceipt> {
         let receipt = self.smoke_receipts.remove(&handle)?;
-        (receipt.round == round).then_some(receipt.team)
+        (receipt.round == round).then_some(receipt)
     }
 
     fn forget_player_latch(&mut self, slot: i32) {
@@ -276,7 +310,7 @@ impl Runtime {
             && self.effects_ready
             && active_combat_phase(self.controller.phase())
             && self.faults.capabilities().medical_smoke
-            && self.controller.current_mode().is_some_and(funrounds_core::Mode::uses_medical_smoke)
+            && self.demands("medical_smoke")
     }
 
     fn trampoline_enabled(&self) -> bool {
@@ -284,7 +318,7 @@ impl Runtime {
             && self.effects_ready
             && active_combat_phase(self.controller.phase())
             && self.faults.capabilities().trampoline
-            && self.controller.current_mode().is_some_and(|mode| mode.trampoline)
+            && self.controller.current_mode().is_some_and(|mode| mode.world.trampoline.is_some())
     }
 
     fn active_trampoline_region(&mut self) -> Option<TrampolineRegion> {
@@ -296,7 +330,8 @@ impl Runtime {
             if map.as_str().is_empty() {
                 return None;
             }
-            let layout = trampoline::discover();
+            let trampoline_settings = self.controller.current_mode().and_then(|mode| mode.world.trampoline)?;
+            let layout = trampoline::discover(trampoline_settings.radius, trampoline_settings.half_height);
             match &layout {
                 Some(pad) => crate::logging::emit!(
                     Debug,
@@ -389,9 +424,15 @@ impl Runtime {
             return;
         };
         let Some(task) = self.combat_task(player) else { return };
+        let healing = self.life_state(slot).and_then(|state| state.mechanisms.medical_smoke);
         // Consume native throws even when they cannot heal, so their older
         // projectiles are not rediscovered after the friendly-fire policy changes.
-        let team = medical_smoke_team(s2sdk::GetClientTeam(slot) as i32, !friendly);
+        let raw_team = s2sdk::GetClientTeam(slot) as i32;
+        let team = if healing.is_some_and(|settings| settings.heal_enemies) {
+            matches!(raw_team, 2 | 3).then_some(raw_team)
+        } else {
+            medical_smoke_team(raw_team, !friendly)
+        };
         let tick = s2sdk::GetGameTickCount();
         if tick < 0 {
             return;
@@ -402,6 +443,22 @@ impl Runtime {
             round: task.round,
             tick,
         });
+        if let Some(settings) = healing {
+            self.regions.smoke_healing.insert(
+                task.player.slot,
+                (
+                    task.player,
+                    SmokeHealing {
+                        radius: settings.radius,
+                        interval_seconds: settings.interval_seconds,
+                        heal: settings.heal,
+                        heal_enemies: settings.heal_enemies,
+                    },
+                ),
+            );
+        } else {
+            self.regions.smoke_healing.remove(&task.player.slot);
+        }
         self.scan_smoke_projectiles(tick);
     }
 
@@ -515,11 +572,20 @@ impl Runtime {
                 self.regions.next_smoke_pulse = None;
                 self.handle_fault(Fault::mechanism(Mechanism::MedicalSmoke, "game time is not finite during smoke healing"));
             } else {
-                let due = *self.regions.next_smoke_pulse.get_or_insert(now + MEDICAL_SMOKE_INTERVAL_SECONDS);
-                if now >= due {
-                    self.regions.next_smoke_pulse = Some(now + MEDICAL_SMOKE_INTERVAL_SECONDS);
-                    self.heal_smoke_recipients();
+                let due = self
+                    .regions
+                    .smokes
+                    .values()
+                    .filter(|smoke| now >= smoke.next_pulse)
+                    .copied()
+                    .collect::<Vec<_>>();
+                for smoke in due {
+                    if let Some(current) = self.regions.smokes.get_mut(&smoke.handle) {
+                        current.next_pulse = now + smoke.healing.interval_seconds;
+                    }
+                    self.heal_smoke_recipients(smoke);
                 }
+                self.regions.next_smoke_pulse = self.regions.smokes.values().map(|smoke| smoke.next_pulse).min_by(f64::total_cmp);
             }
         }
 
@@ -530,30 +596,28 @@ impl Runtime {
         }
     }
 
-    fn heal_smoke_recipients(&mut self) {
-        let Some(healing_cap) = self.controller.current_mode().map(|mode| mode.healing_cap_base_multiple) else {
+    fn heal_smoke_recipients(&mut self, smoke: SmokeCloud) {
+        if !self.players.validates_connection(smoke.player) {
             return;
-        };
-        match shooting::teammates_are_friendly() {
-            Ok(true) => {}
-            Ok(false) => return,
-            Err(error) => {
-                self.handle_fault(Fault::mechanism(Mechanism::MedicalSmoke, error));
-                return;
+        }
+        if !smoke.healing.heal_enemies {
+            match shooting::teammates_are_friendly() {
+                Ok(true) => {}
+                Ok(false) => return,
+                Err(error) => {
+                    self.handle_fault(Fault::mechanism(Mechanism::MedicalSmoke, error));
+                    return;
+                }
             }
         }
-        let smokes = self.regions.smokes.values().copied().collect::<Vec<_>>();
         for slot in 0..s2sdk::GetMaxClients() {
             let Some(player) = LivePlayer::resolve(slot) else { continue };
             let team = s2sdk::GetClientTeam(slot) as i32;
             let position = position(s2sdk::GetClientAbsOrigin(slot));
-            if !position.is_finite() {
+            if !position.is_finite() || (!smoke.healing.heal_enemies && smoke.team != team) {
                 continue;
             }
-            if !smokes
-                .iter()
-                .any(|smoke| smoke.team == team && position.within_sphere(smoke.origin, MEDICAL_SMOKE_RADIUS))
-            {
+            if !position.within_sphere(smoke.origin, smoke.healing.radius) {
                 continue;
             }
             let Some(task) = self.combat_task(player) else { continue };
@@ -569,11 +633,17 @@ impl Runtime {
             if self.effects.get(&slot).is_none_or(|effect| effect.has_pending_loadout()) {
                 continue;
             }
-            super::composed::heal(player, base, funrounds_core::HealingAmount::Fixed(MEDICAL_SMOKE_HEAL), healing_cap);
+            let Some(cap) = self.life_state(slot).map(|state| state.modifiers.healing_cap_base_multiple) else {
+                continue;
+            };
+            super::composed::heal(player, base, smoke.healing.heal, cap);
         }
     }
 
     fn update_trampoline_players(&mut self, region: TrampolineRegion) {
+        let Some(settings) = self.controller.current_mode().and_then(|mode| mode.world.trampoline) else {
+            return;
+        };
         for slot in 0..s2sdk::GetMaxClients() {
             let Some(player) = LivePlayer::resolve(slot) else {
                 self.regions.trampoline_latches.remove(&slot);
@@ -588,12 +658,14 @@ impl Runtime {
             }
             let position = position(s2sdk::GetClientAbsOrigin(slot));
             let grounded = s2sdk::GetClientFlags(slot) & ON_GROUND != 0;
-            let step = self
-                .regions
-                .trampoline_latches
-                .entry(slot)
-                .or_default()
-                .observe(task.player, position, grounded, region);
+            let step = self.regions.trampoline_latches.entry(slot).or_default().observe_with(
+                task.player,
+                position,
+                grounded,
+                region,
+                settings.radius,
+                settings.half_height,
+            );
             if step.triggered {
                 self.launch_trampoline(player, task.player);
             }
@@ -608,7 +680,7 @@ impl Runtime {
             self.handle_fault(error.context("trampoline movement interruption"));
             return;
         }
-        if LivePlayer::resolve(player.slot) != Some(player) || self.players.identity(player.slot) != Some(identity) || !self.trampoline_enabled() {
+        if self.owned_live_player(identity) != Some(player) || !self.trampoline_enabled() {
             return;
         }
         let before = s2sdk::GetClientAbsVelocity(player.slot);
@@ -626,7 +698,11 @@ impl Runtime {
         let requested = Vec3 {
             x: before.x,
             y: before.y,
-            z: funrounds_core::regions::TRAMPOLINE_LAUNCH_Z,
+            z: self
+                .controller
+                .current_mode()
+                .and_then(|mode| mode.world.trampoline)
+                .map_or(0.0, |settings| settings.launch_velocity_z),
         };
         s2sdk::SetClientAbsVelocity(player.slot, &requested);
         if LivePlayer::resolve(player.slot) != Some(player) || self.players.identity(player.slot) != Some(identity) {
@@ -642,6 +718,7 @@ impl Runtime {
 
     pub(super) fn clear_region_player_life(&mut self, slot: i32) {
         self.regions.forget_player_latch(slot);
+        self.regions.smoke_healing.remove(&slot);
     }
 
     pub(super) fn takeover_trampoline(&mut self, previous_owners: &[i32], identity: PlayerIdentity) {
@@ -665,11 +742,7 @@ fn is_smoke_projectile(handle: i32) -> bool {
 }
 
 fn complete_entity(handle: i32) -> bool {
-    if !s2sdk::IsValidEntHandle(handle) {
-        return false;
-    }
-    let pointer = s2sdk::EntHandleToEntPointer(handle);
-    pointer != 0 && s2sdk::EntPointerToEntHandle(pointer) == handle
+    crate::game::live_entity_pointer(handle).is_some()
 }
 
 fn finite_velocity(velocity: Vec3) -> bool {
@@ -687,6 +760,7 @@ fn position(value: Vec3) -> Position {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use funrounds_core::regions::MEDICAL_SMOKE_INTERVAL_SECONDS;
     use std::sync::atomic::{AtomicBool, AtomicI32, Ordering::Relaxed};
 
     #[test]
@@ -741,8 +815,16 @@ mod tests {
                 handle: 123,
                 entity_index: 123,
                 team: 2,
+                player: runtime.players.identity(2).unwrap(),
+                healing: SmokeHealing {
+                    radius: 160.0,
+                    interval_seconds: MEDICAL_SMOKE_INTERVAL_SECONDS,
+                    heal: funrounds_core::HealingAmount::Fixed(5),
+                    heal_enemies: false,
+                },
                 origin: position(s2sdk::GetClientAbsOrigin(2)),
                 round,
+                next_pulse: 1.0,
             },
         );
         runtime.update_regions(1.0);
@@ -755,8 +837,16 @@ mod tests {
         assert!(runtime.faults.capabilities().medical_smoke);
         assert_eq!(runtime.faults.operation_warning_count(), 0);
 
-        BAD_RULE.store(true, Relaxed);
+        PLAYER.store(90, Relaxed);
+        PEER.store(90, Relaxed);
+        crate::runtime::tests::TAKEOVER_PAWN_CONTROLLER.store(107, Relaxed);
+        assert_eq!(LivePlayer::resolve(2).unwrap().pawn_handle, 200);
         runtime.update_regions(1.0 + MEDICAL_SMOKE_INTERVAL_SECONDS);
+        assert_eq!((s2sdk::GetClientHealth(2), s2sdk::GetClientHealth(5)), (90, 95));
+        crate::runtime::tests::TAKEOVER_PAWN_CONTROLLER.store(102, Relaxed);
+
+        BAD_RULE.store(true, Relaxed);
+        runtime.update_regions(1.0 + 2.0 * MEDICAL_SMOKE_INTERVAL_SECONDS);
         assert!(!runtime.faults.capabilities().medical_smoke);
         assert!(runtime.regions.smokes.is_empty());
         unsafe {
@@ -765,7 +855,7 @@ mod tests {
     }
 
     fn round() -> RoundGeneration {
-        funrounds_core::RoundController::new(None, funrounds_core::Capabilities::default())
+        funrounds_core::v2::RoundController::new(None, funrounds_core::v2::Capabilities::default())
             .unwrap()
             .generation()
     }
@@ -782,6 +872,18 @@ mod tests {
         let mut state = State::default();
         let player = identity(3, 1, 201);
         state.begin_smoke_activation([]);
+        state.smoke_healing.insert(
+            player.slot,
+            (
+                player,
+                SmokeHealing {
+                    radius: 160.0,
+                    interval_seconds: MEDICAL_SMOKE_INTERVAL_SECONDS,
+                    heal: funrounds_core::HealingAmount::Fixed(5),
+                    heal_enemies: false,
+                },
+            ),
+        );
         state.observe_smoke_throw(SmokeThrow {
             player,
             team: Some(3),
@@ -838,6 +940,18 @@ mod tests {
         let mut state = State::default();
         state.begin_smoke_activation([]);
         let player = identity(3, 1, 201);
+        state.smoke_healing.insert(
+            player.slot,
+            (
+                player,
+                SmokeHealing {
+                    radius: 160.0,
+                    interval_seconds: MEDICAL_SMOKE_INTERVAL_SECONDS,
+                    heal: funrounds_core::HealingAmount::Fixed(5),
+                    heal_enemies: false,
+                },
+            ),
+        );
         state.observe_smoke_throw(SmokeThrow {
             player,
             team: Some(2),
@@ -936,8 +1050,16 @@ mod tests {
                 handle: 610,
                 entity_index: 10,
                 team: 2,
+                player: identity(3, 1, 201),
+                healing: SmokeHealing {
+                    radius: 160.0,
+                    interval_seconds: MEDICAL_SMOKE_INTERVAL_SECONDS,
+                    heal: funrounds_core::HealingAmount::Fixed(5),
+                    heal_enemies: false,
+                },
                 origin: Position { x: 0.0, y: 0.0, z: 0.0 },
                 round,
+                next_pulse: 1.0 + MEDICAL_SMOKE_INTERVAL_SECONDS,
             },
         );
 

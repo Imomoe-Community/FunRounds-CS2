@@ -11,10 +11,11 @@ use crate::{
     contain_failure,
     effects::weapon_rules::{AttackDeadline, PRIMARY, SECONDARY},
     fault::{Fault, Mechanism},
-    game::LivePlayer,
+    game::{LivePlayer, live_entity_pointer},
     imomoe_native_base as native, s2sdk,
 };
-use funrounds_core::{ChargeGate, Config, Phase, PlayerIdentity, WeaponCharge, WeaponChargeSettings, chargeable_firearm, item_id};
+use funrounds_core::v2::{Config, OptionalOverride, PoolEntry};
+use funrounds_core::{ChargeGate, Phase, PlayerIdentity, WeaponCharge, WeaponChargeSettings, chargeable_firearm, item_id};
 use plugify::{Str, Vec3};
 use std::{
     collections::HashMap,
@@ -48,7 +49,36 @@ static PARTICLE_MANIFEST: Mutex<ParticleManifest> = Mutex::new(ParticleManifest 
 });
 
 pub(crate) fn set_pending_particles(config: Option<&Config>, reload: bool) {
-    let pending = config.map_or_else(Vec::new, Config::custom_weapon_charge_particles);
+    let mut pending = Vec::new();
+    if let Some(config) = config {
+        for mode in config.active_modes() {
+            let inline = mode
+                .grants
+                .iter()
+                .flat_map(|channel| channel.payload.self_pool.iter().chain(&channel.payload.team_aura_pool))
+                .chain(mode.world.boss_battle.iter().flat_map(|boss| &boss.boss_pool))
+                .chain(mode.world.boss_evolution.iter().flat_map(|boss| &boss.boss_pool))
+                .filter_map(|entry| match entry {
+                    PoolEntry::Inline { pack, .. } => Some(pack.as_ref()),
+                    _ => None,
+                });
+            for pack in [&mode.defaults_base, &mode.base]
+                .into_iter()
+                .chain(mode.teams.t.iter())
+                .chain(mode.teams.ct.iter())
+                .chain(inline)
+                .chain(config.presets.values().map(|preset| &preset.pack))
+            {
+                if let OptionalOverride::Value(settings) = &pack.mechanisms.weapon_charge {
+                    for particle in [&settings.charge_particle, &settings.fire_particle].into_iter().flatten() {
+                        if !matches!(particle.as_str(), CHARGE_PARTICLE | FIRE_PARTICLE) && !pending.contains(particle) {
+                            pending.push(particle.clone())
+                        }
+                    }
+                }
+            }
+        }
+    }
     let deferred = {
         let mut manifest = PARTICLE_MANIFEST.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let deferred = if reload {
@@ -196,14 +226,6 @@ impl Shot {
             self.impact = position();
         }
     }
-}
-
-fn weapon_ptr(handle: i32) -> Option<usize> {
-    if !s2sdk::IsValidEntHandle(handle) {
-        return None;
-    }
-    let ptr = s2sdk::EntHandleToEntPointer(handle);
-    (ptr != 0 && s2sdk::EntPointerToEntHandle(ptr) == handle).then_some(ptr)
 }
 
 fn read(ptr: usize, class: &str, field: &str) -> i64 {
@@ -433,9 +455,10 @@ impl Session {
     }
 
     fn fault(&self, error: String) -> Fault {
-        Fault::mechanism(
-            Mechanism::WeaponCharge,
-            format!("slot={} weapon={}: {error}", self.target.player.slot, self.target.weapon),
+        Fault::operation_for_slot(
+            "weapon_charge.burst",
+            self.target.player.slot,
+            format!("weapon={}: {error}", self.target.weapon),
         )
     }
 
@@ -537,7 +560,7 @@ impl State {
             session.clear_feedback(removals);
             // The lease belongs to the complete weapon handle and its written
             // value; dropping the weapon must not carry the sentinel to its new owner.
-            if let Err(error) = session.restore(weapon_ptr(session.target.weapon)) {
+            if let Err(error) = session.restore(live_entity_pointer(session.target.weapon)) {
                 failed = Some(session.fault(error));
                 return true;
             }
@@ -701,24 +724,31 @@ impl Runtime {
         }
     }
 
-    fn charge_settings(&self) -> Option<&WeaponChargeSettings> {
-        (self.classic_enabled()
+    fn charge_enabled(&self) -> bool {
+        self.classic_enabled()
             && self.faults.capabilities().weapon_charge
-            && (self.controller.phase() == Phase::Preparing || super::active_combat_phase(self.controller.phase())))
-        .then(|| self.controller.current_mode()?.weapon_charge.as_ref())
-        .flatten()
+            && self.demands("weapon_charge")
+            && (self.controller.phase() == Phase::Preparing || super::active_combat_phase(self.controller.phase()))
+    }
+
+    fn charge_settings(&self, player: LivePlayer) -> Option<&WeaponChargeSettings> {
+        self.player_state(player)?.mechanisms.weapon_charge.as_ref()
     }
 
     pub(super) fn sync_weapon_charge_hook(&mut self) -> Result<(), Fault> {
-        self.weapon_charge.hook.apply(self.charge_settings().is_some())
+        self.weapon_charge.hook.apply(self.charge_enabled())
     }
 
     pub(super) fn filter_charge_command(&mut self, pawn: i32, raw_buttons: u64) -> u64 {
-        if self.weapon_charge.hook != Hook::Active || self.charge_settings().is_none() || self.weapon_charge.command_fault.is_some() {
+        if self.weapon_charge.hook != Hook::Active || !self.charge_enabled() || self.weapon_charge.command_fault.is_some() {
             return 0;
         }
         match self.charge_command(pawn, raw_buttons) {
             Ok(mask) => mask,
+            Err(fault) if matches!(fault.scope, crate::fault::Scope::Operation(_)) => {
+                self.record_fault(fault);
+                0
+            }
             Err(fault) => {
                 // Recover after RunCommand, outside the provider's detour stack.
                 self.weapon_charge.command_fault = Some(fault);
@@ -744,13 +774,23 @@ impl Runtime {
         };
         if self.weapon_charge.players.get(&slot).is_none_or(|session| session.target != target) {
             self.yield_fire_rate_weapon(target.weapon);
-            self.weapon_charge.yield_fire_gate(slot, target.weapon)?;
+            if let Err(fault) = self.weapon_charge.yield_fire_gate(slot, target.weapon) {
+                if matches!(fault.scope, crate::fault::Scope::Operation(_)) {
+                    self.record_fault(fault);
+                    return Ok(IN_ATTACK);
+                }
+                return Err(fault);
+            }
         }
         let session = self.weapon_charge.players.entry(slot).or_insert_with(|| Session::new(target));
         let tick = s2sdk::GetGameTickCount();
         // Clear queued burst fire and secure the secondary deadline before even
         // the first command on a firearm.
-        session.maintain_secondary(ptr, tick).map_err(|error| session.fault(error))?;
+        if let Err(error) = session.maintain_secondary(ptr, tick) {
+            let fault = session.fault(error);
+            self.record_fault(fault);
+            return Ok(IN_ATTACK);
+        }
         let clip = read(ptr, WEAPON, CLIP);
         let reloading = read(ptr, CS_WEAPON, RELOAD) != 0;
         let mask = session.observe_command(raw_buttons, super::active_combat_phase(self.controller.phase()), clip, reloading);
@@ -774,7 +814,7 @@ impl Runtime {
     }
 
     pub(super) fn hud_charge(&self, player: LivePlayer, task: funrounds_core::PlayerTask, now: f32) -> Option<f64> {
-        let settings = self.controller.current_mode()?.weapon_charge.as_ref()?;
+        let settings = self.charge_settings(player)?;
         let charge = self.weapon_charge.players.get(&player.slot)?;
         if charge.target.gate.task != task || charge.target.weapon != s2sdk::GetClientActiveWeapon(player.slot) {
             return None;
@@ -791,10 +831,11 @@ impl Runtime {
     }
 
     fn player_charge_target(&self, player: LivePlayer) -> Option<(Target, usize)> {
+        self.charge_settings(player)?;
         let slot = player.slot;
         let task = self.combat_task(player)?;
         let weapon = s2sdk::GetClientActiveWeapon(slot);
-        let ptr = weapon_ptr(weapon)?;
+        let ptr = live_entity_pointer(weapon)?;
         if s2sdk::GetEntityOwner(weapon) != player.pawn_handle {
             return None;
         }
@@ -846,11 +887,10 @@ impl Runtime {
     }
 
     pub(super) fn observe_charged_impact(&mut self, slot: i32, event: usize) {
-        if !self.controller.current_mode().is_some_and(|mode| {
-            mode.weapon_charge
-                .as_ref()
-                .is_some_and(|settings| settings.particle_feedback && settings.fire_particle.is_some())
-        }) || unsafe { s2sdk::__s2sdk_GetEventFloat }.is_none()
+        if !LivePlayer::resolve(slot)
+            .and_then(|player| self.charge_settings(player))
+            .is_some_and(|settings| settings.particle_feedback && settings.fire_particle.is_some())
+            || unsafe { s2sdk::__s2sdk_GetEventFloat }.is_none()
         {
             return;
         }
@@ -895,9 +935,9 @@ impl Runtime {
             return Err(fault);
         }
         let phase = self.controller.phase();
-        let Some(settings) = self.charge_settings().cloned().filter(|_| tick >= 0) else {
+        if !self.charge_enabled() || tick < 0 {
             return self.weapon_charge.cleanup();
-        };
+        }
         self.sync_weapon_charge_hook()?;
         let targets: HashMap<_, _> = self
             .controllers
@@ -906,18 +946,43 @@ impl Runtime {
             .filter_map(|slot| self.charge_target(slot).map(|target| (slot, target)))
             .filter(|(_, (target, _))| !self.charge_yields(*target, now))
             .collect();
-        self.weapon_charge.release_matching(|session| {
+        let release = self.weapon_charge.release_matching(|session| {
             targets
                 .get(&session.target.player.slot)
                 .is_none_or(|(target, _)| *target != session.target)
-        })?;
-        let feedback_enabled = settings.particle_feedback && feedback_available();
+        });
+        let release_failed = release.is_err();
+        if let Err(fault) = release {
+            self.record_fault(fault);
+        }
         for (slot, (target, ptr)) in targets {
+            // A failed restore retains the old session. Neither its slot nor its
+            // full weapon handle can be given to a different session yet.
+            if release_failed
+                && self
+                    .weapon_charge
+                    .players
+                    .values()
+                    .any(|session| session.target != target && (session.target.player.slot == slot || session.target.weapon == target.weapon))
+            {
+                continue;
+            }
+            let Some(settings) = self.charge_settings(target.player).cloned() else {
+                continue;
+            };
+            let feedback_enabled = settings.particle_feedback && feedback_available();
             if !self.weapon_charge.players.contains_key(&slot) {
                 self.yield_fire_rate_weapon(target.weapon);
             }
             let session = self.weapon_charge.players.entry(slot).or_insert_with(|| Session::new(target));
-            let feedback = session.update(ptr, now, tick, phase, &settings).map_err(|error| session.fault(error))?;
+            let feedback = match session.update(ptr, now, tick, phase, &settings) {
+                Ok(feedback) => feedback,
+                Err(error) => {
+                    let fault = session.fault(error);
+                    self.record_fault(fault);
+                    continue;
+                }
+            };
             session.update_feedback(
                 feedback_enabled,
                 now,
@@ -993,7 +1058,8 @@ pub(crate) fn execute(action: Action) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use funrounds_core::{PlayerTracker, RoundController};
+    use funrounds_core::PlayerTracker;
+    use funrounds_core::v2::RoundController;
     use rand::{SeedableRng, rngs::StdRng};
     static FIELDS: Mutex<[i64; 4]> = Mutex::new([0; 4]);
     static AMMO: Mutex<(i64, bool)> = Mutex::new((0, false));
@@ -1842,7 +1908,7 @@ mod tests {
             s2sdk::__s2sdk_PrintToServer = Some(record_warning);
             saved
         };
-        let config = funrounds_core::Config::parse(
+        let config = crate::runtime::parse_test_config(
             r#"{
                 "modes": [
                     {
@@ -1889,7 +1955,9 @@ mod tests {
         assert!(particle_available(custom_fire));
 
         let mut candidate = config.clone();
-        let settings = candidate.modes[0].weapon_charge.as_mut().unwrap();
+        let funrounds_core::v2::OptionalOverride::Value(settings) = &mut candidate.modes[0].base.mechanisms.weapon_charge else {
+            panic!("weapon charge fixture");
+        };
         settings.hold_seconds = 1.25;
         settings.fire_particle = Some(new_fire.to_owned());
         let mut rounds = RoundController::new(
@@ -1912,7 +1980,9 @@ mod tests {
         rounds.queue_config(candidate);
         rounds.force_next(funrounds_core::NextMode::Id("tesla".into())).unwrap();
         rounds.start_round(rounds.round_key(2), false, &mut rng);
-        let settings = rounds.current_mode().unwrap().weapon_charge.as_ref().unwrap();
+        let funrounds_core::v2::OptionalOverride::Value(settings) = rounds.current_mode().unwrap().base.mechanisms.weapon_charge.as_ref() else {
+            panic!("weapon charge fixture");
+        };
         assert_eq!(settings.hold_seconds, 1.25);
         let configured_fire = settings.fire_particle.as_deref().unwrap();
         assert_eq!(configured_fire, new_fire);

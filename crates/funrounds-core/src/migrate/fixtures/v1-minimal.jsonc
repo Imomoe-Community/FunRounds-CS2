@@ -1,0 +1,10 @@
+{
+  "modes": [
+    {
+      "id": "synthetic",
+      "enabled": true,
+      "name": "Synthetic",
+      "description": "Minimal parser fixture"
+    }
+  ]
+}

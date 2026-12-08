@@ -5,12 +5,14 @@
 pub mod afterburn;
 pub mod airmove;
 pub mod aliases;
+pub mod assist;
 pub mod bighead;
 pub mod c4access;
 pub mod chickeneating;
 pub mod chickenfollow;
 pub mod chrono;
 pub mod clients;
+pub mod customhud;
 pub mod damage;
 pub mod delegates;
 pub mod entities;
@@ -29,6 +31,7 @@ pub mod randomspawn;
 pub mod recoilimpulse;
 pub mod reloadsync;
 pub mod roundscore;
+pub mod silhouetteglow;
 pub mod suicide;
 pub mod targetattack;
 pub mod teamflash;
@@ -44,6 +47,8 @@ pub use airmove::*;
 #[allow(unused_imports)]
 pub use aliases::*;
 #[allow(unused_imports)]
+pub use assist::*;
+#[allow(unused_imports)]
 pub use bighead::*;
 #[allow(unused_imports)]
 pub use c4access::*;
@@ -55,6 +60,8 @@ pub use chickenfollow::*;
 pub use chrono::*;
 #[allow(unused_imports)]
 pub use clients::*;
+#[allow(unused_imports)]
+pub use customhud::*;
 #[allow(unused_imports)]
 pub use damage::*;
 #[allow(unused_imports)]
@@ -91,6 +98,8 @@ pub use recoilimpulse::*;
 pub use reloadsync::*;
 #[allow(unused_imports)]
 pub use roundscore::*;
+#[allow(unused_imports)]
+pub use silhouetteglow::*;
 #[allow(unused_imports)]
 pub use suicide::*;
 #[allow(unused_imports)]

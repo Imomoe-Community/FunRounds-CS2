@@ -35,7 +35,9 @@ impl HealingAmount {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(default, deny_unknown_fields)]
 pub struct ExplosiveBulletsSettings {
     pub cooldown_seconds: f32,
     pub damage: AttributeValue,
@@ -64,7 +66,9 @@ impl ExplosiveBulletsSettings {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(default, deny_unknown_fields)]
 pub struct HeGrenadeImpulseSettings {
     pub impulse: f32,
 }
@@ -84,7 +88,9 @@ impl HeGrenadeImpulseSettings {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(default, deny_unknown_fields)]
 pub struct ProximityFuseSettings {
     pub radius: f32,
     pub delay_seconds: f32,
@@ -122,7 +128,9 @@ impl ProximityFuseSettings {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(default, deny_unknown_fields)]
 pub struct GrappleSettings {
     pub max_distance: f32,
     pub max_speed: f32,
@@ -148,7 +156,9 @@ impl GrappleSettings {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(default, deny_unknown_fields)]
 pub struct GrenadeGuidanceSettings {
     pub grenades: GrenadeSet,
     pub range: f32,
@@ -286,7 +296,9 @@ pub struct FriendlyFireHealSettings {
     pub kind: FriendlyFireHealKind,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum FriendlyFireHealKind {
     Fixed { amount: u16 },
     DamageRatio { ratio: f32 },
@@ -374,7 +386,9 @@ impl ChickenAuraSettings {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(default, deny_unknown_fields)]
 pub struct DontStopSettings {
     pub minimum_horizontal_speed: f32,
     pub grace_seconds: f32,
@@ -406,7 +420,9 @@ impl DontStopSettings {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(default, deny_unknown_fields)]
 pub struct HotFloorSettings {
     pub grounded_seconds: f32,
     pub damage_interval_seconds: f32,
@@ -479,7 +495,9 @@ impl WeaponOnFireSettings {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(default, deny_unknown_fields)]
 pub struct LongFlashSettings {
     pub duration_multiplier: f32,
     pub duration_cap_seconds: f32,
@@ -503,7 +521,9 @@ impl LongFlashSettings {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(default, deny_unknown_fields)]
 pub struct BigHeadSettings {
     pub chance: f32,
     pub min_scale: f32,
@@ -517,7 +537,7 @@ pub struct BigHeadSettings {
 pub enum BigHeadTarget {
     All {},
     Solo {
-        #[cfg_attr(feature = "schema", schemars(transform = crate::config::positive))]
+        #[cfg_attr(feature = "schema", schemars(transform = crate::v2::schema::positive))]
         scale: f32,
     },
 }
@@ -604,10 +624,10 @@ pub fn extended_flash_deadline(
     target.is_finite().then_some(current_deadline.max(native_deadline).max(target))
 }
 
+#[cfg(feature = "legacy-v1-migrate")]
 macro_rules! settings_input {
     ($name:ident, $settings:ident, { $($(#[$meta:meta])* $field:ident : $kind:ty),+ $(,)? }) => {
         #[derive(Clone, Debug, Default, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
         #[serde(default, deny_unknown_fields)]
         pub(super) struct $name { $($(#[$meta])* pub(super) $field: Option<$kind>,)+ }
 
@@ -620,24 +640,21 @@ macro_rules! settings_input {
     };
 }
 
+#[cfg(feature = "legacy-v1-migrate")]
 #[derive(Clone, Debug, Default, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(default, deny_unknown_fields)]
 pub(super) struct RegenerationInput {
-    #[serde(default, deserialize_with = "crate::config::present")]
-    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
+    #[serde(default, deserialize_with = "crate::jsonc::present")]
     pub(super) delay_seconds: Option<f32>,
-    #[serde(default, deserialize_with = "crate::config::present")]
-    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
+    #[serde(default, deserialize_with = "crate::jsonc::present")]
     pub(super) interval_seconds: Option<f32>,
-    #[serde(default, deserialize_with = "crate::config::present")]
-    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
+    #[serde(default, deserialize_with = "crate::jsonc::present")]
     pub(super) heal: Option<i32>,
-    #[serde(default, deserialize_with = "crate::config::present")]
-    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
+    #[serde(default, deserialize_with = "crate::jsonc::present")]
     pub(super) heal_percent: Option<f32>,
 }
 
+#[cfg(feature = "legacy-v1-migrate")]
 impl RegenerationInput {
     pub(super) fn resolve(self, base: Option<RegenerationSettings>) -> Result<RegenerationSettings, String> {
         let base = base.unwrap_or_default();
@@ -650,24 +667,21 @@ impl RegenerationInput {
     }
 }
 
+#[cfg(feature = "legacy-v1-migrate")]
 #[derive(Clone, Debug, Default, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(default, deny_unknown_fields)]
 pub(super) struct ChickenAuraInput {
-    #[serde(default, deserialize_with = "crate::config::present")]
-    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
+    #[serde(default, deserialize_with = "crate::jsonc::present")]
     pub(super) radius: Option<f32>,
-    #[serde(default, deserialize_with = "crate::config::present")]
-    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
+    #[serde(default, deserialize_with = "crate::jsonc::present")]
     pub(super) interval_seconds: Option<f32>,
-    #[serde(default, deserialize_with = "crate::config::present")]
-    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
+    #[serde(default, deserialize_with = "crate::jsonc::present")]
     pub(super) heal: Option<i32>,
-    #[serde(default, deserialize_with = "crate::config::present")]
-    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
+    #[serde(default, deserialize_with = "crate::jsonc::present")]
     pub(super) heal_percent: Option<f32>,
 }
 
+#[cfg(feature = "legacy-v1-migrate")]
 impl ChickenAuraInput {
     pub(super) fn resolve(self, base: Option<ChickenAuraSettings>) -> Result<ChickenAuraSettings, String> {
         let base = base.unwrap_or_default();
@@ -680,6 +694,7 @@ impl ChickenAuraInput {
     }
 }
 
+#[cfg(feature = "legacy-v1-migrate")]
 fn resolve_healing_amount(heal: Option<i32>, heal_percent: Option<f32>, inherited: HealingAmount, ability: &str) -> Result<HealingAmount, String> {
     match (heal, heal_percent) {
         (Some(_), Some(_)) => Err(format!("{ability}: configure either heal or heal_percent, not both")),
@@ -689,29 +704,27 @@ fn resolve_healing_amount(heal: Option<i32>, heal_percent: Option<f32>, inherite
     }
 }
 
+#[cfg(feature = "legacy-v1-migrate")]
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub(super) enum FriendlyFireHealKindInput {
     Fixed,
     DamageRatio,
 }
 
+#[cfg(feature = "legacy-v1-migrate")]
 #[derive(Clone, Debug, Default, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(default, deny_unknown_fields)]
 pub(super) struct FriendlyFireHealInput {
-    #[serde(default, deserialize_with = "crate::config::present")]
-    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
+    #[serde(default, deserialize_with = "crate::jsonc::present")]
     pub(super) kind: Option<FriendlyFireHealKindInput>,
-    #[serde(default, deserialize_with = "crate::config::present")]
-    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
+    #[serde(default, deserialize_with = "crate::jsonc::present")]
     pub(super) amount: Option<u16>,
-    #[serde(default, deserialize_with = "crate::config::present")]
-    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
+    #[serde(default, deserialize_with = "crate::jsonc::present")]
     pub(super) ratio: Option<f32>,
 }
 
+#[cfg(feature = "legacy-v1-migrate")]
 impl FriendlyFireHealInput {
     pub(super) fn resolve(self, base: Option<FriendlyFireHealSettings>) -> Result<FriendlyFireHealSettings, String> {
         if self.amount.is_some() && self.ratio.is_some() {
@@ -759,21 +772,22 @@ impl FriendlyFireHealInput {
     }
 }
 
+#[cfg(feature = "legacy-v1-migrate")]
 settings_input!(ExplosiveBulletsInput, ExplosiveBulletsSettings, {
     cooldown_seconds: f32,
     damage: AttributeValue,
     radius: AttributeValue,
 });
 
+#[cfg(feature = "legacy-v1-migrate")]
 #[derive(Clone, Debug, Default, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(default, deny_unknown_fields)]
 pub(super) struct HeGrenadeImpulseInput {
-    #[serde(default, deserialize_with = "crate::config::present")]
-    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
+    #[serde(default, deserialize_with = "crate::jsonc::present")]
     pub(super) impulse: Option<f32>,
 }
 
+#[cfg(feature = "legacy-v1-migrate")]
 impl HeGrenadeImpulseInput {
     pub(super) fn resolve(self, base: Option<HeGrenadeImpulseSettings>) -> HeGrenadeImpulseSettings {
         let base = base.unwrap_or_default();
@@ -783,21 +797,19 @@ impl HeGrenadeImpulseInput {
     }
 }
 
+#[cfg(feature = "legacy-v1-migrate")]
 #[derive(Clone, Debug, Default, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(default, deny_unknown_fields)]
 pub(super) struct ProximityFuseInput {
-    #[serde(default, deserialize_with = "crate::config::present")]
-    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
+    #[serde(default, deserialize_with = "crate::jsonc::present")]
     pub(super) radius: Option<f32>,
-    #[serde(default, deserialize_with = "crate::config::present")]
-    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
+    #[serde(default, deserialize_with = "crate::jsonc::present")]
     pub(super) delay_seconds: Option<f32>,
-    #[serde(default, deserialize_with = "crate::config::present")]
-    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
+    #[serde(default, deserialize_with = "crate::jsonc::present")]
     pub(super) grenades: Option<Vec<String>>,
 }
 
+#[cfg(feature = "legacy-v1-migrate")]
 impl ProximityFuseInput {
     pub(super) fn resolve(self, base: Option<ProximityFuseSettings>) -> Result<ProximityFuseSettings, String> {
         let base = base.unwrap_or_default();
@@ -818,21 +830,19 @@ impl ProximityFuseInput {
     }
 }
 
+#[cfg(feature = "legacy-v1-migrate")]
 #[derive(Clone, Debug, Default, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(default, deny_unknown_fields)]
 pub(super) struct GrappleInput {
-    #[serde(default, deserialize_with = "crate::config::present")]
-    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
+    #[serde(default, deserialize_with = "crate::jsonc::present")]
     pub(super) max_distance: Option<f32>,
-    #[serde(default, deserialize_with = "crate::config::present")]
-    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
+    #[serde(default, deserialize_with = "crate::jsonc::present")]
     pub(super) max_speed: Option<f32>,
-    #[serde(default, deserialize_with = "crate::config::present")]
-    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
+    #[serde(default, deserialize_with = "crate::jsonc::present")]
     pub(super) pull_gain: Option<f32>,
 }
 
+#[cfg(feature = "legacy-v1-migrate")]
 impl GrappleInput {
     pub(super) fn resolve(self, base: Option<GrappleSettings>) -> GrappleSettings {
         let base = base.unwrap_or_default();
@@ -844,27 +854,23 @@ impl GrappleInput {
     }
 }
 
+#[cfg(feature = "legacy-v1-migrate")]
 #[derive(Clone, Debug, Default, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(default, deny_unknown_fields)]
 pub(super) struct GrenadeGuidanceInput {
-    #[serde(default, deserialize_with = "crate::config::present")]
-    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
+    #[serde(default, deserialize_with = "crate::jsonc::present")]
     pub(super) grenades: Option<GrenadeSet>,
-    #[serde(default, deserialize_with = "crate::config::present")]
-    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
+    #[serde(default, deserialize_with = "crate::jsonc::present")]
     pub(super) range: Option<f32>,
-    #[serde(default, deserialize_with = "crate::config::present")]
-    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
+    #[serde(default, deserialize_with = "crate::jsonc::present")]
     pub(super) turn_rate_degrees_per_second: Option<f32>,
-    #[serde(default, deserialize_with = "crate::config::present")]
-    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
+    #[serde(default, deserialize_with = "crate::jsonc::present")]
     pub(super) max_speed: Option<f32>,
-    #[serde(default, deserialize_with = "crate::config::present")]
-    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
+    #[serde(default, deserialize_with = "crate::jsonc::present")]
     pub(super) max_guidance_seconds: Option<f32>,
 }
 
+#[cfg(feature = "legacy-v1-migrate")]
 impl GrenadeGuidanceInput {
     pub(super) fn resolve(self, base: Option<GrenadeGuidanceSettings>) -> GrenadeGuidanceSettings {
         let base = base.unwrap_or_default();
@@ -878,12 +884,14 @@ impl GrenadeGuidanceInput {
     }
 }
 
+#[cfg(feature = "legacy-v1-migrate")]
 settings_input!(DontStopInput, DontStopSettings, {
     minimum_horizontal_speed: f32,
     grace_seconds: f32,
     damage_interval_seconds: f32,
     damage: i32,
 });
+#[cfg(feature = "legacy-v1-migrate")]
 settings_input!(HotFloorInput, HotFloorSettings, {
     grounded_seconds: f32,
     damage_interval_seconds: f32,
@@ -893,26 +901,27 @@ settings_input!(HotFloorInput, HotFloorSettings, {
     burn_damage_fraction: f32,
     burn_minimum_damage: f32,
 });
+#[cfg(feature = "legacy-v1-migrate")]
 settings_input!(WeaponOnFireInput, WeaponOnFireSettings, {
     chance: f32,
     switch_weight: u32,
     drop_weight: u32,
     cooldown_seconds: f32,
 });
+#[cfg(feature = "legacy-v1-migrate")]
 settings_input!(LongFlashInput, LongFlashSettings, {
     duration_multiplier: f32,
     duration_cap_seconds: f32,
 });
+#[cfg(feature = "legacy-v1-migrate")]
 settings_input!(BigHeadInput, BigHeadSettings, {
     /// One shared draw per competitive round. Warmup ignores this field.
-    #[serde(default, deserialize_with = "crate::config::present")]
-    #[cfg_attr(feature = "schema", schemars(range(min = 0.0, max = 1.0), transform = crate::config::non_null))]
+    #[serde(default, deserialize_with = "crate::jsonc::present")]
     chance: f32,
     min_scale: f32,
     max_scale: f32,
     /// Apply K/D scaling to everyone, or choose one player with a fixed scale.
-    #[serde(default, deserialize_with = "crate::config::present")]
-    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
+    #[serde(default, deserialize_with = "crate::jsonc::present")]
     target: BigHeadTarget,
 });
 

@@ -17,8 +17,8 @@ SEMVER = re.compile(
     r"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?"
 )
 PLATFORMS = {
-    "windows-x64": ("funrounds_plugin.dll", "funrounds_plugin.dll"),
-    "linux-x64": ("libfunrounds_plugin.so", "funrounds_plugin.so"),
+    "windows-x64": "funrounds_plugin.dll",
+    "linux-x64": "libfunrounds_plugin.so",
 }
 NATIVE_BASE_RELEASES = "https://github.com/Imomoe-Community/Imomoe-NativeBase-CS2/releases"
 
@@ -32,9 +32,11 @@ def metadata(root=ROOT):
     if main["version"] != version:
         raise ValueError("Cargo.toml and the FunRounds manifest must have the same version")
     binding = json.loads((root / "bindings/s2sdk.pplugin").read_text("utf-8"))
+    runtime = json.loads((root / "runtime/s2sdk.json").read_text("utf-8"))
     constraint = next(item["constraints"] for item in main["dependencies"] if item["name"] == "s2sdk")
-    if constraint != f"={binding['version']}":
-        raise ValueError("S2SDK runtime dependency must match the binding version")
+    sdk_version = binding["version"]
+    if runtime["version"] != sdk_version or constraint not in (f"={sdk_version}", f">={sdk_version}"):
+        raise ValueError("S2SDK runtime dependency, runtime pin, and binding version must agree")
     packages = tomllib.loads((root / "Cargo.lock").read_text("utf-8"))["package"]
     for name in ("funrounds-core", "funrounds-plugin"):
         if next(package["version"] for package in packages if package["name"] == name) != version:
@@ -79,7 +81,11 @@ def release_push(event, env):
 
 def package(platform, output_dir, root=ROOT):
     info = metadata(root)
-    rust_name, rust_entry = PLATFORMS[platform]
+    rust_name = PLATFORMS[platform]
+    rust_entry = rust_name
+    if platform == "linux-x64":
+        runtime = json.loads((root / "runtime/rust-module.json").read_text("utf-8"))
+        rust_entry = f"{runtime['linux_library_prefix']}funrounds_plugin.so"
     envs = "addons/plugify/envs"
     entries = {
         f"{envs}/funrounds/bin/{rust_entry}": root / "target/release" / rust_name,
@@ -88,7 +94,8 @@ def package(platform, output_dir, root=ROOT):
     }
     config_root = "addons/plugify/configs/funrounds"
     for relative in ("funrounds.example.jsonc", "i18n/en.jsonc", "i18n/zh-CN.jsonc",
-                     "schemas/funrounds.schema.json", "schemas/i18n.schema.json", "schemas/modes.schema.json"):
+                     "schemas/funrounds.schema.json", "schemas/i18n.schema.json", "schemas/modes.schema.json",
+                     "schemas/presets.schema.json", "schemas/world_presets.schema.json"):
         entries[f"{config_root}/{relative}"] = root / "configs" / relative
     for path in (root / "licenses").rglob("*"):
         if path.is_file():
@@ -162,11 +169,13 @@ def publish(artifact_dir, env=os.environ, root=ROOT):
         required = (item for item in main["dependencies"] if not item.get("optional", False))
         dependencies = ", ".join(f"{item['name']} {item['constraints']}" for item in required)
         native_base = json.loads((root / "bindings/imomoe_native_base.pplugin").read_text("utf-8"))
+        rust_module = json.loads((root / "runtime/rust-module.json").read_text("utf-8"))
         runtime_release = f"{NATIVE_BASE_RELEASES}/tag/v{native_base['version']}"
-        notes = (f"Requires Plugify with the Rust and C++ language modules, {dependencies}.\n\n"
+        notes = (f"Requires Plugify with the C++ language module and Rust language module {rust_module['version']}, "
+                 f"plus {dependencies}.\n\n"
                  f"Install the NativeBase and matching S2SDK archives from the [NativeBase release]({runtime_release}) "
                  "for your platform, then install the FunRounds archive. "
-                 "The FunRounds archive contains the plugin and a generic `funrounds.example.jsonc`.")
+                 "The FunRounds archive contains the plugin and a generic `funrounds.example.jsonc` using schema v2.")
         command = ["gh", "release", "create", tag, *map(str, assets), "--draft", "--target", sha,
                    "--title", info["display"], "--notes", notes, "--generate-notes", "--repo", repo]
         if info["prerelease"]:

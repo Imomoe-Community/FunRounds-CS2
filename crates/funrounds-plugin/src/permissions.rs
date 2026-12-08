@@ -6,7 +6,7 @@ use plugify::Str;
 
 // permissions 1.3.1 HasPermission(uint64, string) returns an int32 Status.
 // Allow (1) grants access; explicit Disallow (2) denies without fallback;
-// PermNotFound (3) falls back to the shared administrator permission node.
+// PermNotFound (3) falls back to the paired Imomoe-Admin node.
 const ALLOW: i32 = 1;
 const PERM_NOT_FOUND: i32 = 3;
 type HasPermission = unsafe extern "C" fn(u64, &Str) -> i32;
@@ -16,7 +16,19 @@ type HasPermission = unsafe extern "C" fn(u64, &Str) -> i32;
 pub(crate) static mut __permissions_HasPermission: Option<HasPermission> = None;
 
 pub(crate) fn available() -> bool {
-    unsafe { __permissions_HasPermission }.is_some()
+    provider_loaded() && unsafe { __permissions_HasPermission }.is_some()
+}
+
+fn provider_loaded() -> bool {
+    #[cfg(test)]
+    {
+        true
+    }
+    #[cfg(not(test))]
+    {
+        // Plugify can leave import slots populated after provider unload.
+        plugify::is_loaded(plugify::StrView::new("permissions"), plugify::StrView::new(">=1.3.1"))
+    }
 }
 
 fn admin_fallback(node: &str) -> Option<&'static str> {
@@ -28,7 +40,9 @@ fn admin_fallback(node: &str) -> Option<&'static str> {
 }
 
 pub(crate) fn authorize(slot: i32, node: &'static str) -> Result<(), &'static str> {
-    let query = unsafe { __permissions_HasPermission }.ok_or("command.server_only")?;
+    let query = unsafe { __permissions_HasPermission }
+        .filter(|_| provider_loaded())
+        .ok_or("command.server_only")?;
     let account = authenticated_id(slot).ok_or("command.permission_denied")?;
     let allowed = match unsafe { query(account, &Str::from_str(node)) } {
         ALLOW => true,

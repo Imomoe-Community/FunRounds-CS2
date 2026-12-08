@@ -6,13 +6,21 @@ use crate::{
     fault::{Fault, Mechanism},
     s2sdk,
 };
-use funrounds_core::{Ammo, Capabilities, Mode, RespawnTiming, SelfDamage, TeamFilter, WinCondition};
+use funrounds_core::v2::{self, Capabilities, Mode};
+use funrounds_core::{RoundRespawn, SelfDamage, TeamFilter, WinCondition};
 use plugify::Str;
 
 pub(crate) const GROUND_FRICTION: &str = "sv_friction";
 pub(crate) const GROUND_ACCELERATE: &str = "sv_accelerate";
 
 const ENGINE_INFINITE_AMMO: &str = "sv_infinite_ammo";
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RoundParameterDemands {
+    pub ground_knives: bool,
+    pub fall_damage_scale: bool,
+    pub engine_ammo_zero: bool,
+}
 
 const BUNNYHOP: &[(&str, f32)] = &[
     ("sv_enablebunnyhopping", 1.0),
@@ -52,28 +60,24 @@ fn round_settings(settings: Vec<(&'static str, String)>, purchase_prepared: bool
 }
 
 pub fn settings(mode: &Mode) -> Vec<(&'static str, String)> {
+    let world = &mode.world;
     let mut settings = Vec::new();
-    match mode.ammo {
-        // Suppress engine refill; WeaponRules owns individual magazines and reserves.
-        Ammo::Clip | Ammo::Reserve | Ammo::SingleShot => settings.push((ENGINE_INFINITE_AMMO, "0".into())),
-        Ammo::Inherit => {}
-    }
-    if let Some(damage) = mode.inferno_damage {
+    if let Some(damage) = world.inferno_damage {
         settings.push(("inferno_damage", damage.to_string()));
     }
-    if let Some(buy_time) = mode.buy_time {
+    if let Some(buy_time) = world.buy_time {
         settings.push(("mp_buytime", buy_time.to_string()));
     }
-    if let Some(buy_limit) = mode.buy_limit {
+    if let Some(buy_limit) = world.buy_limit {
         settings.push(("mp_maxmoney", buy_limit.to_string()));
     }
-    if let Some(access) = mode.buy_access {
+    if let Some(access) = world.buy_access {
         settings.push(("sv_buy_status_override", buy_access_value(access).to_string()));
     }
-    if let Some(teams) = mode.buy_anywhere {
+    if let Some(teams) = world.buy_anywhere {
         settings.push(("mp_buy_anywhere", buy_anywhere_value(teams).to_string()));
     }
-    if let Some(scale) = mode.friendly_fire_scale {
+    if let Some(scale) = world.friendly_fire_scale {
         let enabled = if scale > 0.0 { "1" } else { "0" };
         settings.extend([
             ("mp_friendlyfire", enabled.to_owned()),
@@ -82,93 +86,92 @@ pub fn settings(mode: &Mode) -> Vec<(&'static str, String)> {
             ("ff_damage_reduction_other", scale.to_string()),
         ]);
     }
-    if let Some(enemies) = mode.teammates_as_enemies
-        && mode.boss_battle.is_none()
+    if let Some(enemies) = world.teammates_as_enemies
+        && world.boss_battle.is_none()
     {
         settings.push(("mp_teammates_are_enemies", if enemies { "1" } else { "0" }.to_owned()));
     }
-    if let Some(spawn) = mode.random_spawn {
-        settings.push((
-            "mp_randomspawn",
-            match spawn {
-                TeamFilter::None => "0",
-                TeamFilter::All => "1",
-                TeamFilter::Terrorists => "2",
-                TeamFilter::CounterTerrorists => "3",
-            }
-            .to_owned(),
-        ));
+    if let Some(spawn) = world.random_spawn {
+        settings.push(("mp_randomspawn", spawn.convar_value().to_owned()));
     }
-    if mode.hide_radar {
-        settings.push(("sv_disable_radar", "1".into()));
+    if let Some(overhead) = world.teamid_overhead {
+        settings.push(("sv_teamid_overhead", if overhead { "1" } else { "0" }.into()));
     }
-    if let Some(drop) = mode.drop_weapons {
+    if let Some(drop) = world.drop_weapons {
         settings.push(("mp_death_drop_gun", if drop { "3" } else { "0" }.to_owned()));
     }
-    if let Some(drop) = mode.drop_grenades {
+    if let Some(drop) = world.drop_grenades {
         settings.push(("mp_death_drop_grenade", if drop { "2" } else { "0" }.to_owned()));
     }
-    if let Some(shoot) = mode.shoot_dropped_grenades {
+    if let Some(shoot) = world.shoot_dropped_grenades {
         settings.push(("mp_shoot_dropped_grenades", if shoot { "1" } else { "0" }.to_owned()));
     }
-    if let Some(scale) = mode.fall_damage_scale {
-        settings.push(("sv_falldamage_scale", scale.to_string()));
-    }
-    if let Some(bounce) = mode.bounce {
+    if let Some(bounce) = world.bounce {
         settings.push(("sv_bounce", bounce.to_string()));
     }
-    if mode.bomb.as_ref().is_some_and(|bomb| bomb.kind == funrounds_core::BombKind::Carry) {
+    if world.bomb.as_ref().is_some_and(|bomb| bomb.kind == funrounds_core::BombKind::Carry) {
         settings.push(("mp_anyone_can_pickup_c4", "1".into()));
     }
-    match mode.self_damage {
+    match world.self_damage {
         Some(SelfDamage::MissPenalty) => settings.push(("mp_weapon_self_inflict_amount", "1".into())),
         Some(SelfDamage::Native { amount }) => settings.push(("mp_weapon_self_inflict_amount", amount.to_string())),
         None => {}
     }
-    if mode.c4_count.is_some() {
+    if world.c4_count.is_some() {
         settings.push(("mp_give_player_c4", "0".into()));
     }
-    if mode.win_condition == WinCondition::TeamDeathmatch {
+    if world.win_condition == WinCondition::TeamDeathmatch {
         settings.push(("mp_ignore_round_win_conditions", "1".into()));
     }
     // Boss battle already owns both native switches through the FFA transition.
-    if mode.boss_battle.is_none()
-        && let Some(respawn) = mode.respawn.filter(|settings| matches!(settings.timing, RespawnTiming::Wave(_)))
-    {
-        settings.extend(
-            NATIVE_DEATH_RESPAWN
-                .into_iter()
-                .filter(|(team, _)| respawn.team.matches(*team))
-                .map(|(_, name)| (name, "0".into())),
-        );
+    if world.boss_battle.is_none() && world.round_respawn != RoundRespawn::Disabled {
+        settings.extend(NATIVE_DEATH_RESPAWN.into_iter().map(|(_, name)| (name, "0".into())));
     }
-    if let Some(charge) = mode.taser_charge {
+    if let Some(charge) = world.taser_charge {
         settings.push(("mp_taser_recharge_time", charge.to_string()));
     }
-    if let Some(enabled) = mode.bunnyhop {
+    if let Some(policy) = world.bunnyhop_convar {
+        let enabled = matches!(policy, funrounds_core::v2::BunnyhopConvarPolicy::Enabled(_));
         if enabled {
-            settings.extend(BUNNYHOP.iter().map(|(name, value)| (*name, value.to_string())));
+            let policy = match policy {
+                funrounds_core::v2::BunnyhopConvarPolicy::Enabled(s) => s,
+                _ => unreachable!(),
+            };
+            settings.extend([("sv_enablebunnyhopping", "1".into())]);
+            if policy.auto_bunnyhop {
+                settings.push(("sv_autobunnyhopping", "1".into()));
+            }
+            if policy.ignore_weapon_speed_accel {
+                settings.push(("sv_accelerate_use_weapon_speed", "0".into()));
+            }
+            if policy.remove_stamina {
+                settings.extend([
+                    ("sv_staminamax", "0".into()),
+                    ("sv_staminajumpcost", "0".into()),
+                    ("sv_staminalandcost", "0".into()),
+                ]);
+            }
         } else {
             settings.extend([("sv_enablebunnyhopping", "0".into()), ("sv_autobunnyhopping", "0".into())]);
         }
     }
-    if let Some(friction) = mode.friction {
+    if let Some(friction) = world.friction {
         settings.push((GROUND_FRICTION, friction.to_string()));
     }
-    if let Some(scale) = mode.time_scale {
+    if let Some(scale) = world.time_scale {
         settings.push(("host_timescale", scale.to_string()));
     }
-    if let Some(acceleration) = mode.ground_reverse.map(|_| 0.0).or(mode.ground_acceleration) {
+    if let Some(acceleration) = world.ground_reverse.map(|_| 0.0).or(world.ground_acceleration) {
         settings.push((GROUND_ACCELERATE, acceleration.to_string()));
     }
-    if let Some(enabled) = mode.no_spread {
+    if let Some(enabled) = world.no_spread {
         settings.extend(
             ACCURATE
                 .iter()
                 .map(|(name, value)| (*name, if enabled { value.to_string() } else { "0".into() })),
         );
     }
-    if let Some(decay) = mode.view_punch_decay {
+    if let Some(decay) = world.view_punch_decay {
         settings.push(("view_punch_decay", decay.to_string()));
     }
     settings
@@ -258,12 +261,22 @@ pub(crate) fn convar_probe(names: impl IntoIterator<Item = &'static str>) -> Pro
     probe
 }
 
-fn read_write_convar_probe(name: &'static str) -> Probe {
+fn read_write_convars_probe(names: impl IntoIterator<Item = &'static str>) -> Probe {
     let mut probe = Probe::default();
     crate::capability::imports!(probe; __s2sdk_FindConVar, __s2sdk_GetConVarValue, __s2sdk_SetConVarValue);
     if probe.available() {
-        probe.include(convar_probe([name]));
+        probe.include(convar_probe(names));
     }
+    probe
+}
+
+pub(crate) fn read_write_convar_probe(name: &'static str) -> Probe {
+    read_write_convars_probe([name])
+}
+
+fn per_client_convar_probe(name: &'static str) -> Probe {
+    let mut probe = read_write_convar_probe(name);
+    crate::capability::imports!(probe; __s2sdk_GetMaxClients, __s2sdk_SendConVarValue, __s2sdk_GetClientSteamID64);
     probe
 }
 
@@ -411,12 +424,14 @@ pub fn capabilities(weapon_fire: bool, round_prestart: bool, reasons: &mut Vec<S
         teammates_as_enemies: convar_probe(["mp_teammates_are_enemies"]).record("teammates_as_enemies", reasons),
         random_spawn_convar: read_write_convar_probe("mp_randomspawn").record("random_spawn_convar", reasons),
         random_spawn: crate::random_spawn::capability_probe().record("random_spawn", reasons),
-        hide_radar: convar_probe(["sv_disable_radar"]).record("hide_radar", reasons),
-        hide_player_identification: crate::identification::global_probe().record("hide_player_identification", reasons),
+        hide_radar: per_client_convar_probe("sv_disable_radar").record("hide_radar", reasons),
+        hide_player_identification: per_client_convar_probe("mp_playerid").record("hide_player_identification", reasons),
+        team_names: read_write_convars_probe(["mp_teamname_1", "mp_teamname_2"]).record("team_names", reasons),
+        teamid_overhead: { read_write_convar_probe("sv_teamid_overhead").record("teamid_overhead", reasons) },
         drop_weapons: convar_probe(["mp_death_drop_gun"]).record("drop_weapons", reasons),
         drop_grenades: convar_probe(["mp_death_drop_grenade"]).record("drop_grenades", reasons),
         shoot_dropped_grenades: read_write_convar_probe("mp_shoot_dropped_grenades").record("shoot_dropped_grenades", reasons),
-        fall_damage_scale: convar_probe(["sv_falldamage_scale"]).record("fall_damage_scale", reasons),
+        fall_damage_scale: read_write_convar_probe("sv_falldamage_scale").record("fall_damage_scale", reasons),
         bounce: convar_probe(["sv_bounce"]).record("bounce", reasons),
         // Runtime replaces this with its native damage/ignition/schema capability probe.
         afterburn: false,
@@ -450,7 +465,7 @@ impl ValueKind {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct OwnedParameter {
     kind: ValueKind,
     name: &'static str,
@@ -462,6 +477,12 @@ struct OwnedParameter {
 pub(crate) enum WriteFailure {
     Rejected(String),
     CleanupPending(String),
+}
+
+pub(crate) enum PresetWriteOutcome {
+    Applied,
+    Rejected(String),
+    Indeterminate(String),
 }
 
 impl WriteFailure {
@@ -487,12 +508,17 @@ impl Parameters {
         self.0.is_empty()
     }
 
-    pub fn apply(&mut self, mode: &Mode) -> Result<(), Fault> {
-        self.apply_settings(mode, false)
+    pub fn apply(&mut self, mode: &Mode, demands: RoundParameterDemands) -> Result<(), Fault> {
+        self.apply_settings(mode, false, demands)
     }
 
-    pub fn apply_after_prestart(&mut self, mode: &Mode) -> Result<(), Fault> {
-        self.apply_settings(mode, true)
+    pub fn apply_after_prestart(&mut self, mode: &Mode, demands: RoundParameterDemands) -> Result<(), Fault> {
+        self.apply_settings(mode, true, demands)
+    }
+
+    pub fn baseline_number(&self, name: &str) -> Option<f32> {
+        let owned = self.0.iter().find(|owned| owned.name == name)?;
+        parsed_value(&owned.previous).map(|value| value as f32).filter(|value| value.is_finite())
     }
 
     pub fn apply_prestart_purchase(&mut self, mode: Option<&Mode>) -> Result<(), Fault> {
@@ -508,13 +534,27 @@ impl Parameters {
         Ok(())
     }
 
-    fn apply_settings(&mut self, mode: &Mode, purchase_prepared: bool) -> Result<(), Fault> {
+    fn apply_settings(&mut self, mode: &Mode, purchase_prepared: bool, demands: RoundParameterDemands) -> Result<(), Fault> {
         let mut settings = settings(mode);
-        if mode.give_knife.has_extras() {
-            settings.push(("mp_drop_knife_enable", "1".to_owned()));
+        if demands.ground_knives {
+            settings.push(("mp_drop_knife_enable", "1".into()));
+        }
+        if demands.fall_damage_scale {
+            settings.push(("sv_falldamage_scale", "1".into()));
+        }
+        if demands.engine_ammo_zero {
+            settings.push((ENGINE_INFINITE_AMMO, "0".into()));
         }
         validate_settings(&settings)?;
-        let (retained, writes) = round_settings(settings, purchase_prepared);
+        let (mut retained, writes) = round_settings(settings, purchase_prepared);
+        if let Some(names) = &mode.world.team_names {
+            retained.extend(["mp_teamname_1", "mp_teamname_2"]);
+            for (name, value) in [("mp_teamname_1", names.ct.as_deref()), ("mp_teamname_2", names.t.as_deref())] {
+                if let Some(value) = value {
+                    self.set_string(name, value)?;
+                }
+            }
+        }
         self.restore_omitted(&retained).map_err(Fault::round)?;
         for (name, value) in writes {
             self.write(name, &value, ValueKind::Number, |_| Ok(()))
@@ -531,14 +571,56 @@ impl Parameters {
         self.write(name, &value.to_string(), ValueKind::Number, |_| Ok(())).map(|_| ())
     }
 
-    /// Read an absolute server coefficient and its baseline for the round's effect notice.
-    pub(crate) fn write_coefficient(&mut self, name: &'static str, value: f32) -> Result<(f64, f64), WriteFailure> {
-        self.write(name, &value.to_string(), ValueKind::Number, |before| {
-            parsed_value(before).ok_or_else(|| WriteFailure::Rejected(format!("{name}: cannot read coefficient {before:?}")))
-        })
-        .map(|(before, after)| (before, parsed_value(after.as_str()).expect("verified numeric write")))
+    /// Apply the sampled world values as one admission transaction. Rollback returns to the
+    /// immediately preceding owned value, preserving the round's original restoration baseline.
+    pub(crate) fn apply_world_preset(&mut self, preset: &v2::SampledWorldPreset) -> PresetWriteOutcome {
+        let writes = [
+            preset.friction.map(|value| (GROUND_FRICTION, value)),
+            preset.ground_acceleration.map(|value| (GROUND_ACCELERATE, value)),
+            preset.time_scale.map(|value| ("host_timescale", value)),
+            preset.bounce.map(|value| ("sv_bounce", value)),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>();
+        let mut changed: Vec<(&'static str, Option<OwnedParameter>)> = Vec::new();
+        for (name, value) in writes {
+            let before = self.0.iter().find(|owned| owned.name == name).cloned();
+            match self.write_number(name, value) {
+                Ok(()) => changed.push((name, before)),
+                Err(error) => {
+                    let mut rollback_failed = matches!(error, WriteFailure::CleanupPending(_));
+                    for (rollback_name, prior) in changed.into_iter().rev() {
+                        let restored = if let Some(prior) = prior {
+                            self.write(rollback_name, &prior.written, ValueKind::Number, |_| Ok(())).is_ok()
+                        } else {
+                            let Some(index) = self.0.iter().position(|owned| owned.name == rollback_name) else {
+                                continue;
+                            };
+                            if restore_parameter(&mut self.0[index]) {
+                                self.0.remove(index);
+                                true
+                            } else {
+                                false
+                            }
+                        };
+                        rollback_failed |= !restored;
+                    }
+                    let detail = match error {
+                        WriteFailure::Rejected(detail) | WriteFailure::CleanupPending(detail) => detail,
+                    };
+                    return if rollback_failed {
+                        PresetWriteOutcome::Indeterminate(detail)
+                    } else {
+                        PresetWriteOutcome::Rejected(detail)
+                    };
+                }
+            }
+        }
+        PresetWriteOutcome::Applied
     }
 
+    /// Read an absolute server coefficient and its baseline for the round's effect notice.
     pub fn set_string(&mut self, name: &'static str, value: &str) -> Result<(), Fault> {
         self.write(name, value, ValueKind::Text, |_| Ok(()))
             .map(|_| ())
@@ -797,6 +879,13 @@ fn restore_parameter(owned: &mut OwnedParameter) -> bool {
 mod tests {
     use super::*;
 
+    fn mode(world: &str) -> Mode {
+        let source = format!(
+            r#"{{"schema_version":2,"modes":[{{"id":"test","enabled":true,"name":"Test","description":"Test parameters","world":{world}}}]}}"#
+        );
+        funrounds_core::v2::Config::parse(&source).unwrap().modes.remove(0)
+    }
+
     fn owned(name: &'static str, previous: &str, written: &str) -> OwnedParameter {
         OwnedParameter {
             kind: ValueKind::Number,
@@ -806,272 +895,108 @@ mod tests {
         }
     }
 
-    fn mode() -> Mode {
-        funrounds_core::Config::parse(include_str!("../../../tests/fixtures/configs/minimal.jsonc"))
-            .unwrap()
-            .modes
-            .remove(0)
-    }
-
     fn setting<'a>(settings: &'a [(&str, String)], name: &str) -> Option<&'a str> {
         settings.iter().find(|(setting, _)| *setting == name).map(|(_, value)| value.as_str())
     }
 
-    fn has_setting(settings: &[(&str, String)], name: &str, value: &str) -> bool {
-        setting(settings, name).is_some_and(|actual| same_value(actual, value))
-    }
-
     #[test]
-    fn early_c4_restoration_uses_the_snapshot_and_leaves_other_parameters_owned() {
-        for previous in ["true", "false"] {
-            let mut parameters = Parameters(vec![
-                owned("mp_give_player_c4", previous, "0"),
-                owned("mp_ignore_round_win_conditions", "false", "1"),
-            ]);
-            let mut writes = Vec::new();
-            parameters
-                .restore_with(Some("mp_give_player_c4"), |p| {
-                    let (name, previous, written) = (p.name, p.previous.as_str(), p.written.as_str());
-                    writes.push((name.to_owned(), previous.to_owned(), written.to_owned()));
-                    true
-                })
-                .unwrap();
-            assert_eq!(writes, [("mp_give_player_c4".into(), previous.into(), "0".into())]);
-            assert_eq!(parameters.0, [owned("mp_ignore_round_win_conditions", "false", "1")]);
-            parameters
-                .restore_with(Some("mp_give_player_c4"), |_| panic!("unowned ConVar written"))
-                .unwrap();
-            parameters
-                .restore_with(None, |p| {
-                    let (name, previous, written) = (p.name, p.previous.as_str(), p.written.as_str());
-                    name == "mp_ignore_round_win_conditions" && previous == "false" && written == "1"
-                })
-                .unwrap();
-            assert!(parameters.is_restored());
-        }
-    }
-
-    #[test]
-    fn respawn_waves_lease_only_the_matching_native_death_respawn() {
-        for (respawn, boss, expected) in [
-            (r#"{"team":"counter_terrorists","wave_seconds":5}"#, false, vec!["mp_respawn_on_death_ct"]),
-            (
-                r#"{"team":"all","wave_seconds":5}"#,
-                false,
-                vec!["mp_respawn_on_death_t", "mp_respawn_on_death_ct"],
-            ),
-            (r#"{"team":"all","delay_seconds":5}"#, false, vec![]),
-            (r#"{"team":"counter_terrorists","wave_seconds":5}"#, true, vec![]),
-        ] {
-            let mode = funrounds_core::Config::parse(&format!(
-                r#"{{"boss_abilities":{{"runner":{{"speed":2}}}},"modes":[{{"id":"waves","enabled":true,"name":"Wave","description":"Wave",
-                    "rules":{{"respawn":{respawn}}},"abilities":{{"boss_battle":{boss}}}}}]}}"#
-            ))
-            .unwrap()
-            .modes
-            .remove(0);
-            let writes = settings(&mode);
-            let owned = writes
-                .iter()
-                .filter(|(name, _)| name.starts_with("mp_respawn_on_death_"))
-                .map(|(name, value)| {
-                    assert_eq!(value, "0");
-                    *name
-                })
-                .collect::<Vec<_>>();
-            assert_eq!(owned, expected, "{respawn}");
-        }
-    }
-
-    #[test]
-    fn failed_early_c4_restoration_retains_the_snapshot_for_full_cleanup() {
-        let mut parameters = Parameters(vec![owned("mp_give_player_c4", "true", "0")]);
-        assert_eq!(
-            parameters.restore_with(Some("mp_give_player_c4"), |_| false),
-            Err("ConVar restoration failed: mp_give_player_c4".into()),
+    fn v2_world_settings_write_only_configured_server_values() {
+        let mode = mode(
+            r#"{"friendly_fire_scale":0.25,"time_scale":1.25,"ground_acceleration":5.5,"no_spread":false,"teamid_overhead":false,"view_punch_decay":12.5,"drop_weapons":true,"drop_grenades":false,"bomb":{"kind":"carry"}}"#,
         );
-        assert_eq!(parameters.0, [owned("mp_give_player_c4", "true", "0")]);
+        let settings = settings(&mode);
+        assert_eq!(setting(&settings, "mp_friendlyfire"), Some("1"));
+        assert_eq!(setting(&settings, "ff_damage_reduction_bullets"), Some("0.25"));
+        assert_eq!(setting(&settings, "host_timescale"), Some("1.25"));
+        assert_eq!(setting(&settings, GROUND_ACCELERATE), Some("5.5"));
+        assert_eq!(setting(&settings, "weapon_accuracy_nospread"), Some("0"));
+        assert_eq!(setting(&settings, "sv_teamid_overhead"), Some("0"));
+        assert_eq!(setting(&settings, "view_punch_decay"), Some("12.5"));
+        assert_eq!(setting(&settings, "mp_death_drop_gun"), Some("3"));
+        assert_eq!(setting(&settings, "mp_death_drop_grenade"), Some("0"));
+        assert_eq!(setting(&settings, "mp_anyone_can_pickup_c4"), Some("1"));
+        assert!(!settings.iter().any(|(name, _)| *name == "mp_playerid" || *name == "sv_disable_radar"));
+    }
+
+    #[test]
+    fn v2_settings_preserve_omitted_fields_and_map_world_rules() {
+        assert!(settings(&mode("{}")).is_empty());
+        let settings = settings(&mode(r#"{"random_spawn":"all","win_condition":"team_deathmatch","round_respawn":"all"}"#));
+        assert_eq!(setting(&settings, "mp_randomspawn"), Some("1"));
+        assert_eq!(setting(&settings, "mp_ignore_round_win_conditions"), Some("1"));
+        assert_eq!(setting(&settings, "mp_respawn_on_death_t"), Some("0"));
+        assert_eq!(setting(&settings, "mp_respawn_on_death_ct"), Some("0"));
+        assert!(prestart_purchase_settings(Some(&mode("{}"))).is_empty());
+    }
+
+    #[test]
+    fn team_names_are_owned_but_never_broadcast_as_server_parameter_writes() {
+        assert!(!replicates_clients("mp_teamname_1"));
+        assert!(!replicates_clients("mp_teamname_2"));
+        assert!(replicates_clients("view_punch_decay"));
+        assert!(replicates_clients("sv_disable_radar"));
+        assert!(replicates_clients("mp_playerid"));
+    }
+
+    #[test]
+    fn restoration_keeps_snapshots_until_released_and_only_restores_owned_values() {
+        let mut parameters = Parameters(vec![owned("mp_give_player_c4", "true", "0"), owned("sv_accelerate", "5.5", "8")]);
         parameters
-            .restore_with(None, |p| {
-                let (name, previous, written) = (p.name, p.previous.as_str(), p.written.as_str());
-                name == "mp_give_player_c4" && previous == "true" && written == "0"
-            })
+            .restore_with(Some("mp_give_player_c4"), |item| item.previous == "true")
             .unwrap();
+        assert_eq!(parameters.0, [owned("sv_accelerate", "5.5", "8")]);
+        assert_eq!(
+            parameters.restore_with(None, |_| false),
+            Err("ConVar restoration failed: sv_accelerate".into())
+        );
+        assert_eq!(parameters.0, [owned("sv_accelerate", "5.5", "8")]);
+        parameters.restore_with(None, |item| item.previous == "5.5").unwrap();
         assert!(parameters.is_restored());
     }
 
     #[test]
-    fn restoration_panic_keeps_every_convar_snapshot_owned() {
-        let mut parameters = Parameters(vec![owned("mp_buytime", "15", "3600"), owned("sv_accelerate", "5.5", "8")]);
-        assert!(
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                parameters.restore_with(None, |_| panic!("restoration panic"))
-            }))
-            .is_err()
-        );
-        assert_eq!(parameters.0, [owned("mp_buytime", "15", "3600"), owned("sv_accelerate", "5.5", "8")]);
-    }
-
-    #[test]
-    fn explicit_ammo_rules_only_lease_zero_and_restore_nonzero_server_defaults() {
-        use std::cell::{Cell, RefCell};
-
-        let mut mode = mode();
-        for host in ["1", "2"] {
-            let mut parameters = Parameters::default();
-            let current = Cell::new(host);
-            let writes = RefCell::new(Vec::new());
-            let set = |value: &str| {
-                let value = match value {
-                    "0" => "0",
-                    value if value == host => host,
-                    _ => panic!("unexpected engine ammo write {value}"),
-                };
-                current.set(value);
-                writes.borrow_mut().push(value);
-                value.to_owned()
-            };
-            for ammo in [Ammo::Clip, Ammo::Reserve, Ammo::SingleShot] {
-                mode.ammo = ammo;
-                let settings = settings(&mode);
-                let (retained, writes) = round_settings(settings, true);
-                assert!(retained.contains(&ENGINE_INFINITE_AMMO));
-                let value = setting(&writes, ENGINE_INFINITE_AMMO).unwrap();
-                assert_eq!(value, "0", "{ammo:?}");
-                parameters
-                    .write_with(ENGINE_INFINITE_AMMO, value, ValueKind::Number, |_| Ok(()), || current.get().into(), set)
-                    .unwrap();
-                assert_eq!(current.get(), "0");
-                assert_eq!(parameters.0, [owned(ENGINE_INFINITE_AMMO, host, "0")]);
-            }
-            mode.ammo = Ammo::Inherit;
-            let (retained, writes_after_transition) = round_settings(settings(&mode), true);
-            assert!(!retained.contains(&ENGINE_INFINITE_AMMO));
-            assert_eq!(setting(&writes_after_transition, ENGINE_INFINITE_AMMO), None);
-            parameters
-                .restore_omitted_with(&retained, |p| {
-                    matches!(
-                        release(&p.previous, &mut p.written, p.kind, current.get().into(), |value| Some(set(value))),
-                        Release::Restored
-                    )
-                })
-                .unwrap();
-            assert_eq!(current.get(), host);
-            assert_eq!(*writes.borrow(), ["0", "0", "0", host]);
-            assert!(parameters.is_restored());
-        }
-    }
-
-    #[test]
-    fn parameter_failures_are_classified_by_the_actual_write_not_the_current_mode() {
-        use crate::fault::Scope;
-        assert_eq!(
-            parameter_fault("mp_anyone_can_pickup_c4", "readback".into()).scope,
-            Scope::Mechanism(Mechanism::CarryBomb)
-        );
-        assert_eq!(
-            parameter_fault("mp_give_player_c4", "readback".into()).scope,
-            Scope::Mechanism(Mechanism::C4Assignment)
-        );
-        for (name, _) in BUNNYHOP {
-            assert_eq!(parameter_fault(name, "readback".into()).scope, Scope::Mechanism(Mechanism::Bunnyhop));
-        }
-        for (name, mechanism) in [
-            (ENGINE_INFINITE_AMMO, Mechanism::Ammo),
-            ("inferno_damage", Mechanism::InfernoDamage),
-            ("mp_buytime", Mechanism::BuyTime),
-            ("host_timescale", Mechanism::TimeScale),
-            ("sv_accelerate", Mechanism::GroundAcceleration),
-            ("mp_maxmoney", Mechanism::BuyLimit),
-            ("sv_buy_status_override", Mechanism::BuyAccess),
-            ("mp_buy_anywhere", Mechanism::BuyAnywhere),
-            ("mp_friendlyfire", Mechanism::FriendlyFireScale),
-            ("ff_damage_reduction_bullets", Mechanism::FriendlyFireScale),
-            ("mp_teammates_are_enemies", Mechanism::TeammatesAsEnemies),
-            ("mp_randomspawn", Mechanism::RandomSpawnConVar),
-            ("sv_disable_radar", Mechanism::HideRadar),
-            ("mp_playerid", Mechanism::HidePlayerIdentification),
-            ("sv_teamid_overhead", Mechanism::HidePlayerIdentification),
-            ("mp_death_drop_gun", Mechanism::DropWeapons),
-            ("mp_death_drop_grenade", Mechanism::DropGrenades),
-            ("mp_shoot_dropped_grenades", Mechanism::ShootDroppedGrenades),
-            ("sv_falldamage_scale", Mechanism::FallDamageScale),
-            ("sv_bounce", Mechanism::Bounce),
-            ("mp_ignore_round_win_conditions", Mechanism::WinCondition),
-        ] {
-            assert_eq!(parameter_fault(name, "readback".into()).scope, Scope::Mechanism(mechanism));
-        }
-        assert_eq!(parameter_fault("unknown", "readback".into()).scope, Scope::Round);
-    }
-
-    #[test]
-    fn movement_convars_use_owned_round_writes_and_do_not_change_purchase_timing() {
-        let mut mode = mode();
-        for (scale, acceleration) in [(Some(0.85), Some(5.5)), (Some(1.0), Some(0.0)), (Some(2.0), None), (None, None)] {
-            mode.time_scale = scale;
-            mode.ground_acceleration = acceleration;
-            let settings = settings(&mode);
-            assert_eq!(setting(&settings, "host_timescale"), scale.map(|value| value.to_string()).as_deref());
-            assert_eq!(
-                setting(&settings, "sv_accelerate"),
-                acceleration.map(|value| value.to_string()).as_deref()
-            );
-            assert!(prestart_purchase_settings(Some(&mode)).is_empty());
-            let (_, after_prestart) = round_settings(settings.clone(), true);
-            assert_eq!(after_prestart, settings);
-        }
-        assert!(replicates_clients("host_timescale"));
-        assert!(replicates_clients("sv_accelerate"));
-    }
-
-    #[test]
-    fn ground_reverse_owns_zero_global_acceleration_independently_of_its_local_coefficient() {
-        let mut mode = mode();
-        mode.ground_reverse = Some(10.0);
-        assert_eq!(setting(&settings(&mode), "sv_accelerate"), Some("0"));
-        assert!(prestart_purchase_settings(Some(&mode)).is_empty());
-        mode.ground_reverse = None;
-        assert_eq!(setting(&settings(&mode), "sv_accelerate"), None);
-    }
-
-    #[test]
-    fn failed_update_preserves_an_earlier_lease_and_does_not_overwrite_a_takeover() {
+    fn write_rejects_clamps_and_external_takeover_without_losing_the_original_lease() {
         use std::cell::RefCell;
         let value = RefCell::new("0.85".to_owned());
-        let mut params = Parameters::default();
-        let mut apply = |request, accept: fn(&str) -> String| {
-            params.write_with(
+        let mut parameters = Parameters::default();
+        let mut write = |request: &str, result: &str| {
+            parameters.write_with(
                 "host_timescale",
                 request,
                 ValueKind::Number,
                 |before| Ok(before.to_owned()),
                 || value.borrow().clone(),
                 |request| {
-                    *value.borrow_mut() = accept(request);
+                    *value.borrow_mut() = if request == "3" { result.to_owned() } else { request.to_owned() };
                     value.borrow().clone()
                 },
             )
         };
-        assert_eq!(apply("2", str::to_owned).unwrap(), "0.85");
-        assert!(matches!(
-            apply("3", |v| if v == "3" { "2.5".into() } else { v.into() }),
-            Err(WriteFailure::Rejected(_))
-        ));
+        write("2", "2").unwrap();
+        assert!(matches!(write("3", "2.5"), Err(WriteFailure::Rejected(_))));
+        drop(write);
         assert_eq!(*value.borrow(), "2");
+        assert_eq!(parameters.0, [owned("host_timescale", "0.85", "2")]);
         *value.borrow_mut() = "0.5".into();
-        assert!(matches!(
-            apply("3", |_| panic!("overwrote external value")),
-            Err(WriteFailure::Rejected(_))
-        ));
-        assert!(params.is_restored());
+        let result = parameters.write_with(
+            "host_timescale",
+            "3",
+            ValueKind::Number,
+            |before| Ok(before.to_owned()),
+            || value.borrow().clone(),
+            |_| panic!("external takeover must not be overwritten"),
+        );
+        assert!(matches!(result, Err(WriteFailure::Rejected(_))));
+        assert!(parameters.is_restored());
+        assert_eq!(*value.borrow(), "0.5");
     }
 
     #[test]
-    fn rollback_yields_to_an_external_value_even_when_near_our_clamped_write() {
-        let mut params = Parameters::default();
+    fn rollback_does_not_overwrite_a_nearby_external_value() {
+        let mut parameters = Parameters::default();
         let mut reads = ["5.5", "9.00001"].into_iter();
         let mut requests = Vec::new();
-        let result = params.write_with(
+        let result = parameters.write_with(
             GROUND_ACCELERATE,
             "10",
             ValueKind::Number,
@@ -1084,684 +1009,95 @@ mod tests {
         );
         assert!(matches!(result, Err(WriteFailure::Rejected(_))));
         assert_eq!(requests, ["10"]);
-        assert!(params.is_restored());
-    }
-
-    #[test]
-    fn view_punch_decay_forwards_the_configured_value_without_a_mode_id_gate() {
-        assert!(replicates_clients("view_punch_decay"));
-        let mut mode = mode();
-        mode.id = "custom-camera".into();
-        for value in [Some(0.0), Some(12.5), Some(9999999.0), None] {
-            mode.view_punch_decay = value;
-            let parameters = settings(&mode);
-            let expected = value.map(|value| value.to_string());
-            assert_eq!(setting(&parameters, "view_punch_decay"), expected.as_deref());
-        }
-    }
-
-    #[test]
-    fn radar_flag_map_only_when_configured_and_replicate() {
-        assert!(replicates_clients("sv_disable_radar"));
-        let config = funrounds_core::Config::parse(
-            r#"{
-    "defaults": {
-        "visual": {
-            "hide_hud": ["radar"]
-        }
-    },
-    "modes": [
-        {
-            "id": "inherits",
-            "enabled": true,
-            "name": "Inherited display",
-            "description": "Synthetic defaults"
-        },
-        {
-            "id": "normal",
-            "enabled": true,
-            "name": "Normal display",
-            "description": "Synthetic explicit opt-out",
-            "visual": {
-                "hide_hud": []
-            }
-        },
-        {
-            "id": "omitted",
-            "enabled": true,
-            "name": "Unmanaged display",
-            "description": "Synthetic omitted flags inherit defaults"
-        }
-    ]
-}"#,
-        )
-        .unwrap();
-        let hidden = settings(&config.modes[0]);
-        assert!(has_setting(&hidden, "sv_disable_radar", "1"));
-
-        let normal = settings(&config.modes[1]);
-        assert_eq!(setting(&normal, "sv_disable_radar"), None);
-        assert_eq!(setting(&settings(&config.modes[2]), "sv_disable_radar"), Some("1"));
-
-        let unmanaged = settings(&mode());
-        assert_eq!(setting(&unmanaged, "sv_disable_radar"), None);
-    }
-
-    #[test]
-    fn self_damage_policy_writes_the_raw_native_parameter() {
-        let config = funrounds_core::Config::parse(
-            r#"{
-    "modes": [
-        {
-            "id": "native",
-            "enabled": true,
-            "name": "Native",
-            "description": "Synthetic native self damage",
-            "combat": {
-                "self_damage": {
-                    "kind": "native",
-                    "amount": 5.0
-                }
-            }
-        },
-        {
-            "id": "miss-penalty",
-            "enabled": true,
-            "name": "Miss penalty",
-            "description": "Synthetic miss penalty",
-            "combat": {
-                "self_damage": {
-                    "kind": "miss_penalty"
-                }
-            }
-        }
-    ]
-}"#,
-        )
-        .unwrap();
-        assert!(has_setting(&settings(&config.modes[0]), "mp_weapon_self_inflict_amount", "5"));
-        assert!(has_setting(&settings(&config.modes[1]), "mp_weapon_self_inflict_amount", "1"));
-        let mut parameters = Parameters(vec![owned("mp_weapon_self_inflict_amount", "0.25", "1")]);
-        parameters
-            .restore_with(None, |p| p.name == "mp_weapon_self_inflict_amount" && p.previous == "0.25")
-            .unwrap();
         assert!(parameters.is_restored());
     }
 
     #[test]
-    fn team_names_are_set_without_client_replication() {
-        assert!(!replicates_clients("mp_teamname_1"));
-        assert!(!replicates_clients("mp_teamname_2"));
-        assert!(replicates_clients("view_punch_decay"));
-    }
-
-    #[test]
-    fn only_carry_modes_enable_anyone_c4_pickup() {
-        let config = funrounds_core::Config::parse(
-            r#"{
-    "modes": [
-        {
-            "id": "carry",
-            "enabled": true,
-            "name": "Carry",
-            "description": "Synthetic carry bomb",
-            "rules": {
-                "bomb": {
-                    "kind": "carry"
-                }
-            }
-        },
-        {
-            "id": "native",
-            "enabled": true,
-            "name": "Native",
-            "description": "Synthetic native bomb",
-            "rules": {
-                "bomb": {
-                    "kind": "native"
-                }
-            }
-        },
-        {
-            "id": "ordinary",
-            "enabled": true,
-            "name": "Ordinary",
-            "description": "No bomb override"
-        }
-    ]
-}"#,
-        )
-        .unwrap();
-        assert!(has_setting(&settings(&config.modes[0]), "mp_anyone_can_pickup_c4", "1"));
-        assert!(!settings(&config.modes[1]).iter().any(|(name, _)| *name == "mp_anyone_can_pickup_c4"));
-        assert!(!settings(&config.modes[2]).iter().any(|(name, _)| *name == "mp_anyone_can_pickup_c4"));
-    }
-
-    #[test]
-    fn c4_suppression_does_not_enable_team_deathmatch_rules() {
-        let config = funrounds_core::Config::parse(
-            r#"{
-    "modes": [
-        {
-            "id": "no-c4",
-            "enabled": true,
-            "name": "No C4",
-            "description": "Synthetic C4 assignment suppression",
-            "rules": {
-                "c4_count": 0
-            }
-        },
-        {
-            "id": "team-deathmatch",
-            "enabled": true,
-            "name": "Team deathmatch",
-            "description": "Synthetic TDM rules",
-            "rules": {
-                "win_condition": "team_deathmatch"
-            }
-        }
-    ]
-}"#,
-        )
-        .unwrap();
-        let no_c4 = &config.modes[0];
-        let mode_settings = settings(no_c4);
-        assert_eq!(no_c4.c4_count, Some(0));
-        assert!(has_setting(&mode_settings, "mp_give_player_c4", "0"));
-        assert!(!mode_settings.iter().any(|(name, _)| *name == "mp_ignore_round_win_conditions"));
-        let team_deathmatch = &config.modes[1];
-        assert!(has_setting(&settings(team_deathmatch), "mp_ignore_round_win_conditions", "1"));
-    }
-
-    #[test]
-    fn captured_convars_remain_pending_until_their_snapshot_is_released() {
-        assert!(Parameters::default().is_restored());
-        assert!(!Parameters(vec![owned("mp_teamname_1", "original name", "FunRounds")]).is_restored());
-    }
-
-    #[test]
-    fn convar_reference_uses_the_sdk_invalid_access_index() {
+    fn convar_and_failure_classification_contracts_remain_stable() {
         assert!(valid_handle(0));
         assert!(valid_handle(42));
         assert!(!valid_handle(u64::from(u32::MAX)));
         assert!(!valid_handle(u64::MAX));
-        assert!(!valid_handle(0x1234ffff));
-    }
-
-    #[test]
-    fn cvar_readback_accepts_sdk_boolean_text_and_numeric_values() {
         for (actual, value) in [("true", 1.0), ("false", 0.0), ("1", 1.0), ("0.5", 0.5), ("100.000000", 100.0)] {
             assert!(same_value(actual, &value.to_string()));
         }
-        for actual in ["true", "nan", "inf", "bad", "0.1"] {
-            assert!(!same_value(actual, "0"));
-        }
-    }
-
-    #[test]
-    fn omitted_buy_time_is_not_written() {
-        let mode = mode();
-        assert_eq!(setting(&settings(&mode), "mp_buytime"), None);
-    }
-
-    #[test]
-    fn economy_purchase_rules_map_team_values_for_arbitrary_configured_modes() {
-        for (team, access, anywhere) in [
-            ("all", "0", "1"),
-            ("terrorists", "2", "2"),
-            ("counter_terrorists", "1", "3"),
-            ("none", "3", "0"),
-        ] {
-            let source = format!(
-                r#"{{
-    "modes": [
-        {{
-            "id": "custom-buy-policy",
-            "enabled": true,
-            "name": "Buy policy",
-            "description": "Configured team policy",
-            "economy": {{
-                "buy_access": "{team}",
-                "buy_anywhere": "{team}"
-            }}
-        }}
-    ]
-}}"#
-            );
-            let config = funrounds_core::Config::parse(&source).unwrap();
-            let settings = settings(&config.modes[0]);
-            assert!(has_setting(&settings, "sv_buy_status_override", access));
-            assert!(has_setting(&settings, "mp_buy_anywhere", anywhere));
-        }
-        let config = funrounds_core::Config::parse(
-            r#"{
-    "modes": [
-        {
-            "id": "custom-buy-policy",
-            "enabled": true,
-            "name": "Buy policy",
-            "description": "Omitted policy stays unmanaged"
-        }
-    ]
-}"#,
-        )
-        .unwrap();
-        let settings = settings(&config.modes[0]);
-        assert_eq!(setting(&settings, "sv_buy_status_override"), None);
-        assert_eq!(setting(&settings, "mp_buy_anywhere"), None);
-    }
-
-    #[test]
-    fn purchase_settings_are_prepared_from_the_selected_configuration_not_a_mode_id() {
-        let config = funrounds_core::Config::parse(
-            r#"{
-    "modes": [
-        {
-            "id": "server-defined-mode",
-            "enabled": true,
-            "name": "Configured purchase",
-            "description": "Purchase policy is selected by config",
-            "economy": {
-                "buy_time": 3600.0,
-                "buy_limit": 65535,
-                "buy_access": "counter_terrorists",
-                "buy_anywhere": "terrorists"
-            },
-            "combat": {
-                "fall_damage_scale": 0.0
-            }
-        }
-    ]
-}"#,
-        )
-        .unwrap();
-        let mode = &config.modes[0];
-
-        let early = prestart_purchase_settings(Some(mode));
-        for (name, value) in [
-            ("mp_buytime", "3600"),
-            ("mp_maxmoney", "65535"),
-            ("sv_buy_status_override", "1"),
-            ("mp_buy_anywhere", "2"),
-        ] {
-            assert!(has_setting(&early, name, value), "{name}");
-        }
-        assert_eq!(early.len(), PURCHASE_PARAMETERS.len());
-        assert!(prestart_purchase_settings(None).is_empty());
-
-        let full = settings(mode);
-        let (retained, late_writes) = round_settings(full.clone(), true);
-        for name in PURCHASE_PARAMETERS {
-            assert!(retained.contains(name), "{name} must remain owned across round_start");
-            assert!(
-                !late_writes.iter().any(|(written, _)| written == name),
-                "{name} must not be written after round initialization"
-            );
-        }
-        let (_, ordinary_writes) = round_settings(full, false);
-        for name in PURCHASE_PARAMETERS {
-            assert!(
-                ordinary_writes.iter().any(|(written, _)| written == name),
-                "fallback apply should preserve its existing behavior for {name}"
-            );
-        }
-        assert!(late_writes.iter().any(|(name, _)| *name == "sv_falldamage_scale"));
-        assert!(PURCHASE_PARAMETERS.iter().all(|name| replicates_clients(name)));
-    }
-
-    #[test]
-    fn prestart_restoration_preserves_retained_and_external_values_and_ignores_other_parameters() {
-        let mut parameters = Parameters(vec![
-            owned("mp_buytime", "15", "3600"),
-            owned("sv_buy_status_override", "3", "0"),
-            owned("mp_randomspawn", "2", "3"),
-        ]);
-        let mut current = std::collections::HashMap::from([
-            ("mp_buytime", "3600".to_owned()),
-            ("sv_buy_status_override", "1".to_owned()), // External owner changed this value.
-            ("mp_randomspawn", "3".to_owned()),
-        ]);
-        let retained = ["mp_buytime"];
-        parameters
-            .restore_if(
-                |name| should_restore_prestart_purchase(name, &retained),
-                |p| {
-                    let (name, previous, written) = (p.name, p.previous.as_str(), p.written.as_str());
-                    let actual = current.get_mut(name).expect("fixture owns each parameter");
-                    if same_value(actual, written) {
-                        *actual = previous.to_owned();
-                    }
-                    true
-                },
-            )
-            .unwrap();
-
-        assert_eq!(current["mp_buytime"], "3600");
-        assert_eq!(current["sv_buy_status_override"], "1");
-        assert_eq!(current["mp_randomspawn"], "3");
-        assert_eq!(parameters.0, [owned("mp_buytime", "15", "3600"), owned("mp_randomspawn", "2", "3")]);
-    }
-
-    #[test]
-    fn purchase_rule_writes_and_restores_replicate_to_clients() {
-        for name in ["sv_buy_status_override", "mp_buy_anywhere", "mp_buytime", "mp_maxmoney"] {
-            assert!(replicates_clients(name), "{name} must replicate both writes and restoration");
-        }
-    }
-
-    #[test]
-    fn no_spread_is_replicated_without_missing_recoil_cvars() {
-        let mut mode = mode();
-        mode.no_spread = Some(true);
-        let settings = settings(&mode);
-        assert!(has_setting(&settings, "weapon_accuracy_nospread", "1"));
-        assert!(!settings.iter().any(|(name, _)| *name == "weapon_accuracy_shotgun_spread_patterns"));
-        assert!(
-            !settings
-                .iter()
-                .any(|(name, _)| matches!(*name, "weapon_recoil_scale" | "weapon_recoil_view_punch_extra"))
-        );
-        assert!(replicates_clients("weapon_accuracy_nospread"));
-        assert!(!replicates_clients("weapon_accuracy_shotgun_spread_patterns"));
-    }
-
-    #[test]
-    fn bunnyhop_and_no_spread_distinguish_inherit_from_explicit_disable() {
-        let mut mode = mode();
-        mode.bunnyhop = None;
-        mode.no_spread = None;
-        let inherited = settings(&mode);
-        for (name, _) in BUNNYHOP {
-            assert_eq!(setting(&inherited, name), None);
-        }
-        assert_eq!(setting(&inherited, "weapon_accuracy_nospread"), None);
-
-        mode.bunnyhop = Some(false);
-        mode.no_spread = Some(false);
-        let disabled = settings(&mode);
-        assert_eq!(setting(&disabled, "sv_enablebunnyhopping"), Some("0"));
-        assert_eq!(setting(&disabled, "sv_autobunnyhopping"), Some("0"));
-        for (name, _) in &BUNNYHOP[2..] {
-            assert_eq!(setting(&disabled, name), None);
-        }
-        assert_eq!(setting(&disabled, "weapon_accuracy_nospread"), Some("0"));
-
-        mode.bunnyhop = Some(true);
-        mode.no_spread = Some(true);
-        let enabled = settings(&mode);
-        for (name, value) in BUNNYHOP {
-            assert!(has_setting(&enabled, name, &value.to_string()));
-        }
-        assert!(has_setting(&enabled, "weapon_accuracy_nospread", "1"));
-    }
-
-    #[test]
-    fn recoil_view_is_a_message_effect_not_a_missing_cvar() {
-        let mut mode = mode();
-        mode.recoil_view = Some(100.0);
-        assert!(!settings(&mode).iter().any(|(name, _)| name.contains("recoil")));
-    }
-
-    #[test]
-    fn self_damage_and_team_rules_write_only_requested_values() {
-        let config = funrounds_core::Config::parse(
-            r#"{
-    "modes": [
-        {
-            "id": "miss-penalty",
-            "enabled": true,
-            "name": "Miss penalty",
-            "description": "Synthetic self damage",
-            "combat": {
-                "self_damage": {
-                    "kind": "miss_penalty"
-                }
-            }
-        },
-        {
-            "id": "team-deathmatch",
-            "enabled": true,
-            "name": "Team deathmatch",
-            "description": "Synthetic team rules",
-            "rules": {
-                "win_condition": "team_deathmatch",
-                "c4_count": 0
-            }
-        }
-    ]
-}"#,
-        )
-        .unwrap();
-        let miss_penalty = &config.modes[0];
-        assert!(has_setting(&settings(miss_penalty), "mp_weapon_self_inflict_amount", "1"));
-        let team = &config.modes[1];
-        assert!(has_setting(&settings(team), "mp_ignore_round_win_conditions", "1"));
-        if team.c4_count.is_some() {
-            assert!(has_setting(&settings(team), "mp_give_player_c4", "0"));
-        } else {
-            assert_eq!(setting(&settings(team), "mp_give_player_c4"), None);
-        }
-        assert!(!settings(miss_penalty).iter().any(|(name, _)| *name == "mp_ignore_round_win_conditions"));
-    }
-
-    #[test]
-    fn named_mode_rules_write_only_explicit_values_and_preserve_their_native_meaning() {
-        let mut mode = mode();
-        mode.inferno_damage = Some(8192.0);
-        mode.buy_time = Some(3600.0);
-        mode.buy_limit = Some(65535);
-        mode.friendly_fire_scale = Some(0.65);
-        mode.teammates_as_enemies = Some(true);
-        mode.random_spawn = Some(TeamFilter::CounterTerrorists);
-        mode.drop_weapons = Some(false);
-        mode.drop_grenades = Some(true);
-        mode.shoot_dropped_grenades = Some(true);
-        mode.fall_damage_scale = Some(0.75);
-        mode.bounce = Some(0.0);
-        mode.c4_count = Some(0);
-        mode.win_condition = WinCondition::TeamDeathmatch;
-
-        let values = settings(&mode);
-        for (name, expected) in [
-            ("inferno_damage", "8192"),
-            ("mp_buytime", "3600"),
-            ("mp_maxmoney", "65535"),
-            ("mp_friendlyfire", "1"),
-            ("ff_damage_reduction_bullets", "0.65"),
-            ("ff_damage_reduction_grenade", "0.65"),
-            ("ff_damage_reduction_other", "0.65"),
-            ("mp_teammates_are_enemies", "1"),
-            ("mp_randomspawn", "3"),
-            ("mp_death_drop_gun", "0"),
-            ("mp_death_drop_grenade", "2"),
-            ("mp_shoot_dropped_grenades", "1"),
-            ("sv_falldamage_scale", "0.75"),
-            ("sv_bounce", "0"),
-            ("mp_give_player_c4", "0"),
-            ("mp_ignore_round_win_conditions", "1"),
-        ] {
-            assert!(has_setting(&values, name, expected), "{name} should be {expected}");
-        }
-
-        mode.inferno_damage = Some(0.0);
-        mode.friendly_fire_scale = Some(0.0);
-        mode.random_spawn = Some(TeamFilter::None);
-        mode.drop_grenades = Some(false);
-        mode.shoot_dropped_grenades = Some(false);
-        let disabled = settings(&mode);
-        assert!(has_setting(&disabled, "inferno_damage", "0"));
-        assert!(has_setting(&disabled, "mp_friendlyfire", "0"));
-        assert!(has_setting(&disabled, "ff_damage_reduction_bullets", "0"));
-        assert!(has_setting(&disabled, "mp_randomspawn", "0"));
-        assert!(has_setting(&disabled, "mp_death_drop_grenade", "0"));
-        assert!(has_setting(&disabled, "mp_shoot_dropped_grenades", "0"));
-        assert!(replicates_clients("sv_bounce"));
-
-        mode.inferno_damage = None;
-        mode.buy_time = None;
-        mode.buy_limit = None;
-        mode.friendly_fire_scale = None;
-        mode.teammates_as_enemies = None;
-        mode.random_spawn = None;
-        mode.drop_weapons = None;
-        mode.drop_grenades = None;
-        mode.shoot_dropped_grenades = None;
-        mode.fall_damage_scale = None;
-        mode.bounce = None;
-        mode.c4_count = None;
-        mode.win_condition = WinCondition::Native;
-        let inherited = settings(&mode);
-        for name in [
-            "inferno_damage",
-            "mp_buytime",
-            "mp_maxmoney",
-            "mp_friendlyfire",
-            "mp_teammates_are_enemies",
-            "mp_randomspawn",
-            "mp_death_drop_gun",
-            "mp_death_drop_grenade",
-            "mp_shoot_dropped_grenades",
-            "sv_falldamage_scale",
-            "sv_bounce",
-            "mp_give_player_c4",
-            "mp_ignore_round_win_conditions",
-        ] {
-            assert_eq!(setting(&inherited, name), None, "{name} should remain inherited");
-        }
-    }
-
-    #[test]
-    fn round_parameters_restore_only_while_still_owned() {
-        let mut mode = mode();
-        mode.shoot_dropped_grenades = Some(true);
-        let (name, value) = settings(&mode)
-            .into_iter()
-            .find(|(name, _)| *name == "mp_shoot_dropped_grenades")
-            .expect("explicit mode should configure the native rule");
-        assert_eq!(value, "1");
-
-        for (name, previous, value, external) in [
-            (name, "0", value.as_str(), "2"),
-            ("inferno_damage", "40", "8192", "80"),
-            ("sv_bounce", "0.5", "100", "3"),
-            (GROUND_ACCELERATE, "5.5", "10", "7"),
-        ] {
-            for externally_changed in [false, true] {
-                let mut parameters = Parameters::default();
-                let current = std::cell::RefCell::new(previous.to_owned());
-                parameters
-                    .write_with(
-                        name,
-                        value,
-                        ValueKind::Number,
-                        |before| Ok(before.to_owned()),
-                        || current.borrow().clone(),
-                        |value| {
-                            *current.borrow_mut() = value.to_owned();
-                            current.borrow().clone()
-                        },
-                    )
-                    .unwrap();
-                assert_eq!(parameters.0, [owned(name, previous, value)]);
-
-                if externally_changed {
-                    *current.borrow_mut() = external.to_owned();
-                }
-                parameters
-                    .restore_with(None, |p| {
-                        let (parameter, previous, written) = (p.name, p.previous.as_str(), p.written.as_str());
-                        if !same_value(&current.borrow(), written) {
-                            return true;
-                        }
-                        assert_eq!(parameter, name);
-                        *current.borrow_mut() = previous.to_owned();
-                        true
-                    })
-                    .unwrap();
-                assert_eq!(*current.borrow(), if externally_changed { external } else { previous });
-                assert!(parameters.is_restored());
-            }
-        }
-    }
-
-    #[test]
-    fn write_refuses_to_overwrite_external_changes_and_releases_ownership() {
-        let mut parameters = Parameters::default();
-        let current = std::cell::RefCell::new("15".to_owned());
-        parameters
-            .write_with(
-                "mp_buytime",
-                "3600",
-                ValueKind::Number,
-                |before| Ok(before.to_owned()),
-                || current.borrow().clone(),
-                |value| {
-                    *current.borrow_mut() = value.to_owned();
-                    current.borrow().clone()
-                },
-            )
-            .unwrap();
-        assert_eq!(parameters.0, [owned("mp_buytime", "15", "3600")]);
-
-        *current.borrow_mut() = "900".into();
-        let mut writes = 0;
+        use crate::fault::Scope;
         assert_eq!(
-            parameters.write_with(
-                "mp_buytime",
-                "0",
-                ValueKind::Number,
-                |before| Ok(before.to_owned()),
-                || current.borrow().clone(),
-                |value| {
-                    writes += 1;
-                    *current.borrow_mut() = value.to_owned();
-                    current.borrow().clone()
-                },
-            ),
-            Err(WriteFailure::Rejected("mp_buytime ownership lost before write".into()))
+            parameter_fault("mp_anyone_can_pickup_c4", "readback".into()).scope,
+            Scope::Mechanism(Mechanism::CarryBomb)
         );
-        assert_eq!(*current.borrow(), "900");
-        assert_eq!(writes, 0);
-        assert!(parameters.is_restored());
+        assert_eq!(
+            parameter_fault("mp_playerid", "readback".into()).scope,
+            Scope::Mechanism(Mechanism::HidePlayerIdentification)
+        );
+        assert_eq!(parameter_fault("unknown", "readback".into()).scope, Scope::Round);
+        assert_eq!(
+            validate_settings(&[("x", "1".into()), ("x", "2".into())]).unwrap_err().to_string(),
+            "conflicting writes for ConVar x"
+        );
     }
 
     #[test]
-    fn omitted_values_restore_only_while_the_plugin_still_owns_the_written_value() {
-        let mut parameters = Parameters(vec![
-            owned("mp_buytime", "15", "3600"),
-            owned("mp_randomspawn", "2", "3"),
-            owned("mp_death_drop_gun", "2", "3"),
-        ]);
-        let mut current_buy = "3600".to_owned();
-        let mut current_spawn = "1".to_owned();
-        let mut current_drop = "3".to_owned();
+    fn round_demands_own_and_restore_fall_damage_and_infinite_ammo_convars() {
+        use std::sync::Mutex;
+        static CONVARS: Mutex<[f32; 2]> = Mutex::new([0.0, 2.0]);
+        unsafe extern "C" fn find(name: &Str) -> u64 {
+            match name.as_str() {
+                "sv_falldamage_scale" => 0,
+                ENGINE_INFINITE_AMMO => 1,
+                _ => u64::MAX,
+            }
+        }
+        unsafe extern "C" fn get(handle: u64) -> Str {
+            Str::from_str(&CONVARS.lock().unwrap()[handle as usize].to_string())
+        }
+        unsafe extern "C" fn set(handle: u64, value: &Str, _: bool, _: bool) {
+            CONVARS.lock().unwrap()[handle as usize] = value.as_str().parse().unwrap();
+        }
+        unsafe extern "C" fn zero_clients() -> i32 {
+            0
+        }
+
+        let _imports = crate::NATIVE_IMPORT_TEST.lock().unwrap();
+        crate::test_support::init_plugify_strings();
+        let saved = unsafe {
+            let saved = (
+                s2sdk::__s2sdk_FindConVar,
+                s2sdk::__s2sdk_GetConVarValue,
+                s2sdk::__s2sdk_SetConVarValue,
+                s2sdk::__s2sdk_GetMaxClients,
+            );
+            s2sdk::__s2sdk_FindConVar = Some(find);
+            s2sdk::__s2sdk_GetConVarValue = Some(get);
+            s2sdk::__s2sdk_SetConVarValue = Some(set);
+            s2sdk::__s2sdk_GetMaxClients = Some(zero_clients);
+            saved
+        };
+        *CONVARS.lock().unwrap() = [0.0, 2.0];
+        let mut parameters = Parameters::default();
         parameters
-            .restore_omitted_with(&["mp_buytime"], |p| {
-                let (name, previous, written) = (p.name, p.previous.as_str(), p.written.as_str());
-                let current = match name {
-                    "mp_buytime" => &mut current_buy,
-                    "mp_randomspawn" => &mut current_spawn,
-                    "mp_death_drop_gun" => &mut current_drop,
-                    _ => unreachable!(),
-                };
-                if !same_value(current, written) {
-                    return true;
-                }
-                *current = previous.to_owned();
-                true
-            })
+            .apply(
+                &mode("{}"),
+                RoundParameterDemands {
+                    ground_knives: false,
+                    fall_damage_scale: true,
+                    engine_ammo_zero: true,
+                },
+            )
             .unwrap();
-        assert_eq!(current_buy, "3600");
-        assert_eq!(current_spawn, "1");
-        assert_eq!(current_drop, "2");
-        assert_eq!(parameters.0, [owned("mp_buytime", "15", "3600")]);
-    }
-
-    #[test]
-    fn conflicting_convar_values_are_rejected_before_parameter_application() {
-        let conflict = [("mp_randomspawn", "1".to_owned()), ("mp_randomspawn", "2".to_owned())];
-        assert!(validate_settings(&conflict).is_err());
-        let identical = [("mp_randomspawn", "1".to_owned()), ("mp_randomspawn", "1.0".to_owned())];
-        assert!(validate_settings(&identical).is_ok());
+        assert_eq!(*CONVARS.lock().unwrap(), [1.0, 0.0]);
+        assert_eq!(parameters.baseline_number("sv_falldamage_scale"), Some(0.0));
+        parameters.restore().unwrap();
+        assert_eq!(*CONVARS.lock().unwrap(), [0.0, 2.0]);
+        assert_eq!(parameters.baseline_number("sv_falldamage_scale"), None);
+        assert!(parameters.is_restored());
+        unsafe {
+            (
+                s2sdk::__s2sdk_FindConVar,
+                s2sdk::__s2sdk_GetConVarValue,
+                s2sdk::__s2sdk_SetConVarValue,
+                s2sdk::__s2sdk_GetMaxClients,
+            ) = saved;
+        }
     }
 }

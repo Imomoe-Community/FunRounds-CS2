@@ -1,6 +1,7 @@
 // Copyright (C) 2026 Mai Ooizumi
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+#[cfg(feature = "legacy-v1-migrate")]
 use serde::Deserialize;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -34,24 +35,21 @@ impl ThirdPersonSettings {
     }
 }
 
+#[cfg(feature = "legacy-v1-migrate")]
 #[derive(Clone, Debug, Default, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct ThirdPersonInput {
-    #[serde(default, deserialize_with = "crate::config::present")]
-    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
+    #[serde(default, deserialize_with = "crate::jsonc::present")]
     distance: Option<f32>,
-    #[serde(default, deserialize_with = "crate::config::present")]
-    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
+    #[serde(default, deserialize_with = "crate::jsonc::present")]
     follow_eyes: Option<bool>,
-    #[serde(default, deserialize_with = "crate::config::present")]
-    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
+    #[serde(default, deserialize_with = "crate::jsonc::present")]
     clip_camera_offset: Option<bool>,
-    #[serde(default, deserialize_with = "crate::config::present")]
-    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
+    #[serde(default, deserialize_with = "crate::jsonc::present")]
     return_strength: Option<f32>,
 }
 
+#[cfg(feature = "legacy-v1-migrate")]
 impl ThirdPersonInput {
     pub(crate) fn resolve(self, base: ThirdPersonSettings) -> ThirdPersonSettings {
         ThirdPersonSettings {
@@ -63,12 +61,12 @@ impl ThirdPersonInput {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "legacy-v1-migrate"))]
 mod tests {
     use super::ThirdPersonSettings;
-    use crate::{Capabilities, Config};
+    use crate::Config;
 
-    const MINIMAL: &str = include_str!("../../../tests/fixtures/configs/minimal.jsonc");
+    const MINIMAL: &str = include_str!("migrate/fixtures/v1-minimal.jsonc");
 
     #[test]
     fn third_person_is_opt_in_fieldwise_inherited_and_can_be_cleared() {
@@ -215,37 +213,5 @@ mod tests {
             )
             .is_ok()
         );
-    }
-
-    #[test]
-    fn missing_third_person_capability_filters_only_modes_that_request_it() {
-        let config = Config::parse(
-            r#"{
-    "modes": [
-        {
-            "id": "synthetic",
-            "enabled": true,
-            "name": "Synthetic",
-            "description": "Minimal parser fixture",
-            "visual": {
-                "third_person": {}
-            }
-        }
-    ]
-}"#,
-        )
-        .unwrap();
-        assert!(Capabilities::default().missing_for(&config.modes[0]).contains(&"third_person"));
-        assert!(
-            !Capabilities {
-                third_person: true,
-                ..Capabilities::default()
-            }
-            .missing_for(&config.modes[0])
-            .contains(&"third_person")
-        );
-
-        let old = Config::parse(MINIMAL).unwrap();
-        assert!(!Capabilities::default().missing_for(&old.modes[0]).contains(&"third_person"));
     }
 }

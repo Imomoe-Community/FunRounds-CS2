@@ -10,13 +10,14 @@ impl Runtime {
             return Ok(None);
         }
         match action {
-            EngineAction::Upgrade(task, player, fallback)
+            EngineAction::Upgrade(task, player, fallback, plan)
                 if self
                     .effects
                     .get(&player.slot)
                     .is_some_and(|effect| effect.identity == task.player && !effect.equipment_restored()) =>
             {
-                self.engine_actions.push(EngineAction::Upgrade(*task, *player, fallback.clone()));
+                self.engine_actions
+                    .push(EngineAction::Upgrade(*task, *player, fallback.clone(), plan.clone()));
                 return Ok(None);
             }
             EngineAction::Presentation(task, player)
@@ -26,6 +27,15 @@ impl Runtime {
                     .is_some_and(|effect| effect.identity == task.player && effect.has_pending_loadout()) =>
             {
                 self.engine_actions.push(EngineAction::Presentation(*task, *player));
+                return Ok(None);
+            }
+            EngineAction::OverlayLoadout(task, player, equipment)
+                if self
+                    .effects
+                    .get(&player.slot)
+                    .is_some_and(|effect| effect.identity == task.player && !effect.equipment_restored()) =>
+            {
+                self.engine_actions.push(EngineAction::OverlayLoadout(*task, *player, equipment.clone()));
                 return Ok(None);
             }
             _ => {}
@@ -40,8 +50,8 @@ impl Runtime {
                 // Do not take a new snapshot of a pawn or controller value that is still owned.
                 if self.retired_effects.iter().any(|effect| {
                     effect.identity.pawn_handle == task.player.pawn_handle
-                        || (mode.fov.is_some()
-                            && effect.identity.same_connection(task.player)
+                        || (self.life_state(player.slot).is_some_and(|state| state.visual.fov.is_some())
+                            && effect.aborted_birth_connection().is_some_and(|owner| owner.same_connection(task.player))
                             && effect.owns_aborted_birth_fov(player.controller_handle))
                 }) {
                     self.engine_actions.push(EngineAction::Loadout(*task, *player, equipment.clone()));
@@ -54,62 +64,64 @@ impl Runtime {
                     .filter(|(life_task, _)| life_task == task)
                     .map(|(_, life)| life.attributes())
                     .ok_or_else(|| PlayerFailure::stale("birth attributes missing before loadout"))?;
-                let effect = Effect::capture(*player, task.player, task.round, &mode, attributes).inspect_err(|_| {
-                    self.equipment_lifecycle.abort_birth(*task);
-                })?;
+                let Some((_birth_task, layers, state)) = self.birth_layers.get(&player.slot).filter(|(birth_task, _, _)| birth_task == task) else {
+                    return Ok(None);
+                };
+                let effect =
+                    Effect::capture(*player, task.player, task.round, &mode, attributes, state.clone(), layers.clone()).inspect_err(|_| {
+                        self.equipment_lifecycle.abort_birth(*task);
+                    })?;
                 Some(PreparedEquipmentEffect {
                     map_epoch,
                     effect,
-                    mode,
                     upgrade: None,
                 })
             }
-            EngineAction::Upgrade(task, player, fallback) => {
-                if mode.kill_loadout.is_none() {
-                    return Ok(None);
-                }
+            EngineAction::Upgrade(task, player, fallback, plan) => {
                 let Some(effect) = self.effects.get(&player.slot).filter(|effect| effect.identity == task.player) else {
                     return Ok(None);
                 };
                 let tracked = tracked_upgrade_weapon(effect, *player);
-                let fallback = fallback.as_ref().and_then(|target| {
-                    if target.attacker != task.player {
-                        return None;
-                    }
-                    let valid = s2sdk::IsValidEntHandle(target.handle);
-                    if !valid {
-                        return None;
-                    }
-                    let owner = s2sdk::GetEntityOwner(target.handle);
-                    let inventory = s2sdk::GetClientWeapons(player.slot).iter().copied().collect::<Vec<_>>();
-                    let classname = s2sdk::GetEntityClassname(target.handle).to_string();
-                    let item_definition_reader =
-                        unsafe { crate::effects::__s2sdk_GetWeaponItemDefinition }.expect("required native ABI checked at startup");
-                    let item_definition = unsafe { item_definition_reader(target.handle) };
-                    kill_weapon_target_readback_matches(target, task.player, valid, owner, &inventory, &classname, item_definition)
-                        .then(|| target.clone())
-                });
+                let fallback = fallback
+                    .as_ref()
+                    .filter(|target| upgrade_target_current(*player, task.player, target))
+                    .cloned();
                 let Some(target) = tracked.or(fallback) else {
                     return Ok(None);
                 };
-                let Some(upgrade) = prepare_kill_loadout_upgrade(&mode, &mut self.rng, &target) else {
+                let Some(upgrade) = prepare_kill_loadout_upgrade(plan, &mut self.rng, &target) else {
                     return Ok(None);
                 };
                 self.effects.remove(&player.slot).map(|effect| PreparedEquipmentEffect {
                     map_epoch,
                     effect,
-                    mode,
                     upgrade: Some(upgrade),
                 })
             }
-            EngineAction::Presentation(task, player) => {
+            EngineAction::OverlayLoadout(task, player, _) => {
                 if self.effects.get(&player.slot).is_none_or(|effect| effect.identity != task.player) {
                     return Ok(None);
                 }
                 self.effects.remove(&player.slot).map(|effect| PreparedEquipmentEffect {
                     map_epoch,
                     effect,
-                    mode,
+                    upgrade: None,
+                })
+            }
+            EngineAction::Presentation(task, player) => {
+                let Some(effect) = self.effects.get_mut(&player.slot).filter(|effect| effect.identity == task.player) else {
+                    return Ok(None);
+                };
+                // A timed scale can be acquired between inspect and presentation.
+                if matches!(effect.potato_mine, Some(super::potato_mine::Fuse::Requested))
+                    && self.public_properties.scale_lease_active(player.pawn_handle)
+                {
+                    effect.cancel_unstarted_mine();
+                    return Ok(None);
+                }
+                self.effects.remove(&player.slot).map(|effect| PreparedEquipmentEffect {
+                    map_epoch,
+                    effect,
                     upgrade: None,
                 })
             }
@@ -127,14 +139,11 @@ impl Runtime {
             .chain(self.retired_effects.iter().filter(|effect| effect.birth_aborted()))
             .filter(|effect| effect.rollback_ready())
             .filter_map(|effect| {
-                let player = LivePlayer::resolve(effect.identity.slot)?;
+                let player = self.owned_live_player(effect.identity)?;
                 let task = PlayerTask {
                     player: effect.identity,
                     round: effect.round,
                 };
-                if effect.birth_aborted() && !self.birth_life_current(task) {
-                    return None;
-                }
                 Some(EngineAction::Rollback(task, player))
             })
             .collect()
@@ -194,13 +203,11 @@ impl Runtime {
             .is_some_and(|effect| effect.identity == task.player && effect.rollback_ready())
         {
             self.effects.remove(&slot)?
-        } else if self.birth_life_current(*task) {
+        } else {
             let index = self.retired_effects.iter().position(|effect| {
                 effect.birth_aborted() && effect.identity == task.player && effect.round == task.round && effect.rollback_ready()
             })?;
             self.retired_effects.swap_remove(index)
-        } else {
-            return None;
         };
         self.equipment_in_flight += 1;
         Some(effect)
@@ -236,27 +243,39 @@ impl Runtime {
             player: effect.identity,
             round: effect.round,
         };
-        let current = self.action_valid(action) && (!effect.birth_aborted() || self.birth_life_current(task));
+        let overlay_id = match action {
+            EngineAction::OverlayLoadout(_, _, request) => Some(request.id),
+            EngineAction::SettleLoadout(..) => effect.overlay_loadout_id(),
+            _ => None,
+        };
+        let current = if matches!(action, EngineAction::OverlayLoadout(..)) {
+            self.classic_round() && self.birth_life_current(task)
+        } else {
+            self.action_valid(action)
+        };
         if let EngineAction::SettleLoadout(task, _, handle) = action {
             self.settling_loadouts
                 .retain(|(queued, queued_handle, _)| queued != task || queued_handle != handle);
         }
         let slot = effect.identity.slot;
         let owns_slot = current && !self.effects.contains_key(&slot);
-        let birth = matches!(action, EngineAction::Loadout(..) | EngineAction::SettleLoadout(..));
+        let birth = overlay_id.is_none() && matches!(action, EngineAction::Loadout(..) | EngineAction::SettleLoadout(..));
         let accepted = owns_slot && matches!(&result, Ok(Ok(())));
+        let mut delivered_overlay = false;
         let mut presentation = None;
         if accepted && birth && !effect.has_pending_loadout() {
             effect.commit_birth();
+            self.equipment_lifecycle.commit_birth(task);
+            if let Some(scale) = effect.state.modifiers.body_scale
+                && let Err(error) = self.public_properties.set_grant_body_scale(task, Some(scale))
+            {
+                self.record_fault(error);
+            }
             if let EngineAction::Loadout(task, player, _) | EngineAction::SettleLoadout(task, player, _) = action {
                 if let Some(origin) = effect.ground_knife_origin.take() {
                     self.queue_ground_knives(*task, *player, origin);
                 }
-                if self
-                    .controller
-                    .current_mode()
-                    .is_some_and(|mode| mode.third_person.is_some() || mode.chicken_pose)
-                {
+                if effect.state.visual.third_person.is_some() || effect.state.mechanisms.chicken_pose.is_some() {
                     presentation = Some(EngineAction::Presentation(*task, *player));
                 }
             }
@@ -270,8 +289,22 @@ impl Runtime {
                     mode.id,
                     effect.attributes.health,
                     effect.attributes.armor,
-                    mode.gravity
+                    effect.state.modifiers.gravity
                 );
+            }
+        }
+        if let Some(id) = overlay_id {
+            if accepted && !effect.has_pending_loadout() {
+                effect.commit_overlay_loadout();
+                delivered_overlay = self.equipment_lifecycle.settle_overlay(task, id);
+            } else if !accepted {
+                effect.cancel_loadout(&mut self.equipment_lifecycle, owns_slot);
+                if owns_slot
+                    && let Some(request) = self.equipment_lifecycle.overlay_request(task).filter(|request| request.id == id).cloned()
+                    && let Some(player) = LivePlayer::resolve(slot)
+                {
+                    self.engine_actions.push(EngineAction::OverlayLoadout(task, player, request));
+                }
             }
         }
         // A failed birth was never published as a live effect. Retain only its
@@ -290,8 +323,11 @@ impl Runtime {
             if owns_slot && !effect.birth_aborted() {
                 let completed_birth = accepted && birth && !effect.has_pending_loadout();
                 self.effects.insert(slot, effect);
-                if completed_birth {
-                    self.sync_movement_mutators(slot);
+                if delivered_overlay {
+                    self.finish_boss_skill_delivery(task);
+                }
+                if completed_birth && let Some(player) = LivePlayer::resolve(slot) {
+                    self.queue_rule_event(player, None, funrounds_core::v2::RuleEvent::Spawn, Default::default());
                 }
             } else {
                 self.retired_effects.push(effect);
@@ -308,15 +344,26 @@ impl Runtime {
     pub(super) fn restore_retired_equipment(&mut self, index: usize, round_transition: bool) -> Result<(), Fault> {
         let effect = &self.retired_effects[index];
         let same_life = self.players.identity(effect.identity.slot) == Some(effect.identity);
-        let current = effect.birth_aborted()
-            && self.birth_life_current(PlayerTask {
-                player: effect.identity,
-                round: effect.round,
-            });
-        let same_connection = self
-            .players
-            .connection_identity(effect.identity.slot)
-            .is_some_and(|identity| identity.same_connection(effect.identity));
+        let current = effect.birth_aborted() && self.owned_live_player(effect.identity).is_some();
+        if effect.birth_aborted()
+            && !current
+            && (effect.has_aborted_birth_vitals()
+                || self
+                    .pending_takeovers
+                    .iter()
+                    .copied()
+                    .any(|takeover| takeover.covers_aborted_birth(effect) && self.takeover_current(takeover)))
+            && crate::game::pawn_is_living(effect.identity.pawn_handle as i32)
+        {
+            // The verified pawn can outlive both slot bindings, even before a takeover event.
+            // Keep its rollback without writing through an unverified slot.
+            return Ok(());
+        }
+        let same_connection = effect.aborted_birth_connection().is_some_and(|owner| {
+            self.players
+                .connection_identity(owner.slot)
+                .is_some_and(|identity| identity.same_connection(owner))
+        });
         restore_or_retain(&mut self.retired_effects, index, |effect| {
             if effect.pawn_properties_retired() {
                 let keep_vitals = !round_transition && same_life && effect.owns_live_pawn();

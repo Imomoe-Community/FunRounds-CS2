@@ -17,9 +17,9 @@ SPEC.loader.exec_module(ci)
 class CITests(unittest.TestCase):
     def test_business_files_do_not_embed_machine_specific_paths(self):
         pattern = re.compile(r"(?<!\w)[A-Za-z]:[/\\]|/(?:home|Users)/[^/\s]+/")
-        for directory in ("crates", "bindings", "configs", "tests"):
+        for directory in ("crates", "bindings", "configs", "runtime", "tests", "ui-addon"):
             for path in (ci.ROOT / directory).rglob("*"):
-                if path.is_file() and path.suffix in (".rs", ".cpp", ".hpp", ".asm", ".toml", ".txt", ".pplugin", ".json", ".jsonc"):
+                if path.is_file() and path.suffix in (".rs", ".cpp", ".hpp", ".asm", ".toml", ".txt", ".pplugin", ".json", ".jsonc", ".xml", ".css"):
                     self.assertIsNone(pattern.search(path.read_text("utf-8")), str(path.relative_to(ci.ROOT)))
 
     def setUp(self):
@@ -41,15 +41,17 @@ class CITests(unittest.TestCase):
             for name in ("funrounds-core", "funrounds-plugin")
         ))
         self.write("crates/funrounds-core/src/lib.rs", f'pub const VERSION: &str = "{version}";\n')
-        main = {"version": version, "dependencies": [{"name": "s2sdk", "constraints": "=3.5.2"},
-                {"name": "imomoe_native_base", "constraints": ">=0.5.1"}]}
+        main = {"version": version, "dependencies": [{"name": "s2sdk", "constraints": ">=3.5.2"},
+                {"name": "imomoe_native_base", "constraints": ">=0.8.0"}]}
         self.write("packaging/funrounds.pplugin", json.dumps(main))
         self.write("bindings/s2sdk.pplugin", '{"version":"3.5.2"}')
-        self.write("bindings/imomoe_native_base.pplugin", '{"version":"0.5.1"}')
-        self.write("configs/funrounds.example.jsonc", '{"modes": []}')
+        self.write("bindings/imomoe_native_base.pplugin", '{"version":"0.8.0"}')
+        self.write("runtime/s2sdk.json", '{"version":"3.5.2"}')
+        self.write("runtime/rust-module.json", '{"version":"1.3.0","linux_library_prefix":"lib"}')
+        self.write("configs/funrounds.example.jsonc", '{"schema_version": 2, "modes": []}')
         for language in ("zh-CN", "en"):
             self.write(f"configs/i18n/{language}.jsonc", '{"messages":{"mode.example.name":"Example"}}')
-        for schema in ("funrounds", "i18n", "modes"):
+        for schema in ("funrounds", "i18n", "modes", "presets", "world_presets"):
             self.write(f"configs/schemas/{schema}.schema.json", "{}")
         self.write("LICENSE", "License")
         self.write("licenses/dependency.txt", "Dependency notice")
@@ -113,13 +115,16 @@ class CITests(unittest.TestCase):
         self.assertTrue(ci.version_changed({"before": before}, "1.2.3", self.root))
 
     def test_package_contains_only_funrounds_and_its_public_resources(self):
-        for platform, (rust_name, rust_entry) in ci.PLATFORMS.items():
+        for platform, rust_name in ci.PLATFORMS.items():
             with self.subTest(platform=platform):
+                rust_entry = "funrounds_plugin.dll" if platform == "windows-x64" else "libfunrounds_plugin.so"
                 self.write(f"target/release/{rust_name}", "binary")
                 self.write("target/release/libplugify-plugin-s2sdk.so", "stale SDK binary")
                 self.write("target/release/imomoe-native-base.dll", "unrelated plugin")
                 self.write("configs/fr_players.jsonc", "private preferences")
                 self.write("configs/funrounds.jsonc", "private modes")
+                self.write("configs/presets/private.jsonc", "private preset")
+                self.write("configs/world_presets/private.jsonc", "private world preset")
                 self.write("docs/private.txt", "not an artifact")
                 archive = ci.package(platform, self.root / "dist", self.root)
                 with zipfile.ZipFile(archive) as bundle:
@@ -130,7 +135,7 @@ class CITests(unittest.TestCase):
                     )
                     self.assertIn("licenses/dependency.txt", names)
                     self.assertIn("addons/plugify/configs/funrounds/funrounds.example.jsonc", names)
-                    for schema in ("funrounds", "i18n", "modes"):
+                    for schema in ("funrounds", "i18n", "modes", "presets", "world_presets"):
                         self.assertIn(f"addons/plugify/configs/funrounds/schemas/{schema}.schema.json", names)
                     for language in ("zh-CN", "en"):
                         self.assertIn(f"addons/plugify/configs/funrounds/i18n/{language}.jsonc", names)
@@ -142,9 +147,12 @@ class CITests(unittest.TestCase):
         self.assertFalse((self.root / "dist").exists())
 
     def test_metadata_rejects_runtime_sdk_mismatch(self):
-        self.write("bindings/s2sdk.pplugin", '{"version":"3.0.0"}')
-        with self.assertRaisesRegex(ValueError, "S2SDK runtime dependency"):
-            ci.metadata(self.root)
+        for path in ("bindings/s2sdk.pplugin", "runtime/s2sdk.json"):
+            with self.subTest(path=path):
+                self.make_repo()
+                self.write(path, '{"version":"3.0.0"}')
+                with self.assertRaisesRegex(ValueError, "S2SDK runtime dependency"):
+                    ci.metadata(self.root)
 
     def test_package_rejects_missing_config_resources(self):
         self.write("target/release/funrounds_plugin.dll", "binary")
@@ -184,9 +192,11 @@ class CITests(unittest.TestCase):
         self.assertIn("--draft", create)
         self.assertIn("b" * 40, create)
         notes = create[create.index("--notes") + 1]
-        self.assertIn("s2sdk =3.5.2", notes)
-        self.assertIn("imomoe_native_base >=0.5.1", notes)
-        self.assertIn(f"{ci.NATIVE_BASE_RELEASES}/tag/v0.5.1", notes)
+        self.assertIn("Rust language module 1.3.0", notes)
+        self.assertIn("s2sdk >=3.5.2", notes)
+        self.assertIn("imomoe_native_base >=0.8.0", notes)
+        self.assertIn(f"{ci.NATIVE_BASE_RELEASES}/tag/v0.8.0", notes)
+        self.assertIn("schema v2", notes)
         self.assertIn("--draft=false", publish)
         self.assertIn("--prerelease=false", publish)
 

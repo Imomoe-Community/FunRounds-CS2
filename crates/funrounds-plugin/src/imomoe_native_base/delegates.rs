@@ -8,6 +8,18 @@ use super::enums::*;
 #[allow(unused_imports)]
 use plugify::{Arr, Mat4x4, Str, Var, Vec2, Vec3, Vec4};
 
+/// Game-thread click from the current recipient of a captured HUD. The button ID is a client claim; validate it against the active view before running an action.
+#[allow(unused)]
+pub type HudClickCallback = unsafe extern "C" fn(u64, i32, &Str);
+
+/// Game-thread close notification after the HUD ID is retired. Reasons: 0 Explicit, 1 Replaced, 2 Death, 3 TeamChange, 4 PawnChange, 5 Disconnect, 6 MapEnd, 7 OwnerUnload, 8 ProviderUnload, 9 EntityRemoved.
+#[allow(unused)]
+pub type HudClosedCallback = unsafe extern "C" fn(u64, i32, i32);
+
+/// Game-thread activation of the captured menu's footer toggle.
+#[allow(unused)]
+pub type CustomHudMenuToggleCallback = unsafe extern "C" fn(i32, u32);
+
 #[allow(unused)]
 pub type NativeWeaponCommandCallback = unsafe extern "C" fn(i32, i32);
 
@@ -64,3 +76,7 @@ pub type HealthshotCanUseCallback = unsafe extern "C" fn(i32, i32) -> i32;
 /// Reports the completed native healthshot effect for exact pawn and inventory-weapon handles.
 #[allow(unused)]
 pub type HealthshotEffectCallback = unsafe extern "C" fn(i32, i32);
+
+/// Synchronous pre-command assist decision for one live player pawn after suppression masks are computed.
+#[allow(unused)]
+pub type CommandAssistCallback = unsafe extern "C" fn(i32, u64, u64, &mut f32, &mut f32, &mut u64, &mut u64) -> u32;

@@ -4,7 +4,6 @@
 use super::input::*;
 
 #[derive(Clone, Debug, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(untagged)]
 pub(super) enum PeriodicSettingInput {
     Enabled(bool),
@@ -12,21 +11,15 @@ pub(super) enum PeriodicSettingInput {
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(default, deny_unknown_fields)]
-#[cfg_attr(feature = "schema", schemars(transform = super::schema::periodic_setting))]
 pub(super) struct PeriodicSettingFields {
     #[serde(default, deserialize_with = "crate::config::present")]
-    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
     pub(super) interval_seconds: Option<f32>,
     #[serde(default, deserialize_with = "crate::config::present")]
-    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
     pub(super) values: Option<Vec<f32>>,
     #[serde(default, deserialize_with = "crate::config::present")]
-    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
     pub(super) min: Option<f32>,
     #[serde(default, deserialize_with = "crate::config::present")]
-    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
     pub(super) max: Option<f32>,
 }
 
@@ -58,14 +51,11 @@ impl PeriodicSettingInput {
 }
 
 #[derive(Debug, Default, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(default, deny_unknown_fields)]
 pub(super) struct MovementInput {
     /// Gravity multiplier in `(0, 10]` (`1.0` is native gravity).
-    #[cfg_attr(feature = "schema", schemars(transform = super::schema::movement_multiplier))]
     pub(super) gravity: Leaf<f32>,
     /// Movement speed multiplier in `(0, 10]` (`1.0` is native speed).
-    #[cfg_attr(feature = "schema", schemars(transform = super::schema::movement_multiplier))]
     pub(super) speed: Leaf<f32>,
     /// Enable automatic bunnyhopping (`null` leaves host value unchanged).
     pub(super) bunnyhop: Leaf<Option<bool>>,

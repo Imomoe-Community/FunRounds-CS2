@@ -6,17 +6,15 @@ use crate::{
     capability::Probe,
     projectiles::{FanLaunch, forward},
 };
-use funrounds_core::KnifeFan;
+use funrounds_core::v2::KnifeFanSettings;
 use plugify::Vec3;
 
 // SourceSDK MASK_SHOT: world geometry, windows, hitboxes and player bodies.
 const SHOT_MASK: i32 = 0x1c_1003;
-const RANGE: f32 = 256.0;
 
 pub(super) fn probe(knives: Probe) -> Probe {
     let mut probe = crate::effects::weapon_rules::knife_fan_input_probe();
     probe.include(knives);
-    probe.require(shooting::teammates_are_friendly().is_ok(), "convar:mp_teammates_are_enemies");
     crate::capability::imports!(probe; __s2sdk_TraceLine, __s2sdk_GetMaxClients, __s2sdk_GetClientAbsOrigin);
     probe
 }
@@ -74,7 +72,7 @@ fn waist_position(feet: Vec3, eyes: Vec3) -> Vec3 {
     }
 }
 
-fn target(player: LivePlayer, muzzle: Vec3, friendly: bool) -> Option<(i32, Vec3)> {
+fn target(player: LivePlayer, muzzle: Vec3, friendly: bool, range: f32) -> Option<(i32, Vec3)> {
     let team = s2sdk::GetClientTeam(player.slot) as i32;
     let mut candidates = (0..s2sdk::GetMaxClients())
         .filter(|&slot| slot != player.slot)
@@ -87,7 +85,7 @@ fn target(player: LivePlayer, muzzle: Vec3, friendly: bool) -> Option<(i32, Vec3
             let at = waist_position(s2sdk::GetClientAbsOrigin(victim.slot), s2sdk::GetClientEyePosition(victim.slot));
             let delta = offset(muzzle, at);
             let squared = delta.x * delta.x + delta.y * delta.y + delta.z * delta.z;
-            (0.0 < squared && squared <= RANGE * RANGE).then_some((squared, victim.slot, victim.pawn_handle, at))
+            (0.0 < squared && squared <= range * range).then_some((squared, victim.slot, victim.pawn_handle, at))
         })
         .collect::<Vec<_>>();
     candidates.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
@@ -120,7 +118,7 @@ fn shot(player: LivePlayer, weapon: i32, muzzle: Vec3, target: Option<i32>, angl
     })
 }
 
-pub(super) fn launches(player: LivePlayer, weapon: i32, settings: KnifeFan, diagnostics: bool) -> Result<Vec<FanLaunch>, Fault> {
+pub(super) fn launches(player: LivePlayer, weapon: i32, settings: KnifeFanSettings, diagnostics: bool) -> Result<Vec<FanLaunch>, Fault> {
     let muzzle = waist_position(s2sdk::GetClientAbsOrigin(player.slot), s2sdk::GetClientEyePosition(player.slot));
     let yaw = s2sdk::GetClientEyeAngles(player.slot).y;
     let failure = |error| {
@@ -130,21 +128,26 @@ pub(super) fn launches(player: LivePlayer, weapon: i32, settings: KnifeFan, diag
             format!("pawn={} knife={weapon}: {error}", player.pawn_handle),
         )
     };
-    let enemy = match shooting::teammates_are_friendly() {
-        Ok(friendly) => target(player, muzzle, friendly),
+    let enemy = settings.auto_aim_range.and_then(|range| match shooting::teammates_are_friendly() {
+        Ok(friendly) => target(player, muzzle, friendly, range),
         Err(error) => {
             if diagnostics {
                 crate::logging::emit!(Warn, "combat", "{}", failure(error).to_string());
             }
             None
         }
-    };
+    });
     let mut all = Vec::with_capacity(usize::from(settings.knives) + usize::from(enemy.is_some()));
     for (target, aim) in ring_angles(yaw, settings.knives)
         .map(|aim| (None, aim))
         .chain(enemy.map(|(target, aim)| (Some(target), aim)))
     {
-        all.push(shot(player, weapon, muzzle, target, aim).ok_or_else(|| failure("could not trace the fan muzzle"))?);
+        if let Some(launch) = shot(player, weapon, muzzle, target, aim) {
+            all.push(launch);
+        }
+    }
+    if all.is_empty() {
+        return Err(failure("all fan muzzles were blocked or unavailable"));
     }
     Ok(all)
 }

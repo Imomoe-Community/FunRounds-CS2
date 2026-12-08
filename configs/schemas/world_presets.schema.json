@@ -1,0 +1,255 @@
+{
+  "$defs": {
+    "DrawRangeInput": {
+      "additionalProperties": false,
+      "properties": {
+        "integer": {
+          "default": false,
+          "type": "boolean"
+        },
+        "max": {
+          "format": "float",
+          "type": "number"
+        },
+        "min": {
+          "format": "float",
+          "type": "number"
+        }
+      },
+      "required": [
+        "min",
+        "max"
+      ],
+      "type": "object"
+    },
+    "DrawValueOffloat": {
+      "anyOf": [
+        {
+          "format": "float",
+          "type": "number"
+        },
+        {
+          "$ref": "#/$defs/DrawRangeInput"
+        },
+        {
+          "items": {
+            "$ref": "#/$defs/WeightedEntryInput"
+          },
+          "type": "array"
+        }
+      ]
+    },
+    "MutatorKey": {
+      "enum": [
+        "speed",
+        "gravity",
+        "friction",
+        "ground_acceleration",
+        "big_head",
+        "self_push"
+      ],
+      "type": "string"
+    },
+    "WeightedEntryInput": {
+      "anyOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "value": {
+              "format": "float",
+              "type": "number"
+            },
+            "weight": {
+              "default": 1,
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "value"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "integer": {
+              "default": false,
+              "type": "boolean"
+            },
+            "max": {
+              "format": "float",
+              "type": "number"
+            },
+            "min": {
+              "format": "float",
+              "type": "number"
+            },
+            "weight": {
+              "default": 1,
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "min",
+            "max"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "WorldPresetInput": {
+      "additionalProperties": false,
+      "properties": {
+        "bounce": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DrawValueOffloat"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "description": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "description_key": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "friction": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DrawValueOffloat"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "ground_acceleration": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DrawValueOffloat"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "mutator_key": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/MutatorKey"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "name": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name_key": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tags": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "time_scale": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DrawValueOffloat"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "weight": {
+          "default": 1,
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "WorldPresetsWrapped": {
+      "additionalProperties": false,
+      "properties": {
+        "$schema": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "world_presets": {
+          "additionalProperties": {
+            "$ref": "#/$defs/WorldPresetInput"
+          },
+          "propertyNames": {
+            "not": {
+              "enum": [
+                "$schema",
+                "presets",
+                "world_presets"
+              ]
+            }
+          },
+          "type": "object"
+        }
+      },
+      "required": [
+        "world_presets"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "anyOf": [
+    {
+      "$ref": "#/$defs/WorldPresetsWrapped"
+    },
+    {
+      "additionalProperties": {
+        "$ref": "#/$defs/WorldPresetInput"
+      },
+      "propertyNames": {
+        "not": {
+          "enum": [
+            "$schema",
+            "presets",
+            "world_presets"
+          ]
+        }
+      },
+      "type": "object"
+    }
+  ],
+  "title": "WorldPresetsFragmentInput"
+}

@@ -1,0 +1,60 @@
+<root>
+	<styles>
+		<include src="s2r://panorama/styles/custom_game/imomoe_ui/menu.vcss_c" />
+	</styles>
+	<Panel class="menu-screen" hittest="false">
+		<Panel id="MenuRoot" class="menu-card hidden" hittest="false">
+			<Panel class="menu-header" hittest="false">
+				<Label id="Title" class="menu-title" hittest="false" text="{s:title}" />
+				<Label id="Subtitle" class="menu-subtitle" hittest="false" text="{s:subtitle}" />
+			</Panel>
+			<Panel class="menu-list" hittest="false">
+				<Button id="Item1" class="menu-row hidden">
+					<Label id="ItemText1" class="menu-row-text" hittest="false" text="{s:item_1}" />
+				</Button>
+				<Button id="Item2" class="menu-row hidden">
+					<Label id="ItemText2" class="menu-row-text" hittest="false" text="{s:item_2}" />
+				</Button>
+				<Button id="Item3" class="menu-row hidden">
+					<Label id="ItemText3" class="menu-row-text" hittest="false" text="{s:item_3}" />
+				</Button>
+				<Button id="Item4" class="menu-row hidden">
+					<Label id="ItemText4" class="menu-row-text" hittest="false" text="{s:item_4}" />
+				</Button>
+				<Button id="Item5" class="menu-row hidden">
+					<Label id="ItemText5" class="menu-row-text" hittest="false" text="{s:item_5}" />
+				</Button>
+				<Button id="Item6" class="menu-row hidden">
+					<Label id="ItemText6" class="menu-row-text" hittest="false" text="{s:item_6}" />
+				</Button>
+				<Button id="Item7" class="menu-row hidden">
+					<Label id="ItemText7" class="menu-row-text" hittest="false" text="{s:item_7}" />
+				</Button>
+				<Button id="Item8" class="menu-row hidden">
+					<Label id="ItemText8" class="menu-row-text" hittest="false" text="{s:item_8}" />
+				</Button>
+			</Panel>
+			<Label id="PassiveHint" class="menu-passive-hint hidden" hittest="false" text="{s:passive_hint}" />
+			<Button id="FooterToggle" class="menu-toggle hidden">
+				<Panel class="menu-toggle-box" hittest="false">
+					<Panel class="menu-toggle-check" hittest="false" />
+				</Panel>
+				<Label id="FooterToggleText" class="menu-toggle-text" hittest="false" text="{s:footer_toggle}" />
+			</Button>
+			<Panel class="menu-footer" hittest="false">
+				<Button id="Previous" class="menu-nav hidden">
+					<Label id="PreviousText" hittest="false" text="{s:previous}" />
+				</Button>
+				<Button id="Next" class="menu-nav hidden">
+					<Label id="NextText" hittest="false" text="{s:next}" />
+				</Button>
+				<Button id="Back" class="menu-nav hidden">
+					<Label id="BackText" hittest="false" text="{s:back}" />
+				</Button>
+				<Button id="Close" class="menu-nav hidden">
+					<Label id="CloseText" hittest="false" text="{s:close}" />
+				</Button>
+			</Panel>
+		</Panel>
+	</Panel>
+</root>

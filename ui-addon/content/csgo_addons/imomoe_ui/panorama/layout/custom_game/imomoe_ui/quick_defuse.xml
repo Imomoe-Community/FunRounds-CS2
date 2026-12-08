@@ -1,0 +1,39 @@
+<root>
+	<styles>
+		<include src="s2r://panorama/styles/custom_game/imomoe_ui/quick_defuse.vcss_c" />
+	</styles>
+	<Panel class="qd-screen" hittest="false">
+		<Panel id="QuickDefuseRoot" class="qd-card hidden" hittest="false">
+			<Panel class="qd-header" hittest="false">
+				<Panel class="qd-title-row" hittest="false">
+					<Label id="Badge" class="qd-badge" hittest="false" text="{s:badge}" />
+					<Label id="Title" class="qd-title" hittest="false" text="{s:title}" />
+				</Panel>
+				<Label id="Subtitle" class="qd-subtitle" hittest="false" text="{s:subtitle}" />
+			</Panel>
+			<Panel class="qd-wires" hittest="false">
+				<Button id="WireBlue" class="qd-wire wire-blue">
+					<Panel class="qd-wire-bar" hittest="false" />
+					<Label id="WireBlueText" class="qd-wire-label" hittest="false" text="{s:wire_blue}" />
+				</Button>
+				<Button id="WireYellow" class="qd-wire wire-yellow">
+					<Panel class="qd-wire-bar" hittest="false" />
+					<Label id="WireYellowText" class="qd-wire-label" hittest="false" text="{s:wire_yellow}" />
+				</Button>
+				<Button id="WireRed" class="qd-wire wire-red">
+					<Panel class="qd-wire-bar" hittest="false" />
+					<Label id="WireRedText" class="qd-wire-label" hittest="false" text="{s:wire_red}" />
+				</Button>
+				<Button id="WireGreen" class="qd-wire wire-green">
+					<Panel class="qd-wire-bar" hittest="false" />
+					<Label id="WireGreenText" class="qd-wire-label" hittest="false" text="{s:wire_green}" />
+				</Button>
+			</Panel>
+			<Panel class="qd-footer" hittest="false">
+				<Button id="Ignore" class="qd-ignore">
+					<Label id="IgnoreText" class="qd-ignore-text" hittest="false" text="{s:ignore}" />
+				</Button>
+			</Panel>
+		</Panel>
+	</Panel>
+</root>

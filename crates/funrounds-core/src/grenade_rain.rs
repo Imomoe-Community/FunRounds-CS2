@@ -14,7 +14,9 @@ pub enum GrenadeRainAttribution {
     Target,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(default, deny_unknown_fields)]
 pub struct GrenadeRainSettings {
     pub grenades: GrenadeSet,
     pub interval_seconds: f32,
@@ -37,32 +39,27 @@ impl Default for GrenadeRainSettings {
     }
 }
 
+#[cfg(feature = "legacy-v1-migrate")]
 #[derive(Clone, Copy, Debug, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub(crate) struct GrenadeRainInput {
     /// Select grenade types to draw uniformly per target (default: molotov).
-    #[serde(default, deserialize_with = "crate::config::present")]
-    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
+    #[serde(default, deserialize_with = "crate::jsonc::present")]
     grenades: Option<GrenadeSet>,
-    #[serde(default, deserialize_with = "crate::config::present")]
-    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
+    #[serde(default, deserialize_with = "crate::jsonc::present")]
     interval_seconds: Option<f32>,
-    #[serde(default, deserialize_with = "crate::config::present")]
-    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
+    #[serde(default, deserialize_with = "crate::jsonc::present")]
     targets: Option<u8>,
     /// Downward launch speed in units/second (default 100).
-    #[serde(default, deserialize_with = "crate::config::present")]
-    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null, range(min = 1)))]
+    #[serde(default, deserialize_with = "crate::jsonc::present")]
     fall_speed: Option<f32>,
-    #[serde(default, deserialize_with = "crate::config::present")]
-    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
+    #[serde(default, deserialize_with = "crate::jsonc::present")]
     attribution: Option<GrenadeRainAttribution>,
-    #[serde(default, deserialize_with = "crate::config::present")]
-    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
+    #[serde(default, deserialize_with = "crate::jsonc::present")]
     force_self_damage: Option<bool>,
 }
 
+#[cfg(feature = "legacy-v1-migrate")]
 impl GrenadeRainInput {
     pub(crate) fn resolve(self, base: Option<GrenadeRainSettings>) -> Result<GrenadeRainSettings, String> {
         let base = base.unwrap_or_default();

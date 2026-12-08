@@ -1,7 +1,7 @@
 // Copyright (C) 2026 Mai Ooizumi
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-use funrounds_core::{Capabilities, GrenadeKind, GrenadeSet, PlayerIdentity};
+use funrounds_core::{Capabilities, GrenadeKind, PlayerIdentity};
 use std::fmt;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -36,12 +36,14 @@ pub enum Mechanism {
     RecoilView,
     RecoilImpulse,
     TeamFlash,
-    FastSwitch,
     SelfDamage,
     NativeSelfDamage,
     Translucent,
     GhostVisibility,
     GhostBreath,
+    SilhouetteGlow,
+    CommandAssist,
+    SmokeLineOfSight,
     DelayedDamage,
     Reflection,
     ReflectionLifestealFrame,
@@ -55,9 +57,6 @@ pub enum Mechanism {
     TargetAttackHold,
     WeaponCharge,
     TemporalRewind,
-    SpatialTransfer,
-    ViewTurn,
-    RecipeInspect,
     VisualInvisibility,
     BombTiming,
     ChickenBomb,
@@ -67,14 +66,11 @@ pub enum Mechanism {
     Dodgeball,
     ThrowingKnives,
     ViewPunchDecay,
-    Fov,
     ThirdPerson,
     ChickenPose,
     PeriodicMovement,
     NoC4,
-    HealthSpeed,
     MedicalSmoke,
-    PeriodicSpeed,
     PeriodicGravity,
     WinCondition,
     BossBattle,
@@ -86,24 +82,22 @@ pub enum Mechanism {
     Suicide,
     DeathExplosion,
     PotatoMine,
+    Devour,
     GrenadeLauncher,
     GrenadeLauncherIce,
     Healthshot,
     ChickenFollowBlocking,
     ChickenEating,
-    Afterburn,
     DontStop,
     HotFloor,
     BigHead,
     InfernoDamage,
     TeamkillPunishment,
-    HeGrenadeImpulse,
     WallHang,
     Grapple,
     GrenadeGuidance,
     RandomGrenadeFuse,
     GroundKnives,
-    GrenadeRain,
     ReloadSync,
     FullMagazineReload,
     ExplosiveBullets,
@@ -150,12 +144,17 @@ impl Mechanism {
             Self::RecoilView => capabilities.recoil_view = false,
             Self::RecoilImpulse => capabilities.recoil_impulse = false,
             Self::TeamFlash => capabilities.team_flash = false,
-            Self::FastSwitch => capabilities.fast_switch = false,
             Self::SelfDamage => capabilities.self_damage = false,
             Self::NativeSelfDamage => capabilities.native_self_damage = false,
             Self::Translucent => capabilities.translucent = false,
             Self::GhostVisibility => capabilities.ghost_visibility = false,
             Self::GhostBreath => capabilities.ghost_breath = false,
+            Self::SilhouetteGlow => capabilities.silhouette_glow = false,
+            Self::CommandAssist => {
+                capabilities.view_magnet = false;
+                capabilities.los_auto_discharge = false;
+            }
+            Self::SmokeLineOfSight => capabilities.smoke_line_of_sight = false,
             Self::DelayedDamage => capabilities.delayed_damage = false,
             Self::Reflection => capabilities.reflect_damage = false,
             Self::ReflectionLifestealFrame => capabilities.reflection_lifesteal_frame = false,
@@ -171,9 +170,6 @@ impl Mechanism {
             Self::TargetAttackHold => capabilities.target_attack_hold = false,
             Self::WeaponCharge => capabilities.weapon_charge = false,
             Self::TemporalRewind => capabilities.temporal_rewind = false,
-            Self::SpatialTransfer => capabilities.spatial_transfer = false,
-            Self::ViewTurn => capabilities.view_turn = false,
-            Self::RecipeInspect => capabilities.recipe_inspect = false,
             Self::VisualInvisibility => capabilities.translucent = false,
             Self::TeamDeathmatch | Self::WinCondition => capabilities.win_condition = false,
             Self::BossBattle => capabilities.boss_battle = false,
@@ -198,37 +194,30 @@ impl Mechanism {
                 capabilities.knife_fan = false;
             }
             Self::ViewPunchDecay => capabilities.view_punch_decay = false,
-            Self::Fov => capabilities.fov = false,
             Self::ThirdPerson => capabilities.third_person = false,
             Self::ChickenPose => capabilities.chicken_pose = false,
             Self::PeriodicMovement => {
                 capabilities.periodic_speed = false;
                 capabilities.periodic_gravity = false;
             }
-            Self::PeriodicSpeed => capabilities.periodic_speed = false,
             Self::PeriodicGravity => capabilities.periodic_gravity = false,
             Self::NoC4 | Self::C4Assignment => capabilities.c4_assignment = false,
-            Self::HealthSpeed => capabilities.health_speed = false,
             Self::MedicalSmoke => capabilities.medical_smoke = false,
             Self::RandomDamage => capabilities.random_damage = false,
             Self::Suicide => capabilities.suicide = false,
             Self::DeathExplosion => capabilities.death_explosion = false,
             Self::PotatoMine => capabilities.potato_mine = false,
+            Self::Devour => capabilities.devour = false,
             Self::GrenadeLauncher => capabilities.grenade_launcher = false,
             Self::GrenadeLauncherIce => capabilities.grenade_launcher_flight = false,
             Self::Healthshot => capabilities.healthshot = false,
             Self::ChickenFollowBlocking => capabilities.ordinary_chickens = false,
             Self::ChickenEating => {}
-            Self::Afterburn => {
-                capabilities.afterburn = false;
-                capabilities.hot_floor = false;
-            }
             Self::DontStop => capabilities.dont_stop = false,
             Self::HotFloor => capabilities.hot_floor = false,
             Self::BigHead => capabilities.big_head = false,
             Self::InfernoDamage => capabilities.inferno_damage = false,
             Self::TeamkillPunishment => capabilities.teamkill_punishment = false,
-            Self::HeGrenadeImpulse => capabilities.hegrenade_impulse = false,
             Self::WallHang => capabilities.wall_hang = false,
             Self::Grapple => capabilities.grapple = false,
             Self::GrenadeGuidance => capabilities.grenade_guidance = false,
@@ -239,10 +228,6 @@ impl Mechanism {
             Self::GroundKnives => capabilities.ground_knives = false,
             Self::ReloadSync => capabilities.reload_sync = false,
             Self::FullMagazineReload => capabilities.allow_full_magazine_reload = false,
-            Self::GrenadeRain => {
-                capabilities.grenade_rain = GrenadeSet::default();
-                capabilities.grenade_rain_self_damage = GrenadeSet::default();
-            }
             Self::ExplosiveBullets => capabilities.explosive_bullets = false,
             Self::FriendlyFireHeal => capabilities.friendly_fire_heal = false,
             Self::ProximityFuse(kind) => match kind {
@@ -560,6 +545,30 @@ impl Faults {
         self.available.weapon_charge = true;
     }
 
+    pub fn awaiting_assist_support(&self) -> bool {
+        self.recovery != Recovery::Stopped
+            && (!self.available.view_magnet || !self.available.los_auto_discharge)
+            && !self.reasons.iter().any(|(scope, _)| *scope == Scope::Mechanism(Mechanism::CommandAssist))
+    }
+
+    pub fn enable_assist(&mut self) {
+        self.available.view_magnet = true;
+        self.available.los_auto_discharge = true;
+    }
+
+    pub fn awaiting_smoke_los_support(&self) -> bool {
+        self.recovery != Recovery::Stopped
+            && !self.available.smoke_line_of_sight
+            && !self
+                .reasons
+                .iter()
+                .any(|(scope, _)| *scope == Scope::Mechanism(Mechanism::SmokeLineOfSight))
+    }
+
+    pub fn enable_smoke_line_of_sight(&mut self) {
+        self.available.smoke_line_of_sight = true;
+    }
+
     pub fn enable_recipe_capabilities(&mut self, inspect: bool, aim: bool, behind: bool) {
         self.available.recipe_inspect |= inspect;
         self.available.recipe_inspect_target |= aim;
@@ -641,7 +650,8 @@ impl Faults {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use funrounds_core::{Config, NextMode, Phase, RoundController};
+    use funrounds_core::v2::RoundController;
+    use funrounds_core::{NextMode, Phase};
     use rand::{SeedableRng, rngs::StdRng};
 
     fn available() -> Capabilities {
@@ -699,6 +709,10 @@ mod tests {
             translucent: true,
             ghost_visibility: true,
             ghost_breath: true,
+            silhouette_glow: true,
+            view_magnet: true,
+            los_auto_discharge: true,
+            smoke_line_of_sight: true,
             long_flash: true,
             regeneration: true,
             chicken_aura: true,
@@ -784,10 +798,17 @@ mod tests {
             ),
             (Mechanism::BigHead, Capabilities { big_head: false, ..original }),
             (
-                Mechanism::Afterburn,
+                Mechanism::CommandAssist,
                 Capabilities {
-                    afterburn: false,
-                    hot_floor: false,
+                    view_magnet: false,
+                    los_auto_discharge: false,
+                    ..original
+                },
+            ),
+            (
+                Mechanism::SmokeLineOfSight,
+                Capabilities {
+                    smoke_line_of_sight: false,
                     ..original
                 },
             ),
@@ -1003,7 +1024,7 @@ mod tests {
         }
     ]
 }"#;
-        let config = Config::parse(source).unwrap();
+        let config = crate::runtime::parse_test_config(source).unwrap();
         let mut faults = Faults::new(available());
         let mut controller = RoundController::new(Some(config), faults.capabilities()).unwrap();
         let mut rng = StdRng::seed_from_u64(7);
@@ -1027,7 +1048,7 @@ mod tests {
         assert!(!controller.start_round(blocked, false, &mut rng));
         assert!(!controller.is_new_round(first));
         assert_eq!(controller.phase(), Phase::Idle);
-        controller.queue_reload(source).unwrap();
+        controller.queue_config(crate::runtime::parse_test_config(source).unwrap());
         controller.set_enabled(false);
         controller.set_enabled(true);
         assert!(controller.force_next(NextMode::Id("knife".into())).is_err());

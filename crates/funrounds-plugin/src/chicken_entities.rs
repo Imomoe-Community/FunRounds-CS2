@@ -42,7 +42,6 @@ pub(crate) fn available() -> bool {
             && std::ptr::addr_of!(s2sdk::__s2sdk_GetEntityClassname).read().is_some()
             && std::ptr::addr_of!(s2sdk::__s2sdk_CreateEntityByName).read().is_some()
             && std::ptr::addr_of!(s2sdk::__s2sdk_DispatchSpawn).read().is_some()
-            && std::ptr::addr_of!(s2sdk::__s2sdk_DispatchSpawn2).read().is_some()
             && std::ptr::addr_of!(s2sdk::__s2sdk_RemoveEntity).read().is_some()
             && std::ptr::addr_of!(s2sdk::__s2sdk_IsValidEntHandle).read().is_some()
             && std::ptr::addr_of!(s2sdk::__s2sdk_EntHandleToEntPointer).read().is_some()
@@ -67,7 +66,6 @@ pub(crate) fn available() -> bool {
             && std::ptr::addr_of!(s2sdk::__s2sdk_GetClientTeam).read().is_some()
     };
     imports
-        && crate::suicide::resource_probe().available()
         && ["m_iHealth", "m_bTakesDamage", "m_lifeState"]
             .into_iter()
             .all(|field| s2sdk::GetSchemaOffset(&Str::from_str(BASE_ENTITY), &Str::from_str(field)) >= 0)
@@ -135,13 +133,7 @@ pub(crate) fn remove(handle: i32) {
 pub(crate) fn health(handle: i32) -> Option<(i64, i64)> {
     use crate::s2sdk;
 
-    if !s2sdk::IsValidEntHandle(handle) {
-        return None;
-    }
-    let pointer = s2sdk::EntHandleToEntPointer(handle);
-    if pointer == 0 || s2sdk::EntPointerToEntHandle(pointer) != handle {
-        return None;
-    }
+    let pointer = crate::game::live_entity_pointer(handle)?;
     let health = s2sdk::GetEntSchema2(pointer, &Str::from_str(BASE_ENTITY), &Str::from_str("m_iHealth"), 0);
     let life_state = s2sdk::GetEntSchema2(pointer, &Str::from_str(BASE_ENTITY), &Str::from_str("m_lifeState"), 0);
     Some((health, life_state))
@@ -154,8 +146,19 @@ pub(crate) fn position(handle: i32) -> Option<Vec3> {
     Some(crate::s2sdk::GetEntityAbsOrigin(handle))
 }
 
+pub(crate) enum BlastInflictor {
+    Source,
+    Explosion,
+}
+
 /// Shared native explosion setup; behavior registration remains consumer-owned.
-pub(crate) fn prepare_explosion(source: i32, attacker: Option<i32>, origin: Vec3, config: ChickenBlastConfig) -> Result<(i32, i32), String> {
+pub(crate) fn prepare_explosion(
+    source: i32,
+    attacker: Option<i32>,
+    origin: Vec3,
+    config: ChickenBlastConfig,
+    inflictor: BlastInflictor,
+) -> Result<(i32, i32), String> {
     use crate::s2sdk;
 
     if !s2sdk::IsValidEntHandle(source) {
@@ -199,17 +202,8 @@ pub(crate) fn prepare_explosion(source: i32, attacker: Option<i32>, origin: Vec3
             return Err("chicken blast pointer unavailable after spawn".into());
         }
         // The chicken remains the physical blast source; owner carries player credit.
-        // Preserve the physical inflictor instead of substituting the temporary effect.
-        s2sdk::SetEntSchemaEnt2(
-            spawned_pointer,
-            &Str::from_str(EXPLOSION),
-            &Str::from_str("m_hInflictor"),
-            source,
-            false,
-            0,
-        );
-        if !inflictor_matches(spawned_pointer, source) {
-            return Err("chicken blast inflictor readback failed".into());
+        if matches!(inflictor, BlastInflictor::Source) {
+            set_inflictor(spawned_pointer, source).map_err(|error| format!("chicken blast {error}"))?;
         }
         let mut credited = credited;
         if s2sdk::GetEntityOwner(effect) != credited {
@@ -225,6 +219,10 @@ pub(crate) fn prepare_explosion(source: i32, attacker: Option<i32>, origin: Vec3
         s2sdk::TeleportEntity(effect, &origin, &ZERO, &ZERO);
         if !s2sdk::IsValidEntHandle(effect) || !same_position(s2sdk::GetEntityAbsOrigin(effect), origin) {
             return Err("chicken blast placement readback failed".into());
+        }
+        // Bullet blasts identify themselves by their own effect, outside chicken exceptions.
+        if matches!(inflictor, BlastInflictor::Explosion) {
+            set_inflictor(s2sdk::EntHandleToEntPointer(effect), effect).map_err(|error| format!("explosion {error}"))?;
         }
         Ok((effect, credited))
     })();
@@ -250,11 +248,23 @@ fn current_player_pawn(handle: i32) -> bool {
     })
 }
 
+fn set_inflictor(pointer: usize, inflictor: i32) -> Result<(), &'static str> {
+    crate::s2sdk::SetEntSchemaEnt2(pointer, &Str::from_str(EXPLOSION), &Str::from_str("m_hInflictor"), inflictor, false, 0);
+    if !inflictor_matches(pointer, inflictor) {
+        return Err("inflictor readback failed");
+    }
+    Ok(())
+}
+
 fn inflictor_matches(effect: usize, source: i32) -> bool {
     crate::s2sdk::GetEntSchemaEnt2(effect, &Str::from_str(EXPLOSION), &Str::from_str("m_hInflictor"), 0) == source
 }
 
 pub(crate) fn detonate_blast(effect: i32, chicken: i32, attacker: i32) {
+    // Particle spawn can synchronously queue a global stop before either caller reaches here.
+    if !crate::callbacks_active() {
+        return;
+    }
     // Dead or consumed chickens still have a solid hull, which blocks their own
     // blast traces. Use the inherited CDynamicProp input to update physics while
     // retaining the chicken handle as the inflictor until damage has completed.
@@ -267,7 +277,9 @@ pub(crate) fn detonate_blast(effect: i32, chicken: i32, attacker: i32) {
         crate::s2sdk::FieldType::Auto,
         0,
     );
-    detonate(effect, attacker);
+    if crate::callbacks_active() {
+        detonate(effect, attacker);
+    }
 }
 
 pub(crate) fn detonate(effect: i32, source: i32) {
@@ -593,7 +605,8 @@ impl Chickens {
 #[cfg(test)]
 mod tests {
     use super::{Chickens, EntityDamageSource, inflictor_matches};
-    use funrounds_core::{Capabilities, ChickenBlastConfig, ChickenDamageChainConfig, PlayerTracker, RoundController, RoundGeneration};
+    use funrounds_core::v2::RoundController;
+    use funrounds_core::{Capabilities, ChickenBlastConfig, ChickenDamageChainConfig, PlayerTracker, RoundGeneration};
     use rand::{SeedableRng, rngs::StdRng};
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicU32, Ordering};
@@ -824,10 +837,11 @@ mod tests {
     }
 
     #[test]
-    fn chicken_blast_disables_only_its_source_collision_before_exploding() {
+    fn chicken_blast_fences_pending_panic_and_only_disables_its_own_collision() {
         // Both inputs use an empty variant, which has no payload to release.
         unsafe extern "C" fn destroy_empty_variant(_: *mut plugify::Var) {}
 
+        let _callbacks = crate::CALLBACK_TEST.lock().unwrap();
         let _imports = crate::NATIVE_IMPORT_TEST.lock().unwrap();
         let _reset = ResetImports;
         crate::test_support::init_plugify_strings();
@@ -835,7 +849,14 @@ mod tests {
         ENTITY_INPUTS.lock().unwrap().clear();
         unsafe { crate::s2sdk::__s2sdk_AcceptEntityInput = Some(record_entity_input) };
 
+        let active = crate::ACTIVE.swap(true, Ordering::AcqRel);
+        let pending = crate::PANIC_PENDING.swap(true, Ordering::AcqRel);
+        // A synchronous particle callback has queued a stop before the blast.
+        super::detonate_blast(-51, -18, 42);
+        crate::PANIC_PENDING.store(false, Ordering::Release);
         super::detonate_blast(-50, -17, 42);
+        crate::PANIC_PENDING.store(pending, Ordering::Release);
+        crate::ACTIVE.store(active, Ordering::Release);
         // Explosive bullets use the shared detonation without altering the shooter.
         super::detonate(-60, 42);
 

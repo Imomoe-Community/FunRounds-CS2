@@ -1,12 +1,8 @@
 // Copyright (C) 2026 Mai Ooizumi
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-use crate::{
-    fault::{Fault, Mechanism},
-    game::LivePlayer,
-    s2sdk,
-};
-use funrounds_core::{PlayerIdentity, PlayerTask, PlayerTracker, RoundGeneration, WorldScale, WorldScalePolicy};
+use crate::{fault::Fault, game::LivePlayer, s2sdk};
+use funrounds_core::{PlayerIdentity, PlayerTask, PlayerTracker, RoundGeneration, v2};
 use plugify::Str;
 use std::collections::{HashMap, HashSet};
 
@@ -27,6 +23,8 @@ pub(super) enum ScaleKind {
     C4Chicken,
     OrdinaryChicken,
     PlayerBody { task: PlayerTask, until: f64 },
+    GrantBody(PlayerTask),
+    DevourCarrier(PlayerTask),
 }
 
 #[derive(Clone, Copy)]
@@ -47,7 +45,7 @@ struct WeaponInventory {
 pub(super) struct State {
     duck_speed: HashMap<i32, OwnedFloat>,
     weapon_inventory: HashMap<i32, WeaponInventory>,
-    world_scale: WorldScale,
+    world_scale: v2::WorldScaleV2,
     model_scales: HashMap<i32, OwnedScale>,
     model_scale_restore_pending: HashSet<i32>,
 }
@@ -65,25 +63,28 @@ impl State {
         }
     }
 
-    pub(super) fn configure_world_scale(&mut self, scale: WorldScale) {
+    pub(super) fn configure_world_scale(&mut self, scale: &v2::WorldScaleV2) {
+        let scale = scale.clone();
         if self.world_scale == scale {
             return;
         }
-        if self.world_scale.dropped_weapon != scale.dropped_weapon && scale.dropped_weapon == WorldScalePolicy::Disabled {
+        if self.world_scale.dropped_weapon != scale.dropped_weapon && scale.dropped_weapon.is_none() {
             self.weapon_inventory.clear();
         }
-        self.world_scale = scale;
+        self.world_scale = scale.clone();
         let disabled = self
             .model_scales
             .iter()
             .filter_map(|(&handle, owner)| {
                 let policy = match owner.kind {
-                    ScaleKind::DroppedWeapon => scale.dropped_weapon,
-                    ScaleKind::PlantedC4 => scale.planted_c4,
-                    ScaleKind::C4Chicken => scale.c4_chicken,
-                    ScaleKind::OrdinaryChicken | ScaleKind::PlayerBody { .. } => return None,
+                    ScaleKind::DroppedWeapon => scale.dropped_weapon.as_ref(),
+                    ScaleKind::PlantedC4 => scale.planted_c4.as_ref(),
+                    ScaleKind::C4Chicken => scale.c4_chicken.as_ref(),
+                    ScaleKind::OrdinaryChicken | ScaleKind::PlayerBody { .. } | ScaleKind::GrantBody(_) | ScaleKind::DevourCarrier(_) => {
+                        return None;
+                    }
                 };
-                (policy == WorldScalePolicy::Disabled).then_some(handle)
+                policy.is_none().then_some(handle)
             })
             .collect::<Vec<_>>();
         for handle in disabled {
@@ -111,7 +112,7 @@ impl State {
         self.weapon_inventory.clear();
         self.model_scales.clear();
         self.model_scale_restore_pending.clear();
-        self.world_scale = WorldScale::default();
+        self.world_scale = v2::WorldScaleV2::default();
     }
 
     pub(super) fn restore_all(&mut self) {
@@ -194,7 +195,7 @@ impl State {
     }
 
     fn observing_weapons(&self, enabled: bool) -> bool {
-        enabled && self.world_scale.dropped_weapon != WorldScalePolicy::Disabled && Self::model_scale_imports_available()
+        enabled && self.world_scale.dropped_weapon.is_some() && Self::model_scale_imports_available()
     }
 
     pub(super) fn refresh_inventory(&mut self, enabled: bool, players: &PlayerTracker, round: RoundGeneration, rng: &mut impl rand::Rng) {
@@ -283,30 +284,35 @@ impl State {
                 .or_insert_with(|| s2sdk::GetEntityClassname(handle).to_string());
         }
         for handle in dropped {
-            self.scale_model(handle, ScaleKind::DroppedWeapon, self.world_scale.dropped_weapon, rng);
+            let policy = self.world_scale.dropped_weapon.clone();
+            self.scale_model(handle, ScaleKind::DroppedWeapon, policy.as_ref(), rng);
         }
     }
 
-    pub(super) fn scale_model(&mut self, handle: i32, kind: ScaleKind, policy: WorldScalePolicy, rng: &mut impl rand::Rng) {
-        if policy == WorldScalePolicy::Disabled || self.model_scales.contains_key(&handle) {
+    pub(super) fn scale_model(&mut self, handle: i32, kind: ScaleKind, policy: Option<&v2::DrawValue<f32>>, rng: &mut impl rand::Rng) {
+        if self.model_scales.contains_key(&handle) {
             return;
         }
         let Some(previous) = Self::entity_model_scale(handle) else { return };
-        if let Some(installed) = policy.sample(rng) {
+        if let Some(installed) = policy.map(|draw| draw.sample(rng)) {
             self.install_scale(handle, kind, OwnedFloat { previous, installed });
         }
     }
 
-    pub(super) fn can_scale_body(&self, handle: i32) -> bool {
-        !self.model_scales.contains_key(&handle)
+    pub(super) fn rule_body_scale_baseline(&self, handle: i32) -> Option<f32> {
+        if self.scale_lease_active(handle) {
+            return None;
+        }
+        Self::entity_model_scale(handle)
+    }
+
+    pub(super) fn scale_lease_active(&self, handle: i32) -> bool {
+        self.model_scales.contains_key(&handle)
     }
 
     pub(super) fn scale_body(&mut self, task: PlayerTask, config: funrounds_core::BodyScale, installed: f32, now: f32) -> bool {
         let handle = task.player.pawn_handle as i32;
-        if !self.can_scale_body(handle) {
-            return false;
-        }
-        let Some(previous) = Self::entity_model_scale(handle) else {
+        let Some(previous) = self.rule_body_scale_baseline(handle) else {
             return false;
         };
         self.install_scale(
@@ -319,12 +325,116 @@ impl State {
         )
     }
 
+    pub(super) fn model_scale_restore_pending(&self, pawn: u32) -> bool {
+        self.model_scale_restore_pending.contains(&(pawn as i32))
+    }
+
+    pub(super) fn grant_body_scale_pending(&self, task: PlayerTask) -> bool {
+        let handle = task.player.pawn_handle as i32;
+        self.model_scale_restore_pending.contains(&handle)
+            && self
+                .model_scales
+                .get(&handle)
+                .is_some_and(|owner| owner.kind == ScaleKind::GrantBody(task))
+    }
+
+    pub(super) fn set_grant_body_scale(&mut self, task: PlayerTask, target: Option<f32>) -> Result<(), Fault> {
+        let handle = task.player.pawn_handle as i32;
+        let failure = || {
+            Fault::operation_for_slot(
+                "body_scale",
+                task.player.slot,
+                format!("model scale write/restore unconfirmed pawn={handle}"),
+            )
+        };
+        if let Some(owner) = self.model_scales.get(&handle) {
+            let own_grant = owner.kind == ScaleKind::GrantBody(task);
+            if own_grant && owner.confirmed && target == Some(owner.value.installed) {
+                if !self.model_scale_restore_pending.contains(&handle) {
+                    return Ok(());
+                }
+                // Reclaim the existing lease only if its write is still on the pawn.
+                // Keep the original baseline for when the new grant is removed.
+                let actual = Self::entity_model_scale(handle).ok_or_else(&failure)?;
+                if (actual - owner.value.installed).abs() <= 0.0001 {
+                    self.model_scale_restore_pending.remove(&handle);
+                    return Ok(());
+                }
+            }
+            if (own_grant || target.is_some()) && !self.restore_model_scale(handle) {
+                return Err(failure());
+            }
+        }
+        let Some(installed) = target else { return Ok(()) };
+        let previous = Self::entity_model_scale(handle).ok_or_else(failure)?;
+        let confirmed = self.install_scale(handle, ScaleKind::GrantBody(task), OwnedFloat { previous, installed });
+        if confirmed && crate::logging::debug_enabled() {
+            crate::logging::emit!(
+                Debug,
+                "body_scale",
+                "event=grant_body_scale pawn={handle} from={previous} readback={installed}"
+            );
+        }
+        confirmed.then_some(()).ok_or_else(failure)
+    }
+
+    /// The caller has verified the new controller for this exact adopted pawn.
+    pub(super) fn rebind_grant_body_scale(&mut self, task: PlayerTask) {
+        if let Some(owner) = self.model_scales.get_mut(&(task.player.pawn_handle as i32))
+            && matches!(owner.kind, ScaleKind::GrantBody(_))
+        {
+            owner.kind = ScaleKind::GrantBody(task);
+        }
+    }
+
+    pub(super) fn set_devour_carrier_scale(&mut self, task: PlayerTask, target: Option<f32>) -> Result<(), Fault> {
+        let handle = task.player.pawn_handle as i32;
+        if let Some(owner) = self.model_scales.get(&handle) {
+            match owner.kind {
+                ScaleKind::DevourCarrier(owner_task) if owner_task == task => {
+                    if target == Some(owner.value.installed) && owner.confirmed && !self.model_scale_restore_pending.contains(&handle) {
+                        return Ok(());
+                    }
+                    if !self.restore_model_scale(handle) {
+                        return Err(Fault::operation_for_slot(
+                            "devour.scale",
+                            task.player.slot,
+                            "carrier scale restore failed",
+                        ));
+                    }
+                }
+                ScaleKind::DevourCarrier(_) => {
+                    if !self.restore_model_scale(handle) {
+                        return Err(Fault::operation_for_slot(
+                            "devour.scale",
+                            task.player.slot,
+                            "carrier scale restore failed",
+                        ));
+                    }
+                }
+                _ => return Ok(()),
+            }
+        }
+        let Some(installed) = target else { return Ok(()) };
+        let Some(previous) = Self::entity_model_scale(handle) else {
+            return Err(Fault::operation_for_slot(
+                "devour.scale",
+                task.player.slot,
+                "carrier model scale unavailable",
+            ));
+        };
+        if !self.install_scale(handle, ScaleKind::DevourCarrier(task), OwnedFloat { previous, installed }) {
+            return Err(Fault::operation_for_slot("devour.scale", task.player.slot, "carrier scale write failed"));
+        }
+        Ok(())
+    }
+
     pub(super) fn release_body_scale(&mut self, player: PlayerIdentity) {
         let handle = player.pawn_handle as i32;
         if self
             .model_scales
             .get(&handle)
-            .is_some_and(|owner| matches!(owner.kind, ScaleKind::PlayerBody { task, .. } if task.player == player))
+            .is_some_and(|owner| matches!(owner.kind, ScaleKind::PlayerBody { task, .. } | ScaleKind::GrantBody(task) if task.player == player))
         {
             self.restore_model_scale(handle);
         }
@@ -348,30 +458,31 @@ impl State {
         }
     }
 
-    pub(super) fn scale_chicken_bomb(&mut self, bomb: i32, chicken: i32, policy: WorldScalePolicy, rng: &mut impl rand::Rng) -> Result<(), Fault> {
-        if policy == WorldScalePolicy::Disabled
-            || self.model_scales.contains_key(&chicken)
-            || !s2sdk::IsValidEntHandle(bomb)
-            || s2sdk::GetEntityParent(bomb) != chicken
-        {
+    pub(super) fn scale_chicken_bomb(
+        &mut self,
+        bomb: i32,
+        chicken: i32,
+        policy: Option<&v2::DrawValue<f32>>,
+        rng: &mut impl rand::Rng,
+    ) -> Result<(), Fault> {
+        let Some(policy) = policy else { return Ok(()) };
+        if self.model_scales.contains_key(&chicken) || !s2sdk::IsValidEntHandle(bomb) || s2sdk::GetEntityParent(bomb) != chicken {
             return Ok(());
         }
-        let (Some(previous), Some(child_local)) = (Self::entity_model_scale(chicken), Self::entity_model_scale(bomb)) else {
-            return Ok(());
-        };
+        let previous = Self::entity_model_scale(chicken).ok_or_else(|| {
+            Fault::operation(
+                "bombs.model_scale",
+                format!("C4 chicken {chicken} has no valid model scale for bomb {bomb}"),
+            )
+        })?;
         // SetParent preserves the C4's world scale via its local scale. The engine
         // propagates the parent's multiplier to both the child and its local offset.
         // Only the parent is written: two writes would square the group multiplier.
-        let installed = previous * policy.sample(rng).expect("enabled chicken scale");
-        if !self.install_scale(chicken, ScaleKind::C4Chicken, OwnedFloat { previous, installed })
-            || !s2sdk::IsValidEntHandle(bomb)
-            || s2sdk::GetEntityParent(bomb) != chicken
-            || Self::entity_model_scale(bomb).is_none_or(|actual| (actual - child_local).abs() > 0.0001)
-        {
-            self.restore_model_scale(chicken);
-            return Err(Fault::mechanism(
-                Mechanism::ChickenBomb,
-                format!("C4 chicken {chicken} scale readback failed for bomb {bomb}"),
+        let installed = previous * policy.sample(rng);
+        if !self.install_scale(chicken, ScaleKind::C4Chicken, OwnedFloat { previous, installed }) {
+            return Err(Fault::operation(
+                "bombs.model_scale",
+                format!("C4 chicken {chicken} scale write failed for bomb {bomb}"),
             ));
         }
         Ok(())
@@ -381,6 +492,16 @@ impl State {
     // Keep the expected write and original value until ownership can be resolved.
     fn install_scale(&mut self, handle: i32, kind: ScaleKind, value: OwnedFloat) -> bool {
         if (value.previous - value.installed).abs() <= 0.0001 {
+            if matches!(kind, ScaleKind::GrantBody(_)) {
+                self.model_scales.insert(
+                    handle,
+                    OwnedScale {
+                        kind,
+                        value,
+                        confirmed: true,
+                    },
+                );
+            }
             return true;
         }
         if !Self::write_entity_model_scale(handle, value.installed) {
@@ -415,11 +536,7 @@ impl State {
     }
 
     pub(super) fn entity_model_scale(handle: i32) -> Option<f32> {
-        if !Self::model_scale_imports_available() || !s2sdk::IsValidEntHandle(handle) {
-            return None;
-        }
-        let pointer = s2sdk::EntHandleToEntPointer(handle);
-        if pointer == 0 || s2sdk::EntPointerToEntHandle(pointer) != handle {
+        if !Self::model_scale_imports_available() || crate::game::live_entity_pointer(handle).is_none() {
             return None;
         }
         let scale = s2sdk::GetEntityModelScale(handle);
@@ -427,11 +544,7 @@ impl State {
     }
 
     fn write_entity_model_scale(handle: i32, value: f32) -> bool {
-        if !Self::model_scale_imports_available() || !s2sdk::IsValidEntHandle(handle) || !value.is_finite() {
-            return false;
-        }
-        let pointer = s2sdk::EntHandleToEntPointer(handle);
-        if pointer == 0 || s2sdk::EntPointerToEntHandle(pointer) != handle {
+        if !Self::model_scale_imports_available() || !value.is_finite() || crate::game::live_entity_pointer(handle).is_none() {
             return false;
         }
         s2sdk::SetEntityModelScale(handle, value);
@@ -449,7 +562,22 @@ impl State {
             self.model_scale_restore_pending.remove(&handle);
             return true;
         };
+        if let ScaleKind::GrantBody(task) = owner.kind
+            && !LivePlayer::resolve_present(task.player.slot).is_some_and(|player| player.pawn_handle == handle && player.pawn_controller().is_some())
+            && crate::game::pawn_is_living(handle)
+        {
+            self.model_scale_restore_pending.insert(handle);
+            return false;
+        }
         if release_model_scale(handle, owner.value) {
+            if matches!(owner.kind, ScaleKind::GrantBody(_)) && crate::logging::debug_enabled() {
+                crate::logging::emit!(
+                    Debug,
+                    "body_scale",
+                    "event=grant_body_restore pawn={handle} readback={:?}",
+                    Self::entity_model_scale(handle)
+                );
+            }
             self.model_scales.remove(&handle);
             self.model_scale_restore_pending.remove(&handle);
             true
@@ -507,13 +635,7 @@ fn owned_float_restore(owner: OwnedFloat, current: f32) -> Option<f32> {
 }
 
 fn player_movement_services_for_handle(handle: i32) -> Option<usize> {
-    if !s2sdk::IsValidEntHandle(handle) {
-        return None;
-    }
-    let pawn = s2sdk::EntHandleToEntPointer(handle);
-    if pawn == 0 || s2sdk::EntPointerToEntHandle(pawn) != handle || s2sdk::GetEntityClassname(handle).as_str() != "player" {
-        return None;
-    }
+    let pawn = crate::game::live_entity_pointer(handle).filter(|_| s2sdk::GetEntityClassname(handle).as_str() == "player")?;
     let pawn_class = Str::from_str("CBasePlayerPawn");
     let services_field = Str::from_str("m_pMovementServices");
     let movement_class = Str::from_str("CCSPlayer_MovementServices");
@@ -568,7 +690,8 @@ fn duck_speed_update_candidate(player: LivePlayer, active_player: Option<LivePla
 }
 
 fn release_model_scale(handle: i32, owner: OwnedFloat) -> bool {
-    if !s2sdk::IsValidEntHandle(handle) {
+    // A matching grant reserved the lease without changing the native value.
+    if (owner.previous - owner.installed).abs() <= 0.0001 || !s2sdk::IsValidEntHandle(handle) {
         return true;
     }
     let Some(current) = State::entity_model_scale(handle) else {

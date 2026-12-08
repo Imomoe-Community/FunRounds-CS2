@@ -1,17 +1,20 @@
 {
+  "schema_version": 2,
   "defaults": {
-    "loadout": {
-      "clear_weapons": "all",
-      "give_weapons": "counter_terrorists",
-      "give_knife": "all",
-      "drop_weapons": false,
-      "drop_grenades": false
+    "world": {
+      "c4_buy": false,
+      "c4_count": 0,
+      "drop_grenades": false,
+      "drop_weapons": false
     },
-    "rules": {
-      "c4_count": 0
-    },
-    "economy": {
-      "c4_buy": false
+    "base": {
+      "loadout": {
+        "clear": true,
+        "knives": 1
+      },
+      "modifiers": {
+        "armor": 100
+      }
     }
   },
   "chicken": {
@@ -29,32 +32,46 @@
       "enabled": true,
       "name": "Ghost capability acceptance",
       "description": "Synthetic single-mode fixture for Ghost behavior acceptance",
-      "loadout": {
-        "weapons": [
-          "ak47",
-          "m4a1",
-          "galilar",
-          "famas"
-        ]
-      },
-      "stats": {
-        "armor": 100
-      },
-      "rules": {
+      "world": {
+        "bomb": false,
+        "chicken_eating": false,
         "ordinary_chickens": false,
-        "bomb": false
+        "team_names": {
+          "ct": "保卫者",
+          "t": "潜伏者"
+        }
       },
-      "abilities": {
-        "chicken_eating": false
-      },
-      "visual": {
-        "ghost": {
-          "crouch_alpha": 0,
-          "slow_walk_alpha": 13,
-          "normal_alpha": 127,
-          "reveal_delay": 0.25,
-          "breath_interval": 10.0,
-          "breath_distance": 1000.0
+      "teams": {
+        "t": {
+          "visual": {
+            "ghost": {
+              "breath_distance": 1000.0,
+              "breath_interval": 10.0,
+              "crouch_alpha": 0,
+              "normal_alpha": 127,
+              "reveal_delay": 0.25,
+              "speed_reveal_full": 200.0
+            }
+          }
+        },
+        "ct": {
+          "loadout": {
+            "weapons": {
+              "draw": "shared",
+              "draw_group": "default",
+              "pick": [
+                {
+                  "from": [
+                    "ak47",
+                    "m4a1",
+                    "galilar",
+                    "famas"
+                  ],
+                  "per_slot": true
+                }
+              ]
+            }
+          }
         }
       }
     },
@@ -63,20 +80,28 @@
       "enabled": true,
       "name": "Ghost restore control",
       "description": "Synthetic no-Ghost mode for normal restoration checks",
-      "loadout": {
-        "weapons": [
-          "ak47"
-        ]
+      "world": {
+        "bomb": false,
+        "chicken_eating": false,
+        "ordinary_chickens": false
       },
-      "stats": {
-        "armor": 100
-      },
-      "rules": {
-        "ordinary_chickens": false,
-        "bomb": false
-      },
-      "abilities": {
-        "chicken_eating": false
+      "teams": {
+        "ct": {
+          "loadout": {
+            "weapons": {
+              "draw": "shared",
+              "draw_group": "default",
+              "pick": [
+                {
+                  "from": [
+                    "ak47"
+                  ],
+                  "per_slot": true
+                }
+              ]
+            }
+          }
+        }
       }
     }
   ]

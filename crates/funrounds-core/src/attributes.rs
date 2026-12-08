@@ -48,14 +48,12 @@ impl<T: fmt::Display> fmt::Display for AttributeValue<T> {
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum RandomHelmet {
     Random,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(untagged)]
 pub enum HelmetValue {
     Fixed(bool),
@@ -103,13 +101,7 @@ impl LifeAttributes {
     }
 }
 
-impl crate::Mode {
-    pub fn sample_attributes(&self, rng: &mut impl Rng) -> LifeAttributes {
-        LifeAttributes::sample(self.health, self.armor, self.helmet, rng)
-    }
-}
-
-#[cfg(test)]
+#[cfg(all(test, feature = "legacy-v1-migrate"))]
 mod tests {
     use super::*;
     use rand::{SeedableRng, rngs::StdRng};
@@ -210,11 +202,13 @@ mod tests {
         )
         .unwrap();
         let mut rng = StdRng::seed_from_u64(91);
-        let value = config.modes[0].sample_attributes(&mut rng);
+        let inherited = &config.modes[0];
+        let value = LifeAttributes::sample(inherited.health, inherited.armor, inherited.helmet, &mut rng);
         assert!((13..=17).contains(&value.health));
         assert!(value.armor <= 3);
+        let fixed = &config.modes[1];
         assert_eq!(
-            config.modes[1].sample_attributes(&mut rng),
+            LifeAttributes::sample(fixed.health, fixed.armor, fixed.helmet, &mut rng),
             LifeAttributes {
                 health: 71,
                 armor: 8,

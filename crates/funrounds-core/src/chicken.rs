@@ -5,6 +5,18 @@ use crate::PlayerTask;
 use rand::{Rng, RngExt};
 use serde::Deserialize;
 
+pub(crate) const WORLD_SCALE_MIN: f64 = 0.5;
+pub(crate) const WORLD_SCALE_MAX: f64 = 15.0;
+
+/// Draw an ordinary chicken's scale: 20% small, 60% normal, and 20% giant.
+pub fn sample_ordinary_chicken_scale(rng: &mut impl Rng) -> f32 {
+    match rng.random_range(1..=5) {
+        5 => rng.random_range(3.0..=WORLD_SCALE_MAX as f32),
+        4 => rng.random_range(WORLD_SCALE_MIN as f32..=0.75),
+        _ => rng.random_range(0.75..=3.0),
+    }
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
@@ -14,7 +26,6 @@ pub enum ChickenHealthBasis {
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct ChickenPercentRange {
     pub min: f32,
@@ -443,6 +454,7 @@ impl ChickenEatingState {
 
     /// Applies one accepted chicken interaction; the caller supplies the same round/life task
     /// used to create this state and the actual spawn-health base captured by the adapter.
+    #[cfg(test)]
     pub fn consume(
         &mut self,
         task: PlayerTask,
@@ -580,23 +592,23 @@ fn classify_chicken_risk(roll: u32, undigested: u32, per_undigested: u32, offset
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct ChickenInput {
-    #[serde(default, deserialize_with = "crate::config::present")]
-    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
+    #[serde(default, deserialize_with = "crate::jsonc::present")]
+    #[cfg_attr(feature = "schema", schemars(transform = crate::v2::schema::non_null))]
     spawn: Option<ChickenSpawnInput>,
-    #[serde(default, deserialize_with = "crate::config::present")]
-    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
+    #[serde(default, deserialize_with = "crate::jsonc::present")]
+    #[cfg_attr(feature = "schema", schemars(transform = crate::v2::schema::non_null))]
     eating: Option<ChickenEatingInput>,
-    #[serde(default, deserialize_with = "crate::config::present")]
-    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
+    #[serde(default, deserialize_with = "crate::jsonc::present")]
+    #[cfg_attr(feature = "schema", schemars(transform = crate::v2::schema::non_null))]
     kill_blast: Option<ChickenBlastInput>,
-    #[serde(default, deserialize_with = "crate::config::present")]
-    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
+    #[serde(default, deserialize_with = "crate::jsonc::present")]
+    #[cfg_attr(feature = "schema", schemars(transform = crate::v2::schema::non_null))]
     risk_blast: Option<ChickenBlastInput>,
-    #[serde(default, deserialize_with = "crate::config::present")]
-    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
+    #[serde(default, deserialize_with = "crate::jsonc::present")]
+    #[cfg_attr(feature = "schema", schemars(transform = crate::v2::schema::non_null))]
     damage_chain: Option<ChickenDamageChainInput>,
-    #[serde(default, deserialize_with = "crate::config::present")]
-    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
+    #[serde(default, deserialize_with = "crate::jsonc::present")]
+    #[cfg_attr(feature = "schema", schemars(transform = crate::v2::schema::non_null))]
     revenge: Option<ChickenRevengeInput>,
 }
 
@@ -622,17 +634,17 @@ impl ChickenInput {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(default, deny_unknown_fields)]
 struct ChickenRevengeInput {
-    #[serde(default, deserialize_with = "crate::config::present")]
-    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
+    #[serde(default, deserialize_with = "crate::jsonc::present")]
+    #[cfg_attr(feature = "schema", schemars(transform = crate::v2::schema::non_null))]
     enabled: Option<bool>,
-    #[serde(default, deserialize_with = "crate::config::present")]
-    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
+    #[serde(default, deserialize_with = "crate::jsonc::present")]
+    #[cfg_attr(feature = "schema", schemars(transform = crate::v2::schema::non_null))]
     eating_risk_per_grudge: Option<u32>,
-    #[serde(default, deserialize_with = "crate::config::present")]
-    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
+    #[serde(default, deserialize_with = "crate::jsonc::present")]
+    #[cfg_attr(feature = "schema", schemars(transform = crate::v2::schema::non_null))]
     kill_chance_per_grudge: Option<u32>,
-    #[serde(default, deserialize_with = "crate::config::present")]
-    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
+    #[serde(default, deserialize_with = "crate::jsonc::present")]
+    #[cfg_attr(feature = "schema", schemars(transform = crate::v2::schema::non_null))]
     c4: Option<ChickenRevengeC4>,
 }
 
@@ -651,14 +663,14 @@ impl ChickenRevengeInput {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(default, deny_unknown_fields)]
 struct ChickenDamageChainInput {
-    #[serde(default, deserialize_with = "crate::config::present")]
-    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
+    #[serde(default, deserialize_with = "crate::jsonc::present")]
+    #[cfg_attr(feature = "schema", schemars(transform = crate::v2::schema::non_null))]
     allow_fire: Option<bool>,
-    #[serde(default, deserialize_with = "crate::config::present")]
-    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
+    #[serde(default, deserialize_with = "crate::jsonc::present")]
+    #[cfg_attr(feature = "schema", schemars(transform = crate::v2::schema::non_null))]
     allow_explosion: Option<bool>,
-    #[serde(default, deserialize_with = "crate::config::present")]
-    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
+    #[serde(default, deserialize_with = "crate::jsonc::present")]
+    #[cfg_attr(feature = "schema", schemars(transform = crate::v2::schema::non_null))]
     allow_chicken_explosion: Option<bool>,
 }
 
@@ -676,11 +688,11 @@ impl ChickenDamageChainInput {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(default, deny_unknown_fields)]
 struct ChickenSpawnInput {
-    #[serde(default, deserialize_with = "crate::config::present")]
-    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
+    #[serde(default, deserialize_with = "crate::jsonc::present")]
+    #[cfg_attr(feature = "schema", schemars(transform = crate::v2::schema::non_null))]
     per_player: Option<u32>,
-    #[serde(default, deserialize_with = "crate::config::present")]
-    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
+    #[serde(default, deserialize_with = "crate::jsonc::present")]
+    #[cfg_attr(feature = "schema", schemars(transform = crate::v2::schema::non_null))]
     minimum: Option<u32>,
 }
 
@@ -697,23 +709,23 @@ impl ChickenSpawnInput {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(default, deny_unknown_fields)]
 struct ChickenEatingInput {
-    #[serde(default, deserialize_with = "crate::config::present")]
-    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
+    #[serde(default, deserialize_with = "crate::jsonc::present")]
+    #[cfg_attr(feature = "schema", schemars(transform = crate::v2::schema::non_null))]
     enabled: Option<bool>,
-    #[serde(default, deserialize_with = "crate::config::present")]
-    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
+    #[serde(default, deserialize_with = "crate::jsonc::present")]
+    #[cfg_attr(feature = "schema", schemars(transform = crate::v2::schema::non_null))]
     digestion_seconds: Option<f32>,
-    #[serde(default, deserialize_with = "crate::config::present")]
-    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
+    #[serde(default, deserialize_with = "crate::jsonc::present")]
+    #[cfg_attr(feature = "schema", schemars(transform = crate::v2::schema::non_null))]
     risk_offset: Option<i32>,
-    #[serde(default, deserialize_with = "crate::config::present")]
-    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
+    #[serde(default, deserialize_with = "crate::jsonc::present")]
+    #[cfg_attr(feature = "schema", schemars(transform = crate::v2::schema::non_null))]
     risk_per_undigested: Option<u32>,
-    #[serde(default, deserialize_with = "crate::config::present")]
-    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
+    #[serde(default, deserialize_with = "crate::jsonc::present")]
+    #[cfg_attr(feature = "schema", schemars(transform = crate::v2::schema::non_null))]
     heal: Option<ChickenHealInput>,
-    #[serde(default, deserialize_with = "crate::config::present")]
-    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
+    #[serde(default, deserialize_with = "crate::jsonc::present")]
+    #[cfg_attr(feature = "schema", schemars(transform = crate::v2::schema::non_null))]
     damage: Option<ChickenDamageInput>,
 }
 
@@ -736,17 +748,17 @@ impl ChickenEatingInput {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(default, deny_unknown_fields)]
 struct ChickenHealInput {
-    #[serde(default, deserialize_with = "crate::config::present")]
-    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
+    #[serde(default, deserialize_with = "crate::jsonc::present")]
+    #[cfg_attr(feature = "schema", schemars(transform = crate::v2::schema::non_null))]
     basis: Option<ChickenHealthBasis>,
-    #[serde(default, deserialize_with = "crate::config::present")]
-    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
+    #[serde(default, deserialize_with = "crate::jsonc::present")]
+    #[cfg_attr(feature = "schema", schemars(transform = crate::v2::schema::non_null))]
     min: Option<f32>,
-    #[serde(default, deserialize_with = "crate::config::present")]
-    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
+    #[serde(default, deserialize_with = "crate::jsonc::present")]
+    #[cfg_attr(feature = "schema", schemars(transform = crate::v2::schema::non_null))]
     max: Option<f32>,
-    #[serde(default, deserialize_with = "crate::config::present")]
-    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
+    #[serde(default, deserialize_with = "crate::jsonc::present")]
+    #[cfg_attr(feature = "schema", schemars(transform = crate::v2::schema::non_null))]
     minimum_health: Option<i32>,
 }
 
@@ -809,11 +821,11 @@ impl ChickenDamageInput {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(default, deny_unknown_fields)]
 struct ChickenBlastInput {
-    #[serde(default, deserialize_with = "crate::config::present")]
-    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
+    #[serde(default, deserialize_with = "crate::jsonc::present")]
+    #[cfg_attr(feature = "schema", schemars(transform = crate::v2::schema::non_null))]
     damage: Option<f32>,
-    #[serde(default, deserialize_with = "crate::config::present")]
-    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
+    #[serde(default, deserialize_with = "crate::jsonc::present")]
+    #[cfg_attr(feature = "schema", schemars(transform = crate::v2::schema::non_null))]
     radius: Option<f32>,
 }
 
@@ -826,18 +838,17 @@ impl ChickenBlastInput {
     }
 }
 
+#[cfg(feature = "legacy-v1-migrate")]
 #[derive(Clone, Debug, Default, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct HealthshotInput {
-    #[serde(default, deserialize_with = "crate::config::present")]
-    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
+    #[serde(default, deserialize_with = "crate::jsonc::present")]
     heal_base_fraction: Option<f32>,
-    #[serde(default, deserialize_with = "crate::config::present")]
-    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
+    #[serde(default, deserialize_with = "crate::jsonc::present")]
     cap_base_multiple: Option<u32>,
 }
 
+#[cfg(feature = "legacy-v1-migrate")]
 impl HealthshotInput {
     pub(crate) fn resolve(self) -> Result<HealthshotConfig, String> {
         let defaults = HealthshotConfig::default();
@@ -850,15 +861,14 @@ impl HealthshotInput {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "legacy-v1-migrate"))]
 mod tests {
     use super::*;
-    use crate::{Capabilities, Config, PlayerTracker, RoundController};
+    use crate::{Capabilities, Config, PlayerTracker, v2::RoundController};
     use rand::{SeedableRng, rngs::StdRng};
 
     fn task() -> PlayerTask {
-        let config = Config::parse(include_str!("../../../tests/fixtures/configs/minimal.jsonc")).unwrap();
-        let mut rounds = RoundController::new(Some(config), Capabilities::default()).unwrap();
+        let mut rounds = RoundController::new(None, Capabilities::default()).unwrap();
         let mut rng = StdRng::seed_from_u64(17);
         assert!(rounds.start_round(rounds.round_key(1), false, &mut rng));
         let mut players = PlayerTracker::default();
@@ -969,7 +979,7 @@ mod tests {
     fn c4_revenge_is_separately_opt_in_and_uses_bounded_settings() {
         use crate::config::tests::setting;
         use serde_json::json;
-        let base = include_str!("../../../tests/fixtures/configs/minimal.jsonc");
+        let base = include_str!("migrate/fixtures/v1-minimal.jsonc");
         let with = |revenge| Config::parse(&setting(base, "/chicken/revenge", revenge));
         let config = with(json!({"enabled":true})).unwrap();
         assert_eq!(config.chicken.unwrap().revenge.c4, None);
@@ -990,7 +1000,7 @@ mod tests {
     fn chicken_revenge_configuration_is_opt_in_and_validates_probability() {
         use crate::config::tests::setting;
         use serde_json::json;
-        let base = include_str!("../../../tests/fixtures/configs/minimal.jsonc");
+        let base = include_str!("migrate/fixtures/v1-minimal.jsonc");
         let config = Config::parse(&setting(base, "/chicken", json!({}))).unwrap();
         assert!(!config.chicken.unwrap().revenge.enabled);
         let config = Config::parse(&setting(

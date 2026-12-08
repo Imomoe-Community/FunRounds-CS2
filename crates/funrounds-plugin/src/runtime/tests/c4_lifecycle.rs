@@ -127,6 +127,7 @@ fn warmup_c4_assignment_waits_for_a_valid_t_player_without_changing_formal_timin
     use funrounds_core::{Capabilities, Phase};
 
     let _imports = crate::NATIVE_IMPORT_TEST.lock().unwrap();
+    crate::test_support::init_plugify_strings();
     crate::test_support::init_plugify_int32_vectors();
     let _reset = install_c4_assignment_imports();
     C4_ASSIGNMENT_TEST_T_PRESENT.store(false, std::sync::atomic::Ordering::Relaxed);

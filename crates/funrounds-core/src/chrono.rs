@@ -1,11 +1,12 @@
 // Copyright (C) 2026 Mai Ooizumi
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+#[cfg(feature = "legacy-v1-migrate")]
 use serde::Deserialize;
 
-const EQUAL_HEALTH_SECONDS: f64 = 6.0;
 const INTERRUPT_SECONDS: f64 = 0.5;
 // Match the Source SDK default world extent (worldsize.h).
+#[cfg(feature = "legacy-v1-migrate")]
 const MAX_STASIS_DISTANCE: f32 = 32_768.0;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -27,24 +28,21 @@ impl Default for TemporalStasis {
     }
 }
 
+#[cfg(feature = "legacy-v1-migrate")]
 #[derive(Clone, Copy, Debug, Default, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct TemporalStasisInput {
-    #[serde(default, deserialize_with = "crate::config::present")]
-    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
+    #[serde(default, deserialize_with = "crate::jsonc::present")]
     max_distance: Option<f32>,
-    #[serde(default, deserialize_with = "crate::config::present")]
-    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
+    #[serde(default, deserialize_with = "crate::jsonc::present")]
     min_duration: Option<f64>,
-    #[serde(default, deserialize_with = "crate::config::present")]
-    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
+    #[serde(default, deserialize_with = "crate::jsonc::present")]
     max_duration: Option<f64>,
-    #[serde(default, deserialize_with = "crate::config::present")]
-    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
+    #[serde(default, deserialize_with = "crate::jsonc::present")]
     caster_speed_multiplier: Option<f32>,
 }
 
+#[cfg(feature = "legacy-v1-migrate")]
 impl TemporalStasisInput {
     pub(crate) fn resolve(self, base: Option<TemporalStasis>) -> Result<TemporalStasis, String> {
         let base = base.unwrap_or_default();
@@ -68,13 +66,6 @@ impl TemporalStasisInput {
             return Err("caster_speed_multiplier must be finite and in (0, 1]".into());
         }
         Ok(settings)
-    }
-}
-
-impl TemporalStasis {
-    pub fn duration(self, target_hp: i32, caster_hp: i32) -> Option<f64> {
-        (target_hp > 0 && caster_hp > 0)
-            .then(|| (EQUAL_HEALTH_SECONDS * f64::from(target_hp) / f64::from(caster_hp)).clamp(self.min_duration, self.max_duration))
     }
 }
 
@@ -142,6 +133,10 @@ impl StasisClock {
     /// Identity/weapon invalidation takes priority even during interrupt recovery.
     /// Completion requires a valid hold through the deadline, and is consumed here.
     pub fn advance(&mut self, now: f64, valid: bool, maintained: bool) -> StasisStep {
+        self.advance_with_interrupt(now, valid, maintained, INTERRUPT_SECONDS)
+    }
+
+    pub fn advance_with_interrupt(&mut self, now: f64, valid: bool, maintained: bool, interrupt_seconds: f64) -> StasisStep {
         if !valid {
             *self = Self::Finished;
             return StasisStep::Release;
@@ -149,7 +144,7 @@ impl StasisClock {
         match *self {
             Self::Channeling { .. } if !maintained => {
                 *self = Self::Recovery {
-                    until: now + INTERRUPT_SECONDS,
+                    until: now + interrupt_seconds,
                 };
                 StasisStep::Interrupted
             }
@@ -167,7 +162,7 @@ impl StasisClock {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "legacy-v1-migrate"))]
 mod tests {
     use super::*;
 
@@ -225,7 +220,7 @@ mod tests {
 
     #[test]
     fn health_is_sampled_on_lock_and_completion_is_consumed_once() {
-        let config = TemporalStasis::default();
+        let config = crate::v2::ChronoStasisSettings::default();
         assert_eq!(config.duration(100, 100), Some(6.0));
         assert_eq!(config.duration(1, 100), Some(0.5));
         assert_eq!(config.duration(100, 1), Some(10.0));

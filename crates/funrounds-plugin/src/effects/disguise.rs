@@ -30,6 +30,7 @@ pub(crate) fn probe() -> crate::capability::Probe {
         __s2sdk_GetEntityModel, __s2sdk_SetEntityModel, __s2sdk_TeleportEntity,
         __s2sdk_GetEntityAbsOrigin, __s2sdk_GetEntityAbsAngles,
         __s2sdk_SetEntityAbsOrigin, __s2sdk_SetEntityAbsAngles,
+        __s2sdk_GetEntityModelScale, __s2sdk_SetEntityModelScale,
         __s2sdk_GetHiddenTransmitEntities, __s2sdk_HideTransmitEntity, __s2sdk_ShowTransmitEntity,
     );
     probe.schema("CEntityInstance", "m_pEntity");
@@ -119,6 +120,12 @@ impl Disguise {
         self.prop.filter(|&prop| pointer(prop).is_some())
     }
 
+    #[cfg(test)]
+    pub(super) fn set_proxy_for_test(&mut self, prop: i32, pose: WorldPose) {
+        self.prop = Some(prop);
+        self.pose = Some(pose);
+    }
+
     pub(super) fn needs_pose(&self, pose: WorldPose) -> bool {
         self.proxy().is_none() || self.pose != Some(pose)
     }
@@ -131,15 +138,24 @@ impl Disguise {
         scale: Option<f32>,
         current: impl Fn() -> bool,
     ) -> Result<i32, Fault> {
-        let prop = if let Some(prop) = self.proxy() {
-            if let Some(previous) = self.pose {
-                pose.sync(prop, previous);
+        let prop = if let (Some(prop), Some(previous)) = (self.proxy(), self.pose) {
+            pose.sync(prop, previous);
+            if let Some(target_scale) = scale
+                && (s2sdk::GetEntityModelScale(prop) - target_scale).abs() > 0.0001
+            {
+                s2sdk::SetEntityModelScale(prop, target_scale);
             }
             prop
         } else {
-            let prop = create_prop().map_err(|error| scoped_fault(self.owner, error))?;
+            if let Some(prop) = self.prop {
+                remove_prop(prop).map_err(prop_fault)?;
+                self.prop = None;
+                self.proxy_render.remove(&prop);
+            }
+            let prop = create_prop()?;
             self.prop = Some(prop);
-            spawn_visual(prop, model, pose, animated, scale, current).map_err(|error| scoped_fault(self.owner, error))?;
+            self.pose = None;
+            spawn_visual(prop, model, pose, animated, scale, current)?;
             prop
         };
         self.pose = Some(pose);
@@ -270,7 +286,7 @@ fn prop_fault(message: impl Into<String>) -> Fault {
 }
 
 pub(super) fn scoped_fault(owner: Mechanism, error: Fault) -> Fault {
-    if error.scope == Scope::Cancelled {
+    if matches!(error.scope, Scope::Cancelled | Scope::Operation(_)) {
         error
     } else {
         Fault::mechanism(owner, error.to_string())
@@ -338,9 +354,6 @@ pub(super) fn spawn_visual(
     }
     if let Some(scale) = scale {
         s2sdk::SetEntityModelScale(prop, scale);
-        if (s2sdk::GetEntityModelScale(prop) - scale).abs() > 0.001 {
-            return Err(prop_fault("visual prop scale was not applied"));
-        }
     }
     s2sdk::TeleportEntity(prop, &pose.origin, &pose.angles, &Vec3::default());
     // A schema write alone leaves the registered physics shape in movement sweeps.

@@ -1,22 +1,22 @@
 // Copyright (C) 2026 Mai Ooizumi
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+#[cfg(feature = "legacy-v1-migrate")]
 use crate::Mode;
 use serde::Deserialize;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
+#[cfg(feature = "legacy-v1-migrate")]
+use std::collections::BTreeSet;
 use std::num::NonZeroU32;
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct TimedAbility {
     /// How long the effect lasts.
-    #[cfg_attr(feature = "schema", schemars(range(min = 0.1, max = 10.0)))]
     pub duration_seconds: f32,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum SpatialTransfer {
     /// Move behind the target without moving the target.
@@ -37,10 +37,10 @@ pub enum SpatialTransfer {
 #[serde(deny_unknown_fields)]
 pub struct ImpactLanding {
     /// Maximum distance from the original muzzle to the impact.
-    #[cfg_attr(feature = "schema", schemars(transform = crate::config::positive))]
+    #[cfg_attr(feature = "schema", schemars(transform = crate::v2::schema::positive))]
     pub max_distance_units: f32,
     /// How far below the arrival candidate to look for support.
-    #[cfg_attr(feature = "schema", schemars(transform = crate::config::positive))]
+    #[cfg_attr(feature = "schema", schemars(transform = crate::v2::schema::positive))]
     pub floor_probe_units: f32,
 }
 
@@ -51,7 +51,7 @@ pub struct RingLanding {
     /// Inclusive horizontal radius range in game units, in ascending order.
     #[cfg_attr(feature = "schema", schemars(transform = positive_pair))]
     pub radius_units: [f32; 2],
-    #[cfg_attr(feature = "schema", schemars(transform = crate::config::positive))]
+    #[cfg_attr(feature = "schema", schemars(transform = crate::v2::schema::positive))]
     pub floor_probe_units: f32,
     /// Maximum points to check. Each can perform multiple native sweeps and
     /// an occupancy scan in one game tick; 32 bounds that synchronous work.
@@ -59,6 +59,7 @@ pub struct RingLanding {
     pub candidate_count: u8,
 }
 
+#[cfg(feature = "legacy-v1-migrate")]
 impl RingLanding {
     fn valid(self) -> bool {
         self.radius_units.into_iter().all(positive)
@@ -68,6 +69,7 @@ impl RingLanding {
     }
 }
 
+#[cfg(feature = "legacy-v1-migrate")]
 fn positive(value: f32) -> bool {
     value.is_finite() && value > 0.0
 }
@@ -78,11 +80,9 @@ fn positive_pair(schema: &mut schemars::Schema) {
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct WorldChicken {
     pub placement: RingLanding,
-    #[cfg_attr(feature = "schema", schemars(transform = crate::config::positive))]
     pub ttl_seconds: f32,
     /// Maximum owned chickens; cannot exceed max_total_world.
     pub max_owned: NonZeroU32,
@@ -90,32 +90,19 @@ pub struct WorldChicken {
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct BodyScale {
     /// Inclusive model multiplier range in ascending order; 1.0 is the stock size.
-    #[cfg_attr(feature = "schema", schemars(transform = positive_pair))]
     pub scale: [f32; 2],
     /// Duration in game seconds.
-    #[cfg_attr(feature = "schema", schemars(transform = crate::config::positive))]
     pub duration_seconds: f32,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct ViewTurn {
     /// Inclusive signed yaw delta range in degrees. Pitch is unchanged.
-    #[cfg_attr(feature = "schema", schemars(transform = yaw_delta_range))]
     pub yaw_delta_degrees: [f32; 2],
-}
-
-#[cfg(feature = "schema")]
-fn yaw_delta_range(schema: &mut schemars::Schema) {
-    schema.insert(
-        "items".into(),
-        serde_json::json!({"type":"number","format":"float","minimum":-180,"maximum":180}),
-    );
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
@@ -149,6 +136,7 @@ pub enum Relocation {
     Swap,
 }
 
+#[cfg(feature = "legacy-v1-migrate")]
 impl SpatialTransfer {
     fn route(self, route: SpatialRoute, target: SpatialTarget) -> Option<Relocation> {
         match (self, route, target) {
@@ -165,27 +153,20 @@ impl SpatialTransfer {
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
-#[cfg_attr(feature = "schema", schemars(transform = crate::config::target_control_requires_effect))]
 pub struct TargetControl {
     /// Movement and fire restrictions that a hold step can apply.
-    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
-    #[serde(default, deserialize_with = "crate::config::present")]
+    #[serde(default, deserialize_with = "crate::jsonc::present")]
     pub hold: Option<Hold>,
     /// Time allowed for the actor's next physical knife hit against the target.
-    #[cfg_attr(feature = "schema", schemars(range(min = 0.1, max = 10.0), transform = crate::config::non_null))]
-    #[serde(default, deserialize_with = "crate::config::present")]
+    #[serde(default, deserialize_with = "crate::jsonc::present")]
     pub strike_window_seconds: Option<f32>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
-#[cfg_attr(feature = "schema", schemars(transform = crate::config::hold_requires_restriction))]
 pub struct Hold {
     /// How long the restrictions last.
-    #[cfg_attr(feature = "schema", schemars(range(min = 0.1, max = 10.0)))]
     pub duration_seconds: f32,
     /// Prevent the target from moving.
     pub movement: bool,
@@ -196,22 +177,17 @@ pub struct Hold {
 pub type Recipes = BTreeMap<String, Vec<RecipeBranch>>;
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct RecipeBranch {
     /// A unique branch ID within this recipe.
-    #[cfg_attr(feature = "schema", schemars(regex(pattern = "^[A-Za-z0-9_-]+$")))]
     pub id: String,
     /// Relative selection weight among the branches that can run.
-    #[cfg_attr(feature = "schema", schemars(range(min = 1, max = 100)))]
     pub weight: u8,
     /// Steps in execution order.
-    #[cfg_attr(feature = "schema", schemars(length(min = 1)))]
     pub steps: Vec<RecipeStep>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(tag = "ability", rename_all = "snake_case", deny_unknown_fields)]
 pub enum RecipeStep {
     TemporalRewind {
@@ -247,7 +223,6 @@ pub enum RecipeStep {
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum SelfTarget {
     #[serde(rename = "self")]
@@ -255,7 +230,6 @@ pub enum SelfTarget {
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum EnemyTarget {
     Enemy,
@@ -272,7 +246,6 @@ pub enum ViewTurnTarget {
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ControlEffect {
     Hold,
@@ -304,6 +277,7 @@ impl RecipeStep {
         }
     }
 
+    #[cfg(feature = "legacy-v1-migrate")]
     fn key(self) -> &'static str {
         match self {
             Self::TemporalRewind { .. } => "temporal_rewind",
@@ -324,6 +298,7 @@ impl RecipeStep {
         }
     }
 
+    #[cfg(feature = "legacy-v1-migrate")]
     pub fn resolve(self, mode: &Mode) -> Option<AbilityStep> {
         match self {
             Self::TemporalRewind { .. } => mode.temporal_rewind.map(AbilityStep::Rewind),
@@ -348,69 +323,53 @@ impl RecipeStep {
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(default, deny_unknown_fields)]
 pub struct Triggers {
     /// Run a recipe when the player presses Inspect with a matching weapon.
-    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
-    #[serde(default, deserialize_with = "crate::config::present")]
+    #[serde(default, deserialize_with = "crate::jsonc::present")]
     pub inspect: Option<InspectTrigger>,
     /// Roll for a recipe after the player loses health and survives.
-    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
-    #[serde(default, deserialize_with = "crate::config::present")]
+    #[serde(default, deserialize_with = "crate::jsonc::present")]
     pub on_hurt: Option<HurtTrigger>,
     /// Save the actor from a lethal hit and run an available recipe.
-    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
-    #[serde(default, deserialize_with = "crate::config::present")]
+    #[serde(default, deserialize_with = "crate::jsonc::present")]
     pub on_lethal: Option<LethalTrigger>,
     /// After one real firearm discharge.
-    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
-    #[serde(default, deserialize_with = "crate::config::present")]
+    #[serde(default, deserialize_with = "crate::jsonc::present")]
     pub on_fire: Option<FireTrigger>,
     /// Roll after actual health loss to an enemy that survives.
-    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
-    #[serde(default, deserialize_with = "crate::config::present")]
+    #[serde(default, deserialize_with = "crate::jsonc::present")]
     pub on_hit: Option<HitTrigger>,
     /// Periodically choose a living pair for a recipe.
-    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
-    #[serde(default, deserialize_with = "crate::config::present")]
+    #[serde(default, deserialize_with = "crate::jsonc::present")]
     pub interval: Option<IntervalTrigger>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct FireTrigger {
     pub recipe: String,
-    #[cfg_attr(feature = "schema", schemars(range(min = 1, max = 100)))]
     pub chance_percent: u8,
-    #[cfg_attr(feature = "schema", schemars(range(min = 0.0)))]
     pub cooldown_seconds: f32,
     pub uses_per_life: EventLifeLimit,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct HitTrigger {
     pub source: HurtSource,
     pub recipe: String,
-    #[cfg_attr(feature = "schema", schemars(range(min = 1, max = 100)))]
     pub chance_percent: u8,
-    #[cfg_attr(feature = "schema", schemars(range(min = 0.0)))]
     pub cooldown_seconds: f32,
     pub uses_per_life: EventLifeLimit,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct IntervalTrigger {
     pub recipe: String,
-    #[cfg_attr(feature = "schema", schemars(transform = crate::config::positive))]
     pub interval_seconds: f32,
     pub team_relation: TeamRelation,
-    #[cfg_attr(feature = "schema", schemars(range(min = 0.0)))]
     pub cooldown_seconds: f32,
     pub uses_per_life: EventLifeLimit,
 }
@@ -425,7 +384,6 @@ pub enum TeamRelation {
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct InspectTrigger {
     /// Which equipped weapon can activate the trigger.
@@ -433,25 +391,21 @@ pub struct InspectTrigger {
     /// The recipe to run.
     pub recipe: String,
     /// Time after a successful recipe before this trigger can run again.
-    #[cfg_attr(feature = "schema", schemars(range(min = 0.0, max = 300.0)))]
     pub cooldown_seconds: f32,
     /// Successful uses allowed per life. Null means unlimited.
     pub uses_per_life: LifeLimit,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct HurtTrigger {
     /// Which enemy damage can activate the trigger.
     pub source: HurtSource,
     /// Probability of activating the recipe after a qualifying hit.
-    #[cfg_attr(feature = "schema", schemars(range(min = 1, max = 100)))]
     pub chance_percent: u8,
     /// The recipe to run.
     pub recipe: String,
     /// Time after a successful recipe before this trigger can run again.
-    #[cfg_attr(feature = "schema", schemars(range(min = 0.0, max = 300.0)))]
     pub cooldown_seconds: f32,
     /// Successful uses allowed per life. Null means unlimited.
     pub uses_per_life: LifeLimit,
@@ -466,7 +420,6 @@ pub enum InspectWeapon {
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum HurtSource {
     DirectFirearm,
@@ -474,13 +427,10 @@ pub enum HurtSource {
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct LethalTrigger {
     pub recipe: String,
-    #[cfg_attr(feature = "schema", schemars(schema_with = "lethal_sources_schema"))]
     pub sources: Vec<LethalSource>,
-    #[cfg_attr(feature = "schema", schemars(transform = crate::config::positive))]
     pub cooldown_seconds: f32,
     pub uses_per_life: NonZeroU32,
 }
@@ -494,27 +444,14 @@ pub enum LethalSource {
     Burn,
 }
 
-#[cfg(feature = "schema")]
-fn lethal_sources_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
-    schemars::json_schema!({"type":"array","minItems":1,"uniqueItems":true,"items":generator.subschema_for::<LethalSource>()})
-}
-
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(untagged)]
 pub enum LifeLimit {
-    Limited(#[cfg_attr(feature = "schema", schemars(range(min = 1, max = 100)))] u8),
+    Limited(u8),
     Unlimited(()),
 }
 
 impl LifeLimit {
-    pub fn allows(self, used: u8) -> bool {
-        match self {
-            Self::Limited(limit) => used < limit,
-            Self::Unlimited(()) => true,
-        }
-    }
-
     pub fn maximum(self) -> Option<u32> {
         match self {
             Self::Limited(limit) => Some(u32::from(limit)),
@@ -524,20 +461,10 @@ impl LifeLimit {
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(untagged)]
 pub enum EventLifeLimit {
     Limited(NonZeroU32),
     Unlimited(()),
-}
-
-impl EventLifeLimit {
-    pub fn maximum(self) -> Option<u32> {
-        match self {
-            Self::Limited(limit) => Some(limit.get()),
-            Self::Unlimited(()) => None,
-        }
-    }
 }
 
 impl Triggers {
@@ -557,10 +484,7 @@ impl Triggers {
     }
 }
 
-pub(crate) fn valid_id(id: &str) -> bool {
-    !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
-}
-
+#[cfg(feature = "legacy-v1-migrate")]
 pub(crate) fn validate(mode: &Mode) -> Result<(), String> {
     if let Some(SpatialTransfer::Routes {
         bullet_impact,
@@ -617,12 +541,13 @@ pub(crate) fn validate(mode: &Mode) -> Result<(), String> {
         return Err("view_turn.yaw_delta_degrees requires an ordered range in [-180, 180] with a nonzero angle".into());
     }
     for (id, branches) in &mode.recipes {
-        if !valid_id(id) || branches.is_empty() {
+        if !crate::jsonc::valid_ascii_id(id) || branches.is_empty() {
             return Err(format!("recipe {id:?} needs an ASCII ID and at least one branch"));
         }
         let mut ids = BTreeSet::new();
         for branch in branches {
-            if !valid_id(&branch.id) || !ids.insert(&branch.id) || !(1..=100).contains(&branch.weight) || branch.steps.is_empty() {
+            if !crate::jsonc::valid_ascii_id(&branch.id) || !ids.insert(&branch.id) || !(1..=100).contains(&branch.weight) || branch.steps.is_empty()
+            {
                 return Err(format!(
                     "recipe {id:?}: branch {:?} needs a unique ASCII ID, a weight in [1, 100] and at least one step",
                     branch.id
@@ -757,9 +682,9 @@ pub(crate) fn validate(mode: &Mode) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "legacy-v1-migrate"))]
 mod tests {
-    use crate::{Capabilities, Config, Mode};
+    use crate::{Config, Mode};
     use serde_json::{Value, json};
 
     fn fixture() -> Value {
@@ -788,8 +713,7 @@ mod tests {
         let mut config = fixture();
         let valid = json!({"recipe":"escape","sources":["enemy_damage","fall","burn"],"cooldown_seconds":8,"uses_per_life":1});
         config["defaults"]["triggers"]["on_lethal"] = valid.clone();
-        let mode = parse(&config).unwrap();
-        assert!(Capabilities::default().missing_for(&mode).contains(&"triggers.on_lethal"));
+        parse(&config).unwrap();
         for (key, value) in [
             ("sources", json!([])),
             ("sources", json!(["fall", "fall"])),
@@ -1001,42 +925,5 @@ mod tests {
         let mut config = fixture();
         config["defaults"]["abilities"]["hurt_transfer"] = json!(true);
         assert!(parse(&config).is_err());
-    }
-
-    #[test]
-    fn enemy_inspect_requires_aim_capability_without_spatial_transfer() {
-        let mut config = fixture();
-        config["modes"][0]["abilities"]["target_control"] = json!({"hold":{"duration_seconds":1,"movement":true,"fire":false}});
-        config["defaults"]["recipes"]["escape"] = json!([
-            {"id":"hold","weight":1,"steps":[{"ability":"target_control","target":"enemy","effect":"hold"}]}
-        ]);
-        let mode = parse(&config).unwrap();
-        let caps = Capabilities::default();
-        assert!(caps.missing_for(&mode).contains(&"triggers.inspect.enemy_target"));
-        assert!(!caps.missing_for(&mode).contains(&"spatial_transfer"));
-        config["defaults"]["triggers"] = json!({"on_hurt":{
-            "recipe":"escape","source":"enemy_damage","chance_percent":100,"cooldown_seconds":0,"uses_per_life":null
-        }});
-        assert!(!caps.missing_for(&parse(&config).unwrap()).contains(&"triggers.inspect.enemy_target"));
-    }
-
-    #[test]
-    fn capability_probe_only_accounts_for_reachable_steps() {
-        let mut config = fixture();
-        config["modes"][0]["triggers"] = json!({"on_hurt":{
-            "recipe":"cloak","source":"enemy_damage","chance_percent":100,"cooldown_seconds":0,"uses_per_life":null
-        }});
-        config["modes"][0]["recipes"] = json!({"cloak":[
-            {"id":"cloak","weight":1,"steps":[{"ability":"visual_invisibility","target":"self"}]}
-        ]});
-        let mode = parse(&config).unwrap();
-        let caps = Capabilities::default();
-        let missing = caps.missing_for(&mode);
-        for needed in ["triggers.on_hurt", "visual_invisibility"] {
-            assert!(missing.contains(&needed), "{missing:?}");
-        }
-        for unused in ["triggers.inspect", "temporal_rewind", "leave_chicken", "direct_firearm_contact"] {
-            assert!(!missing.contains(&unused), "{missing:?}");
-        }
     }
 }

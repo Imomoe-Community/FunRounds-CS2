@@ -178,6 +178,74 @@ pub type _GetClientWeapons = unsafe extern "C" fn(i32) -> Arr<i32>;
 #[unsafe(no_mangle)]
 pub static mut __s2sdk_GetClientWeapons: Option<_GetClientWeapons> = None;
 
+/// Gets the listen override between a receiver and a sender.
+///
+/// # Arguments
+/// * `receiverSlot` - (int32): The slot of the player who listens.
+/// * `senderSlot` - (int32): The slot of the player who speaks.
+///
+/// # Returns - (uint8):
+/// The listen override for this pair.
+#[track_caller]
+#[allow(dead_code, non_snake_case)]
+pub fn GetClientListening(receiverSlot: i32, senderSlot: i32) -> ListenOverride {
+    unsafe { __s2sdk_GetClientListening.expect("GetClientListening function was not found")(receiverSlot, senderSlot) }
+}
+pub type _GetClientListening = unsafe extern "C" fn(i32, i32) -> ListenOverride;
+#[allow(dead_code, non_upper_case_globals)]
+#[unsafe(no_mangle)]
+pub static mut __s2sdk_GetClientListening: Option<_GetClientListening> = None;
+
+/// Sets the listen override between a receiver and a sender until the receiver disconnects.
+///
+/// # Arguments
+/// * `receiverSlot` - (int32): The slot of the player who listens.
+/// * `senderSlot` - (int32): The slot of the player who speaks.
+/// * `listen` - (uint8): The listen override to set.
+#[track_caller]
+#[allow(dead_code, non_snake_case)]
+pub fn SetClientListening(receiverSlot: i32, senderSlot: i32, listen: ListenOverride) {
+    unsafe { __s2sdk_SetClientListening.expect("SetClientListening function was not found")(receiverSlot, senderSlot, listen) }
+}
+pub type _SetClientListening = unsafe extern "C" fn(i32, i32, ListenOverride);
+#[allow(dead_code, non_upper_case_globals)]
+#[unsafe(no_mangle)]
+pub static mut __s2sdk_SetClientListening: Option<_SetClientListening> = None;
+
+/// Gets the chat override between a receiver and a sender.
+///
+/// # Arguments
+/// * `receiverSlot` - (int32): The slot of the player who reads.
+/// * `senderSlot` - (int32): The slot of the player who writes.
+///
+/// # Returns - (uint8):
+/// The chat override for this pair.
+#[track_caller]
+#[allow(dead_code, non_snake_case)]
+pub fn GetClientChatListening(receiverSlot: i32, senderSlot: i32) -> ListenOverride {
+    unsafe { __s2sdk_GetClientChatListening.expect("GetClientChatListening function was not found")(receiverSlot, senderSlot) }
+}
+pub type _GetClientChatListening = unsafe extern "C" fn(i32, i32) -> ListenOverride;
+#[allow(dead_code, non_upper_case_globals)]
+#[unsafe(no_mangle)]
+pub static mut __s2sdk_GetClientChatListening: Option<_GetClientChatListening> = None;
+
+/// Sets the chat override between a receiver and a sender until the receiver disconnects.
+///
+/// # Arguments
+/// * `receiverSlot` - (int32): The slot of the player who reads.
+/// * `senderSlot` - (int32): The slot of the player who writes.
+/// * `listen` - (uint8): The chat override to set.
+#[track_caller]
+#[allow(dead_code, non_snake_case)]
+pub fn SetClientChatListening(receiverSlot: i32, senderSlot: i32, listen: ListenOverride) {
+    unsafe { __s2sdk_SetClientChatListening.expect("SetClientChatListening function was not found")(receiverSlot, senderSlot, listen) }
+}
+pub type _SetClientChatListening = unsafe extern "C" fn(i32, i32, ListenOverride);
+#[allow(dead_code, non_upper_case_globals)]
+#[unsafe(no_mangle)]
+pub static mut __s2sdk_SetClientChatListening: Option<_SetClientChatListening> = None;
+
 /// Removes a player's weapon.
 ///
 /// # Arguments

@@ -4,6 +4,19 @@
 #[allow(unused_imports)]
 use plugify::vector_enum_traits;
 
+/// Override of whether a receiver hears a sender.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListenOverride {
+    /// Voice flags decide.
+    Default = 0,
+    /// The receiver doesn't hear the sender.
+    Mute = 1,
+    /// The receiver hears the sender.
+    Hear = 2,
+}
+vector_enum_traits!(ListenOverride, u8);
+
 /// Enum representing various flags for ConVars and ConCommands.
 #[repr(i64)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -266,6 +279,27 @@ pub enum FieldType {
     Quaternion = 19,
 }
 vector_enum_traits!(FieldType, i32);
+
+/// Action passed to a menu's handler callback.
+#[repr(i32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MenuAction {
+    Start = 0,
+    Select = 1,
+    Cancel = 2,
+    End = 3,
+}
+vector_enum_traits!(MenuAction, i32);
+
+/// Draw style for an individual menu item.
+#[repr(i32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MenuItemStyle {
+    Default = 0,
+    Disabled = 1,
+    Spacer = 2,
+}
+vector_enum_traits!(MenuItemStyle, i32);
 
 /// Ownership type for RAII wrappers
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

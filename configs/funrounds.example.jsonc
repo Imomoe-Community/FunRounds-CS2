@@ -1,7 +1,8 @@
-// Copy to addons/plugify/configs/funrounds/funrounds.jsonc to activate.
-// Add your own modes in this file or in the sibling modes/ directory.
+// Copy to funrounds.jsonc in the server's FunRounds config directory.
+// Use this generic mode to check that JSONC v2 is loaded correctly.
 {
   "$schema": "./schemas/funrounds.schema.json",
+  "schema_version": 2,
   "i18n": { "default_language": "zh-CN" },
   "modes": [
     {
@@ -9,14 +10,10 @@
       "enabled": true,
       "name_key": "mode.example.name",
       "description_key": "mode.example.description",
-      // Use item IDs without the weapon_ prefix.
-      "loadout": {
-        "weapons": ["famas", "p250"],
-        "clear_weapons": "all",
-        "give_weapons": "all"
-      },
-      "stats": { "health": 120, "armor": 50 },
-      "movement": { "gravity": 1.0 }
+      "base": {
+        "loadout": { "clear": true, "weapons": ["famas", "p250"] },
+        "modifiers": { "health": 120, "armor": 50 }
+      }
     }
   ]
 }

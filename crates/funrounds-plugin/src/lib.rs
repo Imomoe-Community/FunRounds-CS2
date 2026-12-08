@@ -1,6 +1,7 @@
 // Copyright (C) 2026 Mai Ooizumi
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+mod action_dispatch;
 mod afterburn;
 mod autostrafe;
 mod bombs;
@@ -9,9 +10,13 @@ mod cash;
 mod chicken_adapter;
 mod chicken_entities;
 mod chicken_motion;
+mod choice_hud;
+mod command_bridge;
 mod commands;
 mod compat;
+mod custom_hud;
 mod damage;
+mod damage_callback;
 mod disconnect;
 mod effects;
 mod fault;
@@ -24,12 +29,15 @@ mod imomoe_native_base;
 mod knife_trail;
 mod legacy_textmsg;
 mod logging;
+mod menu;
 mod night_vision;
 mod parameters;
 mod permissions;
 mod preferences;
 mod projectiles;
+mod quick_defuse_hud;
 mod random_spawn;
+mod round_banner_hud;
 mod runtime;
 #[allow(dead_code)]
 mod s2sdk;
@@ -47,6 +55,12 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock, TryLockError};
 use std::thread::ThreadId;
+
+pub(crate) use action_dispatch::remove_tracked_feedback;
+use action_dispatch::*;
+use command_bridge::*;
+pub(crate) use command_bridge::{menu_info_text, menu_snapshot, menu_text, run_menu_command};
+use damage_callback::*;
 
 const EVENTS: &[&str] = &[
     "round_start",
@@ -207,8 +221,11 @@ fn invalidate_grenade_guidance_spawn_epoch() {
 }
 
 fn sync_grenade_guidance_spawn_listener() {
+    if PANIC_PENDING.load(Ordering::Acquire) {
+        return;
+    }
     let requested = {
-        let mut guard = RUNTIME.lock().expect("FunRounds runtime poisoned");
+        let Ok(mut guard) = RUNTIME.lock() else { return };
         let Some(runtime) = guard.as_mut() else { return };
         runtime.take_grenade_guidance_spawn_listener_request()
     };
@@ -220,7 +237,9 @@ fn sync_grenade_guidance_spawn_listener() {
     }
     GRENADE_GUIDANCE_SPAWN_LISTENER_REGISTERED.store(true, Ordering::Release);
     s2sdk::OnEntitySpawned_Register(on_grenade_guidance_entity_spawned);
-    if let Some(runtime) = RUNTIME.lock().expect("FunRounds runtime poisoned").as_mut() {
+    if let Ok(mut guard) = RUNTIME.lock()
+        && let Some(runtime) = guard.as_mut()
+    {
         runtime.grenade_guidance_spawn_listener_ready();
         runtime.sync_grenade_guidance_spawn_epoch();
     }
@@ -253,7 +272,7 @@ unsafe extern "C" fn on_grenade_guidance_entity_spawned(handle: i32) {
         if tick >= 0 && game_time.is_finite() {
             GRENADE_GUIDANCE_SPAWN_QUEUE
                 .lock()
-                .expect("HE guidance spawn queue poisoned")
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .push(runtime::proximity::SpawnObservation {
                     handle,
                     tick,
@@ -262,14 +281,17 @@ unsafe extern "C" fn on_grenade_guidance_entity_spawned(handle: i32) {
                 });
         }
     }))
-    .unwrap_or_else(|_| contain_failure("entity spawn listener callback panic contained"));
+    .unwrap_or_else(|payload| contain_panic("entity spawn listener callback panic contained", payload));
 }
 
 // Install once when the effective configuration first needs the service. The callbacks
 // remain attached until unload; Runtime gates behavior on the current config/enabled state.
 fn sync_interaction_hooks() {
+    if PANIC_PENDING.load(Ordering::Acquire) {
+        return;
+    }
     let (healthshot, chicken) = {
-        let mut guard = RUNTIME.lock().expect("FunRounds runtime poisoned");
+        let Ok(mut guard) = RUNTIME.lock() else { return };
         let Some(runtime) = guard.as_mut() else { return };
         runtime.take_interaction_hook_requests()
     };
@@ -294,7 +316,7 @@ fn sync_interaction_hooks() {
     if healthshot_result.is_none() && chicken_result.is_none() {
         return;
     }
-    let mut guard = RUNTIME.lock().expect("FunRounds runtime poisoned");
+    let Ok(mut guard) = RUNTIME.lock() else { return };
     let Some(runtime) = guard.as_mut() else { return };
     if let Some(ready) = healthshot_result {
         if ready {
@@ -311,12 +333,6 @@ fn sync_interaction_hooks() {
         } else {
             runtime.chicken_use_hook_failure("native committed use-target selector unavailable or registration failed");
         }
-    }
-}
-
-fn process_grapple_cleanup(actions: Vec<runtime::grapple::Action>) {
-    for action in actions {
-        let _ = runtime::grapple::execute(action, || true);
     }
 }
 
@@ -399,6 +415,18 @@ fn sync_chicken_follow_blocking(runtime: &mut runtime::Runtime) {
     }
 }
 
+fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> &str {
+    payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("non-string panic payload")
+}
+
+pub(crate) fn contain_panic(context: &str, payload: Box<dyn std::any::Any + Send>) {
+    contain_failure(&format!("{context}: {}", panic_payload_message(payload.as_ref())));
+}
+
 fn contain_failure(context: &str) {
     // A synchronous callback may be unwinding while another frame still holds RUNTIME.
     // Publish the stop without locking; the next game update owns restoration.
@@ -408,7 +436,7 @@ fn contain_failure(context: &str) {
 }
 
 fn apply_pending_fault() -> Result<(), Box<dyn Error>> {
-    if !PANIC_PENDING.load(Ordering::Acquire) {
+    if !PANIC_PENDING.load(Ordering::Acquire) && !RUNTIME.is_poisoned() {
         return Ok(());
     }
     let mut guard = match RUNTIME.try_lock() {
@@ -429,8 +457,8 @@ fn apply_pending_fault() -> Result<(), Box<dyn Error>> {
 }
 
 fn boundary(action: impl FnOnce() -> Result<(), Box<dyn Error>>) -> Result<(), Box<dyn Error>> {
-    catch_unwind(AssertUnwindSafe(action)).unwrap_or_else(|_| {
-        contain_failure("panic contained at plugin boundary");
+    catch_unwind(AssertUnwindSafe(action)).unwrap_or_else(|payload| {
+        contain_panic("panic contained at plugin boundary", payload);
         Err("FunRounds: panic contained at plugin boundary".into())
     })
 }
@@ -477,11 +505,12 @@ fn unregister_resource_manifest_callback() -> Result<(), Box<dyn Error>> {
     unsafe { unregister(on_build_game_session_manifest) };
     RESOURCE_MANIFEST_CALLBACK_REGISTERED.store(false, Ordering::Release);
     runtime::weapon_charge::clear_particle_manifest();
+    night_vision::clear_tint_manifest();
     Ok(())
 }
 
 unsafe extern "C" fn on_build_game_session_manifest() {
-    if catch_unwind(AssertUnwindSafe(|| {
+    if let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
         if !RESOURCE_MANIFEST_CALLBACK_REGISTERED.load(Ordering::Acquire) {
             return;
         }
@@ -495,13 +524,12 @@ unsafe extern "C" fn on_build_game_session_manifest() {
         runtime::chickens::c4_revenge::precache();
         runtime::football::precache();
         runtime::weapon_charge::precache_manifest();
+        night_vision::precache_tint();
         if let Some(runtime) = RUNTIME.lock().unwrap_or_else(|p| p.into_inner()).as_mut() {
             runtime.refresh_wood_build_assets(mounted);
         }
-    }))
-    .is_err()
-    {
-        contain_failure("resource manifest callback panic contained");
+    })) {
+        contain_panic("resource manifest callback panic contained", payload);
     }
 }
 
@@ -530,7 +558,7 @@ fn start() -> Result<(), Box<dyn Error>> {
         }
         PANIC_PENDING.store(false, Ordering::Release);
         let config_path = i18n::config_path(&std::path::PathBuf::from(plugify::get_configs_dir().to_string()));
-        let config = funrounds_core::Config::load(&config_path).ok();
+        let config = funrounds_core::v2::Config::load(&config_path).ok();
         let log_dir = std::path::PathBuf::from(plugify::get_logs_dir().to_string()).join("funrounds");
         logging_started = true;
         logging::start(log_dir, config.as_ref().map_or_else(Default::default, |config| config.logging));
@@ -539,6 +567,7 @@ fn start() -> Result<(), Box<dyn Error>> {
         }
         compat::server_fixes::initialize();
         runtime::weapon_charge::set_pending_particles(config.as_ref(), false);
+        night_vision::queue_tint(config.as_ref().and_then(|config| config.night_vision.as_ref()));
         logging::event(LogLevel::Debug, "lifecycle", "Waiting for first game simulation before subscribing");
         register_resource_manifest_callback()?;
         PENDING.store(true, Ordering::Release);
@@ -549,6 +578,13 @@ fn start() -> Result<(), Box<dyn Error>> {
         logging::shutdown();
     }
     result
+}
+
+fn prepare_active_update() -> Result<(), Box<dyn Error>> {
+    apply_pending_fault()?;
+    sync_interaction_hooks();
+    sync_grenade_guidance_spawn_listener();
+    Ok(())
 }
 
 fn update(_dt: f32) -> Result<(), Box<dyn Error>> {
@@ -566,9 +602,9 @@ fn update(_dt: f32) -> Result<(), Box<dyn Error>> {
             let _ = disable_chicken_follow_block(true);
         }
         if ACTIVE.load(Ordering::Acquire) {
-            sync_interaction_hooks();
-            sync_grenade_guidance_spawn_listener();
-            apply_pending_fault()?;
+            prepare_active_update()?;
+            menu::process_events();
+            round_banner_hud::tick();
             apply_pending_bomb_explosion();
             process_team_conversion_work();
             let spawned_entities = take_grenade_guidance_spawn_queue();
@@ -587,6 +623,7 @@ fn update(_dt: f32) -> Result<(), Box<dyn Error>> {
                         action @ runtime::EngineAction::Rollback(..) => process_rollback_action(action),
                         action @ runtime::EngineAction::SettleLoadout(..) => process_loadout_settlement_action(action),
                         action @ (runtime::EngineAction::Loadout(..)
+                        | runtime::EngineAction::OverlayLoadout(..)
                         | runtime::EngineAction::Upgrade(..)
                         | runtime::EngineAction::Presentation(..)) => process_loadout_action(action),
                         runtime::EngineAction::Suicide(action) => runtime::suicide::execute(action)?,
@@ -649,8 +686,28 @@ fn update(_dt: f32) -> Result<(), Box<dyn Error>> {
                         runtime::EngineAction::Stasis(finish) => {
                             execute_valid_action(runtime::EngineAction::Stasis(finish), || runtime::chrono::stasis::finish(finish))?;
                         }
-                        runtime::EngineAction::Recipe(context) => runtime::recipes::execute(context),
-                        runtime::EngineAction::LethalRecipe(work) => runtime::recipes::execute_lethal(work),
+                        runtime::EngineAction::Devour(action) => {
+                            execute_valid_action(runtime::EngineAction::Devour(action), || match action {
+                                runtime::devour::Action::Capture { devourer, victim } => {
+                                    let mut guard = RUNTIME.lock().unwrap_or_else(|p| p.into_inner());
+                                    if let Some(runtime) = guard.as_mut() {
+                                        runtime.execute_devour_capture(devourer, victim);
+                                    }
+                                    Ok(())
+                                }
+                                runtime::devour::Action::Digest(digest) => {
+                                    let result = runtime::devour::execute_digest(digest);
+                                    let mut guard = RUNTIME.lock().unwrap_or_else(|p| p.into_inner());
+                                    if let Some(runtime) = guard.as_mut() {
+                                        runtime.finish_devour_digest(digest);
+                                    }
+                                    result?;
+                                    Ok(())
+                                }
+                            })?;
+                        }
+                        runtime::EngineAction::Rules(action) => runtime::rules::execute(action),
+                        action @ runtime::EngineAction::RuleLoadout(..) => process_rule_loadout(action),
                         runtime::EngineAction::Composed(action) => {
                             let checked = runtime::EngineAction::Composed(action.clone());
                             execute_valid_action(checked, || runtime::execute_composed(action))?;
@@ -668,6 +725,7 @@ fn update(_dt: f32) -> Result<(), Box<dyn Error>> {
                         }
                         runtime::EngineAction::Projectile(action) => process_projectile_action(action),
                         runtime::EngineAction::Combat(action) => runtime::combat::execute(action),
+                        runtime::EngineAction::ChainDamage(hit) => runtime::personal_combat::execute(hit)?,
                         runtime::EngineAction::ProjectileImpact(impact) => {
                             execute_valid_action(runtime::EngineAction::ProjectileImpact(impact), || {
                                 apply_projectile_impact(impact);
@@ -717,280 +775,13 @@ fn update(_dt: f32) -> Result<(), Box<dyn Error>> {
                     touch::clear_rescue_zones();
                 }
                 release_touch_hook_if_unused();
+            } else {
+                drop(guard);
             }
+            menu::process_pending_closes();
         }
         Ok(())
     })
-}
-
-fn inspect_valid_action<T>(action: &runtime::EngineAction, inspect: impl FnOnce(&runtime::Runtime) -> T) -> Result<Option<T>, Box<dyn Error>> {
-    let guard = RUNTIME.try_lock().map_err(|_| "FunRounds: runtime busy or poisoned")?;
-    Ok(guard
-        .as_ref()
-        .filter(|runtime| callbacks_active() && runtime.action_valid(action))
-        .map(inspect))
-}
-
-fn execute_valid_action(action: runtime::EngineAction, execute: impl FnOnce() -> Result<(), fault::Fault>) -> Result<(), Box<dyn Error>> {
-    if inspect_valid_action(&action, |_| ())?.is_some() {
-        handle_action_result(execute());
-    }
-    Ok(())
-}
-
-fn handle_action_result(result: Result<(), fault::Fault>) {
-    if let Err(error) = result
-        && let Some(runtime) = RUNTIME.lock().unwrap_or_else(|p| p.into_inner()).as_mut()
-    {
-        runtime.handle_fault(error);
-    }
-}
-
-fn engine_action_current(action: &runtime::EngineAction) -> bool {
-    let guard = RUNTIME.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    (callbacks_active() || matches!(action, runtime::EngineAction::Rollback(..)))
-        && guard
-            .as_ref()
-            .is_some_and(|runtime| runtime.on_game_thread() && runtime.action_valid(action))
-}
-
-fn process_ground_knives(batch: effects::equipment::GroundKnives) -> Result<(), Box<dyn Error>> {
-    {
-        let mut guard = RUNTIME.try_lock().map_err(|_| "FunRounds: runtime busy or poisoned")?;
-        let Some(runtime) = guard.as_mut().filter(|runtime| callbacks_active() && runtime.on_game_thread()) else {
-            return Ok(());
-        };
-        if !runtime.begin_ground_knives(batch) {
-            return Ok(());
-        }
-    }
-    for position in batch.positions() {
-        if !engine_action_current(&runtime::EngineAction::GroundKnives(batch)) {
-            break;
-        }
-        let handle = imomoe_native_base::CreateWorldItem(batch.definition, &position, false);
-        if let Some(runtime) = RUNTIME.lock().unwrap_or_else(|p| p.into_inner()).as_mut() {
-            if handle == -1 {
-                runtime.handle_fault(fault::Fault::mechanism(
-                    fault::Mechanism::GroundKnives,
-                    format!("world knife {} could not be created", batch.definition),
-                ));
-                break;
-            }
-            runtime.finish_world_item(batch.map_epoch, batch.task.round, handle);
-            if logging::debug_enabled() {
-                logging::event(
-                    LogLevel::Debug,
-                    "equipment",
-                    &format!(
-                        "Ground knife task={:?} itemdef={} handle={handle} position={position:?}",
-                        batch.task, batch.definition,
-                    ),
-                );
-            }
-        }
-    }
-    Ok(())
-}
-
-fn grenade_guidance_action_current(action: runtime::proximity::GuidanceAction) -> bool {
-    RUNTIME
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .as_mut()
-        .is_some_and(|runtime| runtime.check_grenade_guidance_action(action, callbacks_active()))
-}
-
-fn process_random_fuse_release(action: runtime::proximity::RandomFuseRelease) {
-    let current = RUNTIME
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .as_ref()
-        .is_some_and(|runtime| runtime.random_fuse_release_current(action));
-    if !current {
-        return;
-    }
-    let result = runtime::proximity::execute_random_fuse_release(action);
-    if let Some(runtime) = RUNTIME.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).as_mut() {
-        runtime.complete_random_fuse_release(action, result);
-    }
-}
-
-fn process_random_grenade_fuse(action: runtime::proximity::RandomGrenadeFuseAction) {
-    handle_action_result(runtime::proximity::execute_random_grenade_fuse(
-        action,
-        |action| engine_action_current(&runtime::EngineAction::RandomGrenadeFuse(action)),
-        |world_item_handle| {
-            let mut guard = RUNTIME.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            guard
-                .as_mut()
-                .is_some_and(|runtime| runtime.complete_random_grenade_fuse(action, world_item_handle))
-        },
-    ));
-}
-
-fn process_grenade_guidance_action(action: runtime::proximity::GuidanceAction) {
-    handle_action_result(runtime::proximity::execute_guidance(action, grenade_guidance_action_current, || {
-        let mut guard = RUNTIME.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.as_mut().is_some_and(|runtime| runtime.confirm_grenade_guidance_fuse_pause(action))
-    }));
-}
-
-fn grenade_guidance_fuse_restore_current(action: runtime::proximity::GuidanceFuseRestoreAction) -> bool {
-    let guard = RUNTIME.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    guard
-        .as_ref()
-        .is_some_and(|runtime| runtime.on_game_thread() && runtime.grenade_guidance_fuse_restore_action_valid(action))
-}
-
-fn process_grenade_guidance_fuse_restore(action: runtime::proximity::GuidanceFuseRestoreAction) {
-    let result = runtime::proximity::execute_guidance_fuse_restore(action, || grenade_guidance_fuse_restore_current(action));
-    let mut guard = RUNTIME.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(runtime) = guard.as_mut() {
-        match result {
-            Ok(()) => runtime.complete_grenade_guidance_fuse_restore(action),
-            Err(error) => runtime.handle_fault(error),
-        }
-    }
-}
-
-fn process_rollback_action(action: runtime::EngineAction) {
-    let (map_epoch, effect) = {
-        let mut guard = RUNTIME.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        let Some(runtime) = guard.as_mut().filter(|runtime| runtime.on_game_thread()) else {
-            return;
-        };
-        (runtime.world_item_epoch(), runtime.take_rollback_effect(&action))
-    };
-    let Some(mut effect) = effect else { return };
-    let aborted_birth = effect.birth_aborted();
-    let current = || {
-        if !engine_action_current(&action) {
-            return false;
-        }
-        if !aborted_birth {
-            return true;
-        }
-        let runtime::EngineAction::Rollback(task, _) = action else {
-            return false;
-        };
-        RUNTIME
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .as_ref()
-            .is_some_and(|runtime| runtime.birth_life_current(task))
-    };
-    let result =
-        catch_unwind(AssertUnwindSafe(|| effect.restore_previous(current))).map_err(|_| fault::Fault::global("equipment rollback panic contained"));
-    let mut guard = RUNTIME.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(runtime) = guard.as_mut() {
-        let _ = runtime.finish_equipment_effect(map_epoch, &action, effect, result);
-    }
-}
-
-fn process_loadout_settlement_action(action: runtime::EngineAction) {
-    let runtime::EngineAction::SettleLoadout(_, _, handle) = &action else {
-        return;
-    };
-    let (map_epoch, mut effect) = {
-        let mut guard = RUNTIME.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        let Some(runtime) = guard.as_mut().filter(|runtime| runtime.on_game_thread() && callbacks_active()) else {
-            return;
-        };
-        let Some(effect) = runtime.take_settle_loadout_effect(&action) else {
-            return;
-        };
-        (runtime.world_item_epoch(), effect)
-    };
-    let result = catch_unwind(AssertUnwindSafe(|| {
-        effect.settle_pending_loadout(*handle, || engine_action_current(&action))
-    }))
-    .map_err(|_| fault::Fault::global("deferred equipment settlement panic contained"));
-    let presentation = RUNTIME
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .as_mut()
-        .and_then(|runtime| runtime.finish_equipment_effect(map_epoch, &action, effect, result));
-    if let Some(presentation) = presentation {
-        process_loadout_action(presentation);
-    }
-}
-
-fn c4_grant_map_current(map_epoch: u64) -> bool {
-    let guard = RUNTIME.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    guard.as_ref().is_some_and(|runtime| runtime.world_item_epoch() == map_epoch)
-}
-
-fn retain_failed_c4_grant(map_epoch: u64, handle: i32) {
-    let mut guard = RUNTIME.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(runtime) = guard.as_mut().filter(|runtime| runtime.world_item_epoch() == map_epoch) {
-        runtime.retain_failed_c4_grant(handle);
-    }
-}
-
-fn process_loadout_action(action: runtime::EngineAction) {
-    let prepared = {
-        let mut guard = RUNTIME.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        let Some(runtime) = guard.as_mut().filter(|runtime| runtime.on_game_thread() && callbacks_active()) else {
-            return;
-        };
-        match runtime.take_equipment_effect(&action) {
-            Ok(prepared) => prepared,
-            Err(error) => {
-                if let runtime::EngineAction::Loadout(task, ..) = &action {
-                    runtime.handle_fault(error.into_fault(task.player));
-                }
-                return;
-            }
-        }
-    };
-    let Some(runtime::PreparedEquipmentEffect {
-        map_epoch,
-        mut effect,
-        mode,
-        upgrade,
-    }) = prepared
-    else {
-        return;
-    };
-    let rooting =
-        matches!(action, runtime::EngineAction::Presentation(..)) && matches!(effect.potato_mine, Some(runtime::potato_mine::Fuse::Requested));
-    let current = || engine_action_current(&action);
-    // A panic can interrupt the native equipment ownership handoff.
-    let result = catch_unwind(AssertUnwindSafe(|| match &action {
-        runtime::EngineAction::Loadout(_, player, equipment) => {
-            random_spawn::apply(*player, &mode, current)?;
-            if mode.give_knife.has_extras() && current() {
-                effect.ground_knife_origin = Some(s2sdk::GetEntityAbsOrigin(player.pawn_handle));
-            }
-            Ok(effect.apply(&mode, equipment, current))
-        }
-        runtime::EngineAction::Presentation(..) => effect.update_presentation(&mode, current).map(Ok),
-        runtime::EngineAction::Upgrade(..) => {
-            let upgrade = upgrade.as_ref().expect("upgrade action is prepared with its final target and candidate");
-            Ok(effect
-                .replace_upgrade_weapon(upgrade.target, std::slice::from_ref(&upgrade.weapon), &mode, current)
-                .map(|_| ()))
-        }
-        _ => unreachable!("equipment action"),
-    }))
-    .unwrap_or_else(|_| Err(fault::Fault::global("equipment transaction panic contained")));
-    let presentation = {
-        let mut guard = RUNTIME.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.as_mut().and_then(|runtime| {
-            if rooting
-                && matches!(&result, Ok(Ok(())))
-                && effect.potato_mine.is_some_and(runtime::potato_mine::Fuse::rooted)
-                && runtime.action_valid(&action)
-            {
-                runtime.say(effect.identity.slot, "potato_mine.rooted", &[]);
-            }
-            runtime.finish_equipment_effect(map_epoch, &action, effect, result)
-        })
-    };
-    if let Some(presentation) = presentation {
-        process_loadout_action(presentation);
-    }
 }
 
 unsafe extern "C" fn on_can_acquire(pawn: i32, controller: i32) -> i32 {
@@ -1004,1104 +795,10 @@ unsafe extern "C" fn on_can_acquire(pawn: i32, controller: i32) -> i32 {
             .filter(|runtime| runtime.on_game_thread())
             .is_some_and(|runtime| runtime.blocks_suicide_pickup(pawn, controller)) as i32
     }))
-    .unwrap_or_else(|_| {
-        contain_failure("suicide pickup callback panic contained");
+    .unwrap_or_else(|payload| {
+        contain_panic("suicide pickup callback panic contained", payload);
         1
     })
-}
-
-fn suicide_action_current(action: suicide::Action) -> bool {
-    let guard = RUNTIME.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    callbacks_active()
-        && guard.as_ref().is_some_and(|runtime| {
-            runtime.on_game_thread() && runtime.action_valid(&runtime::EngineAction::Suicide(runtime::suicide::Action::SelfDestruct(action)))
-        })
-}
-
-fn queue_feedback_cleanup(handle: i32, map_epoch: u64) {
-    let mut guard = RUNTIME.lock().unwrap_or_else(|p| p.into_inner());
-    if let Some(runtime) = guard.as_mut().filter(|r| r.world_item_epoch() == map_epoch) {
-        runtime.queue_suicide_feedback_cleanup(handle);
-    }
-}
-
-pub(crate) fn remove_tracked_feedback(handle: i32) {
-    let map_epoch = RUNTIME
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .as_ref()
-        .map(runtime::Runtime::world_item_epoch);
-    if !game::engine_removal_acknowledged(handle) {
-        suicide::remove_feedback(handle);
-        if let Some(epoch) = map_epoch
-            && !game::engine_removal_acknowledged(handle)
-        {
-            queue_feedback_cleanup(handle, epoch);
-        }
-    }
-}
-
-fn process_teamkill_action(action: runtime::teamkill::Action) {
-    let map_epoch = {
-        let mut guard = RUNTIME.lock().unwrap_or_else(|p| p.into_inner());
-        let Some(r) = guard.as_mut().filter(|r| callbacks_active() && r.on_game_thread()) else {
-            return;
-        };
-        if !r.begin_teamkill(action) {
-            return;
-        }
-        r.world_item_epoch()
-    };
-    let result = catch_unwind(AssertUnwindSafe(|| {
-        let mut errors = Vec::new();
-        let warn = |error| {
-            fault::Fault::operation(
-                "teamkill.feedback",
-                format!("slot={} pawn={}: {error}", action.player.slot, action.player.pawn_handle),
-            )
-        };
-        // Register visual lifetime before the lethal call: the resulting
-        // round_end must preserve this already-started short-lived feedback.
-        match suicide::spawn_feedback_at_with_cleanup(action.player.pawn_handle, action.origin, suicide::EXPLOSION_PARTICLE, |handle| {
-            queue_feedback_cleanup(handle, map_epoch)
-        }) {
-            Ok(handle) => {
-                let tracked = {
-                    let mut guard = RUNTIME.lock().unwrap_or_else(|p| p.into_inner());
-                    guard.as_mut().filter(|r| r.world_item_epoch() == map_epoch).is_some_and(|r| {
-                        if r.track_suicide_feedback(handle, s2sdk::GetGameTime()) {
-                            true
-                        } else {
-                            r.queue_suicide_feedback_cleanup(handle);
-                            false
-                        }
-                    })
-                };
-                if !tracked {
-                    errors.push(warn(format!("feedback handle={handle} lifetime registration failed")));
-                }
-            }
-            Err(error) => errors.push(warn(error)),
-        }
-        // Particle creation can run engine callbacks; revalidate the life and policy.
-        let punish = {
-            let mut guard = RUNTIME.lock().unwrap_or_else(|p| p.into_inner());
-            guard
-                .as_mut()
-                .is_some_and(|r| callbacks_active() && r.on_game_thread() && r.can_punish_teamkill(action))
-        };
-        if punish && let Err(error) = runtime::teamkill::punish(action.player) {
-            errors.push(error);
-        }
-        errors
-    }))
-    // A panic during native damage callbacks leaves shared runtime state uncertain.
-    .unwrap_or_else(|_| vec![fault::Fault::global("teamkill punishment panic contained")]);
-    let mut guard = RUNTIME.lock().unwrap_or_else(|p| p.into_inner());
-    if let Some(runtime) = guard.as_mut() {
-        runtime.finish_teamkill(action);
-        for error in result {
-            runtime.handle_fault(error);
-        }
-    }
-}
-
-fn process_suicide_action(action: suicide::Action) {
-    {
-        let mut guard = RUNTIME.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        let Some(runtime) = guard.as_mut().filter(|runtime| callbacks_active() && runtime.on_game_thread()) else {
-            return;
-        };
-        if !runtime.action_valid(&runtime::EngineAction::Suicide(runtime::suicide::Action::SelfDestruct(action))) {
-            if let suicide::Action::Purchase { task, start, .. } = action {
-                let command = if start { "fr_suicide" } else { "fr_c4" };
-                record_purchase_failure(runtime, task.player, command, &cash::PurchaseError::Rejected("purchase.cancelled"));
-            }
-            return;
-        }
-    }
-    match action {
-        suicide::Action::Purchase { task, player, start, price } => {
-            let (existing, map_epoch) = {
-                let guard = RUNTIME.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                let Some(runtime) = guard.as_ref() else { return };
-                (runtime.existing_suicide_c4(player), runtime.world_item_epoch())
-            };
-            let result = existing.map(Ok).unwrap_or_else(|| {
-                suicide::purchase(
-                    player,
-                    price,
-                    map_epoch,
-                    || suicide_action_current(action),
-                    || {
-                        let guard = RUNTIME.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                        guard.as_ref().is_some_and(|runtime| runtime.suicide_buyer_current(action))
-                    },
-                )
-            });
-            let mut guard = RUNTIME.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let Some(runtime) = guard.as_mut() {
-                if let Err(error) = &result {
-                    record_purchase_failure(runtime, task.player, if start { "fr_suicide" } else { "fr_c4" }, error);
-                }
-                runtime.finish_suicide_purchase(action, result);
-            }
-        }
-        suicide::Action::Start { owned, .. } => {
-            if let Err(error) = owned.start(|| suicide_action_current(action)) {
-                if suicide_action_current(action) {
-                    suicide_fault(error);
-                }
-            } else {
-                let is_terrorist = s2sdk::GetClientTeam(owned.player.slot) as i32 == 2;
-                if is_terrorist {
-                    suicide::play_start_sound(owned.player);
-                }
-                let key = if is_terrorist {
-                    "suicide.countdown_started"
-                } else {
-                    "suicide.destroying_c4"
-                };
-                let guard = RUNTIME.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                if let Some(runtime) = guard.as_ref() {
-                    runtime.broadcast(key, &[("actor", &game::player_name(owned.player.slot))]);
-                }
-            }
-        }
-        suicide::Action::Blast { .. } => {
-            suicide::stop_start_sound(action.player());
-            process_player_blast(
-                action.player(),
-                s2sdk::GetEntityAbsOrigin(action.player().pawn_handle),
-                runtime::EngineAction::Suicide(runtime::suicide::Action::SelfDestruct(action)),
-                fault::Mechanism::Suicide,
-            );
-        }
-        suicide::Action::Finish { player, .. } => {
-            let amount = {
-                let guard = RUNTIME.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                if !callbacks_active() {
-                    return;
-                }
-                guard
-                    .as_ref()
-                    .filter(|runtime| runtime.on_game_thread())
-                    .and_then(|runtime| runtime.prepare_suicide_finish(action))
-            };
-            let Some(amount) = amount else { return };
-            if let Err(error) = suicide::hit(player, player, amount, true) {
-                suicide_fault(error);
-            }
-        }
-    }
-}
-
-fn process_player_blast(source: game::LivePlayer, origin: plugify::Vec3, action: runtime::EngineAction, mechanism: fault::Mechanism) {
-    let targets = {
-        let mut guard = RUNTIME.lock().unwrap_or_else(|p| p.into_inner());
-        let Some(runtime) = guard
-            .as_mut()
-            .filter(|r| callbacks_active() && r.on_game_thread() && r.action_valid(&action))
-        else {
-            return;
-        };
-        if let runtime::EngineAction::Suicide(runtime::suicide::Action::SelfDestruct(c4)) = action {
-            runtime.prepare_suicide_finish_after_blast(c4);
-        }
-        // If native death dispatch has ended the round, preserve the recorded
-        // explosion at the corpse but do not touch damage or friendly fire.
-        if runtime.classic_round() {
-            match runtime.prepare_blast_targets(source, origin) {
-                Ok(targets) => targets,
-                Err(error) => {
-                    runtime.handle_fault(if mechanism == fault::Mechanism::DeathExplosion {
-                        fault::Fault::mechanism(mechanism, error.to_string())
-                    } else {
-                        error
-                    });
-                    return;
-                }
-            }
-        } else {
-            Vec::new()
-        }
-    };
-    if mechanism == fault::Mechanism::DeathExplosion && logging::debug_enabled() {
-        logging::event(
-            LogLevel::Debug,
-            "combat",
-            &format!(
-                "Death explosion detonated slot={} pawn={} origin={},{},{} targets={}",
-                source.slot,
-                source.pawn_handle,
-                origin.x,
-                origin.y,
-                origin.z,
-                targets.len()
-            ),
-        );
-    }
-    let mut errors = Vec::new();
-    let mut sound_source = source.pawn_handle;
-    match suicide::spawn_feedback_at(source.pawn_handle, origin, suicide::EXPLOSION_PARTICLE) {
-        Ok(handle) => {
-            let mut guard = RUNTIME.lock().unwrap_or_else(|p| p.into_inner());
-            let tracked = guard
-                .as_mut()
-                .is_some_and(|runtime| runtime.action_valid(&action) && runtime.track_suicide_feedback(handle, s2sdk::GetGameTime()));
-            drop(guard);
-            if tracked {
-                sound_source = handle;
-            } else {
-                suicide::remove_feedback(handle);
-            }
-        }
-        Err(error) => errors.push(error),
-    }
-    let feedback_current = engine_action_current(&action);
-    if feedback_current {
-        suicide::play_explosion_sound(sound_source);
-    }
-    let mut kills = 0;
-    for (task, player, amount) in targets {
-        if mechanism == fault::Mechanism::DeathExplosion && source.pawn_controller() != Some(source.controller_handle) {
-            break;
-        }
-        let valid = {
-            let guard = RUNTIME.lock().unwrap_or_else(|p| p.into_inner());
-            guard
-                .as_ref()
-                .is_some_and(|runtime| runtime.blast_target_valid(task, player) && runtime.action_valid(&action))
-        };
-        if valid {
-            match suicide::hit(source, player, amount, false) {
-                Ok(lost) if lost > 0 && game::LivePlayer::resolve_present(player.slot) == Some(player) && !s2sdk::IsClientAlive(player.slot) => {
-                    kills += 1;
-                }
-                Ok(_) => {}
-                Err(error) => {
-                    errors.push(error);
-                    break;
-                }
-            }
-        }
-    }
-    let mut guard = RUNTIME.lock().unwrap_or_else(|p| p.into_inner());
-    if let Some(runtime) = guard.as_mut() {
-        runtime.finish_suicide_blast();
-        if feedback_current && game::LivePlayer::resolve_present(source.slot) == Some(source) {
-            runtime.announce_player_blast_result(mechanism, &game::player_name(source.slot), kills);
-        }
-        if !errors.is_empty() && runtime.action_valid(&action) {
-            runtime.handle_fault(fault::Fault::mechanism(mechanism, errors.join("; ")));
-        }
-    }
-}
-
-fn suicide_fault(error: String) {
-    let mut guard = RUNTIME.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(runtime) = guard.as_mut() {
-        runtime.handle_fault(fault::Fault::mechanism(fault::Mechanism::Suicide, error));
-    }
-}
-
-fn process_delayed_damage(hit: damage::DelayedDamage) {
-    let Some((inflictor, weapon)) = hit.native_handles(s2sdk::IsValidEntHandle) else {
-        return;
-    };
-    let context = damage::Damage {
-        victim: hit.target_live.pawn_handle,
-        attacker: hit.source_live.pawn_handle,
-        inflictor,
-        weapon_kind: 0,
-        hit_group: 0,
-        traced_head: false,
-        amount: hit.amount,
-        damage_type: hit.damage_type,
-        weapon,
-        weapon_class: hit.weapon_class.clone(),
-        skip_plugin_rules: false,
-    };
-    let players = game::DamagePlayers {
-        victim: Some(hit.target_live),
-        attacker: Some(hit.source_live),
-    };
-    let mut guard = RUNTIME.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    let Some(runtime) = guard.as_mut() else { return };
-    if !callbacks_active() || !runtime.action_valid(&runtime::EngineAction::Combat(runtime::combat::Action::DelayedDamage(hit.clone()))) {
-        return;
-    }
-    let blocked = runtime.combat_damage(&context, &players, 1.0, true, false);
-    drop(guard);
-    if blocked {
-        return;
-    }
-    if let Err(error) = hit.execute(s2sdk::IsValidEntHandle) {
-        let mut guard = RUNTIME.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(runtime) = guard.as_mut() {
-            runtime.handle_fault(error);
-        }
-    }
-}
-
-fn process_reflection(hit: damage::Reflection) {
-    let Some((inflictor, weapon)) = hit.native_handles(s2sdk::IsValidEntHandle) else {
-        return;
-    };
-    let context = damage::Damage {
-        victim: hit.target_live.pawn_handle,
-        attacker: hit.source_live.pawn_handle,
-        inflictor,
-        weapon_kind: 0,
-        hit_group: 0,
-        traced_head: false,
-        amount: hit.amount,
-        damage_type: hit.damage_type,
-        weapon,
-        weapon_class: hit.weapon_class.clone(),
-        skip_plugin_rules: false,
-    };
-    let players = game::DamagePlayers {
-        victim: Some(hit.target_live),
-        attacker: Some(hit.source_live),
-    };
-    let mut guard = RUNTIME.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    let Some(runtime) = guard.as_mut() else { return };
-    let action = runtime::EngineAction::Combat(runtime::combat::Action::Reflection(hit.clone()));
-    if !callbacks_active() || !runtime.action_valid(&action) {
-        return;
-    }
-    let blocked = runtime.combat_damage(&context, &players, 1.0, false, false);
-    drop(guard);
-    if !blocked && let Err(error) = hit.execute(s2sdk::IsValidEntHandle) {
-        let mut guard = RUNTIME.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(runtime) = guard.as_mut() {
-            runtime.handle_fault(error);
-        }
-    }
-}
-
-fn process_bomb_action(action: bombs::Action) {
-    let mut guard = RUNTIME.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    let Some(runtime) = guard.as_mut() else { return };
-    if (!callbacks_active() && !action.is_cleanup()) || !runtime.action_valid(&runtime::EngineAction::Bomb(action)) {
-        runtime.cancel_bomb_action(action);
-        return;
-    }
-    let prepared = runtime.prepare_bomb_action_scales(action);
-    drop(guard);
-
-    let result = if prepared {
-        bombs::execute(action)
-    } else {
-        Ok(bombs::ActionResult::ScaleRestorePending)
-    };
-    let mut guard = RUNTIME.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(runtime) = guard.as_mut() {
-        runtime.finish_bomb_action(action, result);
-    }
-}
-
-fn process_chicken_spawn(round: funrounds_core::RoundGeneration, origin: plugify::Vec3, scale: f32) {
-    let action = runtime::EngineAction::Chicken(runtime::chickens::Action::Spawn { round, origin, scale });
-    let current = RUNTIME
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .as_ref()
-        .is_some_and(|runtime| callbacks_active() && runtime.on_game_thread() && runtime.action_valid(&action));
-    if !current {
-        return;
-    }
-    let handle = match chicken_entities::spawn(origin) {
-        Ok(handle) => handle,
-        Err(error) => {
-            logging::emit!(Warn, "chicken", "Ordinary chicken spawn failed: {error}");
-            return;
-        }
-    };
-    let tracked = RUNTIME
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .as_mut()
-        .is_some_and(|runtime| runtime.on_game_thread() && runtime.track_placed_chicken(round, handle, origin, scale));
-    if tracked {
-        if logging::debug_enabled() {
-            logging::event(LogLevel::Debug, "chicken", &format!("Ordinary chicken spawned handle={handle}"));
-        }
-    } else {
-        chicken_entities::remove(handle);
-    }
-}
-
-fn chicken_purchase_action(task: funrounds_core::PlayerTask, player: game::LivePlayer, price: u32, origin: plugify::Vec3) -> runtime::EngineAction {
-    runtime::EngineAction::Chicken(runtime::chickens::Action::Purchase { task, player, price, origin })
-}
-
-fn chicken_buyer_identity_current(task: funrounds_core::PlayerTask, player: game::LivePlayer) -> bool {
-    let guard = RUNTIME.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    callbacks_active() && guard.as_ref().is_some_and(|runtime| runtime.chicken_buyer_identity_current(task, player))
-}
-
-fn record_purchase_failure(
-    runtime: &mut runtime::Runtime,
-    player: funrounds_core::PlayerIdentity,
-    command: &'static str,
-    error: &cash::PurchaseError,
-) {
-    use cash::PurchaseError;
-    let (reason, message) = match error {
-        PurchaseError::Insufficient { price, .. } => (Some("insufficient_funds"), format!("Purchase failed: insufficient funds (price={price})")),
-        PurchaseError::Debit(error) => (None, format!("Purchase debit failed: {error}")),
-        PurchaseError::Rejected(reason) => (Some(*reason), format!("Purchase rejected reason={reason}")),
-        PurchaseError::Delivery { detail, refund } => (None, format!("Purchase delivery failed: {detail}; refund={refund:?}")),
-    };
-    let fault = fault::Fault::operation(command, message).for_player(player);
-    runtime.record_fault(match reason {
-        Some(reason) => fault.with_reason(reason),
-        None => fault,
-    });
-}
-
-fn process_chicken_purchase(task: funrounds_core::PlayerTask, player: game::LivePlayer, price: u32, origin: plugify::Vec3) {
-    let action = chicken_purchase_action(task, player, price, origin);
-    let result = if !engine_action_current(&action) {
-        Err(cash::PurchaseError::Rejected("purchase.cancelled"))
-    } else {
-        crate::cash::purchase(
-            player,
-            price,
-            cash::PurchaseItem::Chicken,
-            || chicken_buyer_identity_current(task, player),
-            || {
-                if !engine_action_current(&action) {
-                    return Err("chicken purchase cancelled".to_owned());
-                }
-                let scale = RUNTIME
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .as_mut()
-                    .ok_or("chicken purchase cancelled")?
-                    .sample_chicken_scale();
-                let at = runtime::chickens::placement::ground(origin, 128.0, player.pawn_handle)
-                    .filter(|at| runtime::chickens::placement::clear(*at, scale, player.pawn_handle))
-                    .ok_or("no room for a chicken here")?;
-                let handle = chicken_entities::spawn(at)?;
-                let tracked = RUNTIME
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .as_mut()
-                    .is_some_and(|runtime| {
-                        callbacks_active()
-                            && runtime.on_game_thread()
-                            && runtime.action_valid(&action)
-                            && runtime.track_placed_chicken(task.round, handle, at, scale)
-                    });
-                if !tracked {
-                    chicken_entities::remove(handle);
-                    return Err("chicken purchase invalidated after creation".to_owned());
-                }
-                Ok(handle)
-            },
-        )
-    };
-    let mut guard = RUNTIME.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(runtime) = guard.as_mut() {
-        runtime.finish_chicken_purchase(task);
-        if let Err(error) = &result {
-            record_purchase_failure(runtime, task.player, "fr_chicken", error);
-        }
-    }
-    drop(guard);
-    if callbacks_active() && game::LivePlayer::resolve_present(player.slot) == Some(player) {
-        let guard = RUNTIME.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(runtime) = guard.as_ref() {
-            let message = match result {
-                Ok(_) => i18n::Message::new("chicken.purchased").arg("price", price),
-                Err(error) => runtime.purchase_error(player.slot, error),
-            };
-            runtime.say_message(player.slot, message);
-        }
-    }
-}
-
-fn healthshot_buyer_current(task: funrounds_core::PlayerTask, player: game::LivePlayer) -> bool {
-    let guard = RUNTIME.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    callbacks_active() && guard.as_ref().is_some_and(|runtime| runtime.healthshot_buyer_current(task, player))
-}
-
-fn process_healthshot_purchase(task: funrounds_core::PlayerTask, player: game::LivePlayer, price: u32) {
-    let action = runtime::EngineAction::Healthshot(runtime::healthshot::Action::Purchase { task, player, price });
-    let result = if !engine_action_current(&action) {
-        Err(cash::PurchaseError::Rejected("purchase.cancelled"))
-    } else {
-        crate::cash::purchase(
-            player,
-            price,
-            cash::PurchaseItem::Healthshot,
-            || healthshot_buyer_current(task, player),
-            || {
-                if !engine_action_current(&action) {
-                    return Err("healthshot purchase cancelled".to_owned());
-                }
-                let before = s2sdk::GetClientWeapons(player.slot).to_vec();
-                let handle = s2sdk::GiveNamedItem(player.slot, &Str::from_str("weapon_healthshot"));
-                let created = s2sdk::IsValidEntHandle(handle) && !before.contains(&handle);
-                let delivered = healthshot_buyer_current(task, player)
-                    && created
-                    && s2sdk::GetEntityClassname(handle).as_str() == "weapon_healthshot"
-                    && s2sdk::GetEntityOwner(handle) == player.pawn_handle
-                    && s2sdk::GetClientWeapons(player.slot).iter().any(|owned| *owned == handle);
-                if delivered {
-                    return Ok(handle);
-                }
-                if created && s2sdk::IsValidEntHandle(handle) {
-                    if s2sdk::GetEntityOwner(handle) == player.pawn_handle
-                        && s2sdk::GetClientWeapons(player.slot).iter().any(|owned| *owned == handle)
-                    {
-                        s2sdk::RemoveWeapon(player.slot, handle);
-                    }
-                    if s2sdk::IsValidEntHandle(handle) {
-                        s2sdk::RemoveEntity(handle);
-                    }
-                }
-                Err("healthshot delivery failed".to_owned())
-            },
-        )
-    };
-    if let Some(runtime) = RUNTIME.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).as_mut() {
-        runtime.finish_healthshot_purchase(task);
-        if let Err(error) = &result {
-            record_purchase_failure(runtime, task.player, "fr_healthshot", error);
-        }
-    }
-    if callbacks_active() && game::LivePlayer::resolve_present(player.slot) == Some(player) {
-        let guard = RUNTIME.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(runtime) = guard.as_ref() {
-            let message = match result {
-                Ok(_) => i18n::Message::new("healthshot.purchased").arg("price", price),
-                Err(error) => runtime.purchase_error(player.slot, error),
-            };
-            runtime.say_message(player.slot, message);
-        }
-    }
-}
-
-fn process_afterburn_ignite(task: funrounds_core::PlayerTask, player: game::LivePlayer) {
-    if !callbacks_active() {
-        return;
-    }
-    let now = f64::from(s2sdk::GetGameTime());
-    let Some(remaining) = (|| {
-        let mut guard = RUNTIME.try_lock().ok()?;
-        let runtime = guard.as_mut()?;
-        runtime
-            .on_game_thread()
-            .then(|| runtime.begin_afterburn_ignite(task, player, now))
-            .flatten()
-    })() else {
-        return;
-    };
-
-    if let Some(attached) = afterburn::attached_effect(player) {
-        let removals = {
-            let mut guard = RUNTIME.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            guard.as_mut().map_or_else(Vec::new, |runtime| {
-                runtime.afterburn_attachment_seen(task, player, now, Some(attached));
-                runtime.take_afterburn_cleanup()
-            })
-        };
-        for handle in removals {
-            afterburn::remove_flame(handle);
-        }
-        return;
-    }
-
-    let flame = imomoe_native_base::TryIgnitePlayer(player.pawn_handle, remaining);
-    if flame == -1 {
-        if let Some(attached) = afterburn::attached_effect(player) {
-            let removals = {
-                let mut guard = RUNTIME.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                guard.as_mut().map_or_else(Vec::new, |runtime| {
-                    runtime.afterburn_attachment_seen(task, player, f64::from(s2sdk::GetGameTime()), Some(attached));
-                    runtime.take_afterburn_cleanup()
-                })
-            };
-            for handle in removals {
-                afterburn::remove_flame(handle);
-            }
-            return;
-        }
-        if let Some(runtime) = RUNTIME.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).as_mut() {
-            runtime.afterburn_ignition_failed("native TryIgnitePlayer failed to attach a verified player flame");
-        }
-        return;
-    }
-
-    if !s2sdk::IsValidEntHandle(flame) || s2sdk::GetEntityClassname(flame).as_str() != "entityflame" {
-        afterburn::remove_flame(flame);
-        if let Some(runtime) = RUNTIME.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).as_mut() {
-            runtime.afterburn_ignition_failed("native TryIgnitePlayer returned an invalid entityflame handle");
-        }
-        return;
-    }
-    let recorded = RUNTIME
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .as_mut()
-        .is_some_and(|runtime| runtime.record_afterburn_flame(task, player, flame, f64::from(s2sdk::GetGameTime())));
-    if !recorded {
-        // The callback is still outside the runtime lock; remove only the full handle returned by our native call.
-        afterburn::remove_flame(flame);
-    }
-}
-
-fn process_chicken_eat(task: funrounds_core::PlayerTask, player: game::LivePlayer, chicken: i32, outcome: funrounds_core::ChickenEatOutcome) {
-    let action = runtime::EngineAction::Chicken(runtime::chickens::Action::Eat {
-        task,
-        player,
-        chicken,
-        outcome,
-    });
-    if engine_action_current(&action) {
-        runtime::chickens::settle_harm(task, chicken, || match outcome {
-            funrounds_core::ChickenEatOutcome::Heal { healed, .. } => {
-                let health = player.add_health(healed);
-                chicken_feedback(
-                    player,
-                    "chicken.eat_heal",
-                    "funrounds.tactical.chicken_eat_heal",
-                    &[("health", &health.to_string()), ("amount", &healed.to_string())],
-                );
-            }
-            funrounds_core::ChickenEatOutcome::Damage { amount } => {
-                apply_chicken_eating_damage(task, player, chicken, outcome, amount.max(1));
-            }
-            funrounds_core::ChickenEatOutcome::Death => {
-                let amount = s2sdk::GetClientHealth(player.slot)
-                    .saturating_add(s2sdk::GetClientArmor(player.slot))
-                    .max(1);
-                apply_chicken_eating_damage(task, player, chicken, outcome, amount);
-            }
-            funrounds_core::ChickenEatOutcome::RiskBlast(config) => {
-                let headshot = RUNTIME
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .as_ref()
-                    .is_some_and(|runtime| runtime.headshots() == funrounds_core::Headshots::Only);
-                if let Some(runtime) = RUNTIME.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).as_ref() {
-                    runtime.broadcast("chicken.announce.switch", &[("player", &game::player_name(player.slot))]);
-                }
-                if let Some(origin) = chicken_entities::position(chicken) {
-                    sounds::tactical("funrounds.tactical.chicken_eat_switch", player.pawn_handle, 0.0);
-                    process_chicken_blast(task.round, chicken, Some(player.pawn_handle), origin, config, false);
-                }
-                finish_chicken_risk_blast(task, player, chicken, headshot);
-            }
-        });
-    }
-    chicken_entities::remove(chicken);
-    if let Some(runtime) = RUNTIME.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).as_mut() {
-        runtime.finish_chicken_use(task.round, chicken);
-    }
-}
-
-fn process_chicken_retaliation(task: funrounds_core::PlayerTask, player: game::LivePlayer, chicken: i32, amount: f32) {
-    if !RUNTIME
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .as_ref()
-        .is_some_and(|runtime| callbacks_active() && runtime.on_game_thread() && runtime.chicken_retaliation_current(task, player, chicken))
-    {
-        return;
-    }
-    let headshot = RUNTIME
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .as_ref()
-        .is_some_and(|runtime| runtime.headshots() == funrounds_core::Headshots::Only)
-        && amount >= s2sdk::GetClientHealth(player.slot).saturating_add(s2sdk::GetClientArmor(player.slot)) as f32;
-    let zero = plugify::Vec3 { x: 0.0, y: 0.0, z: 0.0 };
-    let result = damage::with_chicken_damage(
-        damage::InternalDamageContext {
-            victim: player.pawn_handle,
-            attacker: player.pawn_handle,
-            inflictor: player.pawn_handle,
-            weapon: -1,
-            victim_slot: player.slot,
-            attacker_slot: player.slot,
-            headshot,
-            check_protection: true,
-            suppress_lifesteal: true,
-            random_heal: None,
-            death_weapon: Some("chicken".into()),
-        },
-        damage::ChickenDamage {
-            task,
-            source: chicken,
-            kind: damage::ChickenDamageKind::Retaliation,
-        },
-        || {
-            damage::apply_native_damage(
-                damage::NativeDamageCall {
-                    victim: player.pawn_handle,
-                    inflictor: player.pawn_handle,
-                    attacker: player.pawn_handle,
-                    force: &zero,
-                    position: &zero,
-                    amount,
-                    damage_type: 0,
-                    weapon: -1,
-                    skip_plugin_rules: true,
-                },
-                fault::Mechanism::ChickenEating,
-                "chicken retaliation damage rejected",
-            )
-        },
-    );
-    match result {
-        Ok(applied) if applied > 0 => {
-            chicken_feedback(
-                player,
-                "chicken.retaliated",
-                "funrounds.tactical.chicken_revenge",
-                &[("amount", &applied.to_string())],
-            );
-        }
-        Ok(_) => {}
-        Err(error) => logging::emit!(Warn, "chicken", "Chicken retaliation failed slot={}: {error}", player.slot),
-    }
-}
-
-// Synchronous continuation: the blast may end the round, but not cancel this
-// accepted eater's forced death. Never carry it over to another pawn or life.
-fn finish_chicken_risk_blast(task: funrounds_core::PlayerTask, player: game::LivePlayer, chicken: i32, headshot: bool) {
-    let current = RUNTIME
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .as_ref()
-        .is_some_and(|runtime| callbacks_active() && runtime.on_game_thread() && runtime.chicken_risk_finish_current(task, player));
-    if !current {
-        return;
-    }
-    let amount = (s2sdk::GetClientHealth(player.slot).max(0) as f32 + s2sdk::GetClientArmor(player.slot).max(0) as f32) * 10.0;
-    let zero = plugify::Vec3 { x: 0.0, y: 0.0, z: 0.0 };
-    let result = damage::with_chicken_damage(
-        damage::InternalDamageContext {
-            victim: player.pawn_handle,
-            attacker: player.pawn_handle,
-            inflictor: player.pawn_handle,
-            weapon: -1,
-            victim_slot: player.slot,
-            attacker_slot: player.slot,
-            headshot,
-            check_protection: false,
-            suppress_lifesteal: true,
-            random_heal: None,
-            death_weapon: Some("chicken".into()),
-        },
-        damage::ChickenDamage {
-            task,
-            source: chicken,
-            kind: damage::ChickenDamageKind::RiskFinish,
-        },
-        || {
-            damage::apply_native_damage(
-                damage::NativeDamageCall {
-                    victim: player.pawn_handle,
-                    inflictor: player.pawn_handle,
-                    attacker: player.pawn_handle,
-                    force: &zero,
-                    position: &zero,
-                    amount: amount.max(1.0),
-                    damage_type: 0,
-                    weapon: -1,
-                    skip_plugin_rules: true,
-                },
-                fault::Mechanism::ChickenEating,
-                "chicken risk forced death rejected",
-            )
-        },
-    );
-    if let Err(error) = result {
-        logging::emit!(Warn, "chicken", "Chicken risk forced death failed slot={}: {error}", player.slot);
-    }
-}
-
-fn apply_chicken_eating_damage(
-    task: funrounds_core::PlayerTask,
-    player: game::LivePlayer,
-    chicken: i32,
-    outcome: funrounds_core::ChickenEatOutcome,
-    amount: i32,
-) {
-    let action = runtime::EngineAction::Chicken(runtime::chickens::Action::Eat {
-        task,
-        player,
-        chicken,
-        outcome,
-    });
-    if !engine_action_current(&action) {
-        return;
-    }
-    let headshot = RUNTIME
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .as_ref()
-        .is_some_and(|runtime| runtime.headshots() == funrounds_core::Headshots::Only)
-        && amount >= s2sdk::GetClientHealth(player.slot).saturating_add(s2sdk::GetClientArmor(player.slot));
-    let zero = plugify::Vec3 { x: 0.0, y: 0.0, z: 0.0 };
-    // The native skip flag identifies the call; only this exact scoped replay
-    // bypasses ordinary self/headshot/combination rules in the damage callback.
-    let result = damage::with_chicken_damage(
-        damage::InternalDamageContext {
-            victim: player.pawn_handle,
-            attacker: player.pawn_handle,
-            inflictor: player.pawn_handle,
-            weapon: -1,
-            victim_slot: player.slot,
-            attacker_slot: player.slot,
-            headshot,
-            check_protection: matches!(outcome, funrounds_core::ChickenEatOutcome::Damage { .. }),
-            suppress_lifesteal: true,
-            random_heal: None,
-            death_weapon: Some("chicken".into()),
-        },
-        damage::ChickenDamage {
-            task,
-            source: chicken,
-            kind: damage::ChickenDamageKind::Eating,
-        },
-        || {
-            damage::apply_native_damage(
-                damage::NativeDamageCall {
-                    victim: player.pawn_handle,
-                    inflictor: player.pawn_handle,
-                    attacker: player.pawn_handle,
-                    force: &zero,
-                    position: &zero,
-                    amount: amount.max(1) as f32,
-                    damage_type: 0,
-                    weapon: -1,
-                    skip_plugin_rules: true,
-                },
-                fault::Mechanism::ChickenEating,
-                "chicken eating damage rejected after identity validation",
-            )
-        },
-    );
-    match result {
-        Ok(lost) if lost > 0 && s2sdk::IsClientAlive(player.slot) => {
-            chicken_feedback(
-                player,
-                "chicken.eat_overfull",
-                "funrounds.tactical.chicken_eat_overfull",
-                &[("amount", &lost.to_string())],
-            );
-        }
-        Ok(_) => {}
-        Err(error) => logging::emit!(Warn, "chicken", "Chicken eating damage failed slot={}: {error}", player.slot),
-    }
-}
-
-fn chicken_feedback(player: game::LivePlayer, key: &'static str, cue: &str, args: &[(&str, &str)]) {
-    if game::LivePlayer::resolve_present(player.slot) != Some(player) {
-        return;
-    }
-    sounds::tactical(cue, player.pawn_handle, 0.0);
-    if let Some(runtime) = RUNTIME.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).as_ref() {
-        runtime.say(player.slot, key, args);
-    }
-}
-
-fn process_chicken_blast(
-    round: funrounds_core::RoundGeneration,
-    chicken: i32,
-    attacker: Option<i32>,
-    origin: plugify::Vec3,
-    config: funrounds_core::ChickenBlastConfig,
-    play_cue: bool,
-) {
-    let current = || {
-        callbacks_active()
-            && RUNTIME
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .as_ref()
-                .is_some_and(|runtime| runtime.on_game_thread() && runtime.chicken_blast_current(round, chicken))
-    };
-    if !current() {
-        return;
-    }
-    let (effect, credited_attacker) = match chicken_entities::prepare_explosion(chicken, attacker, origin, config) {
-        Ok(prepared) => prepared,
-        Err(error) => {
-            logging::emit!(Warn, "chicken", "Ordinary chicken blast setup failed chicken={chicken}: {error}");
-            return;
-        }
-    };
-    let tracked = RUNTIME
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .as_mut()
-        .is_some_and(|runtime| runtime.on_game_thread() && runtime.track_chicken_explosion(round, effect, chicken));
-    if !tracked {
-        chicken_entities::remove(effect);
-        return;
-    }
-    if current() {
-        // Pure visual feedback is registered before damage can synchronously end
-        // the round. It shares the existing short-lived, round-end-safe lease.
-        let mut sound_source = effect;
-        match suicide::spawn_feedback_at(chicken, origin, chicken_entities::EXPLOSION_PARTICLE) {
-            Ok(handle) => {
-                let now = s2sdk::GetGameTime();
-                let tracked = RUNTIME
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .as_mut()
-                    .is_some_and(|runtime| runtime.track_suicide_feedback(handle, now));
-                if tracked {
-                    sound_source = handle;
-                } else {
-                    suicide::remove_feedback(handle);
-                }
-            }
-            Err(error) => logging::emit!(Warn, "chicken", "Chicken blast particle failed chicken={chicken}: {error}"),
-        }
-        if play_cue {
-            sounds::tactical("funrounds.tactical.chicken_explosion", sound_source, config.radius);
-        }
-        if catch_unwind(AssertUnwindSafe(|| chicken_entities::detonate_blast(effect, chicken, credited_attacker))).is_err() {
-            contain_failure("chicken blast callback panic contained");
-        }
-    }
-    chicken_entities::remove(effect);
-    if let Some(runtime) = RUNTIME.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).as_mut() {
-        runtime.finish_chicken_explosion(round, effect);
-    }
-    if logging::debug_enabled() {
-        logging::event(
-            LogLevel::Debug,
-            "chicken",
-            &format!(
-                "Ordinary chicken blast chicken={chicken} damage={} radius={}",
-                config.damage, config.radius
-            ),
-        );
-    }
-}
-
-fn process_equipment_action(action: effects::equipment::Action) {
-    let result = effects::equipment::execute(action, || {
-        let guard = RUNTIME.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.as_ref().is_some_and(|runtime| {
-            assert!(runtime.on_game_thread(), "FunRounds equipment action is not on the game thread");
-            (callbacks_active() || matches!(action, effects::equipment::Action::Remove { .. }))
-                && runtime.action_valid(&runtime::EngineAction::Equipment(action))
-        })
-    });
-    let mut guard = RUNTIME.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(runtime) = guard.as_mut() {
-        runtime.finish_equipment_action(action, result);
-    }
-}
-
-fn apply_pending_bomb_explosion() {
-    if !callbacks_active() {
-        return;
-    }
-    let explosion = RUNTIME
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .as_mut()
-        .and_then(|runtime| {
-            assert!(runtime.on_game_thread(), "FunRounds bomb explosion is not on the game thread");
-            runtime.take_bomb_explosion()
-        });
-    if let Some(explosion) = explosion {
-        let (temporary, result) = bombs::explode(explosion);
-        if let Some(runtime) = RUNTIME.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).as_mut() {
-            runtime.finish_bomb_explosion(explosion, temporary, result);
-        }
-    }
-}
-
-fn process_football_action(action: runtime::football::Action) {
-    {
-        let mut guard = RUNTIME.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        let Some(runtime) = guard.as_mut() else { return };
-        let allowed = callbacks_active() || matches!(action, runtime::football::Action::Remove { .. });
-        if !allowed || !runtime.on_game_thread() || !runtime.action_valid(&runtime::EngineAction::Football(action)) {
-            runtime.cancel_football_action(action);
-            return;
-        }
-    }
-    let result = runtime::football::execute(action, || engine_action_current(&runtime::EngineAction::Football(action)));
-    if let Some(runtime) = RUNTIME.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).as_mut() {
-        runtime.finish_football_action(action, result);
-    }
-}
-
-fn process_team_conversion_work() {
-    let slots = {
-        let guard = RUNTIME.lock().unwrap_or_else(|p| p.into_inner());
-        guard.as_ref().map(runtime::Runtime::team_conversion_slots).unwrap_or_default()
-    };
-    for slot in slots {
-        let work = {
-            let mut guard = RUNTIME.lock().unwrap_or_else(|p| p.into_inner());
-            guard.as_mut().and_then(|runtime| runtime.prepare_team_switch(slot))
-        };
-        let Some(work) = work else { continue };
-        // SwitchClientTeam can synchronously re-enter player_team.
-        runtime::team_conversion::switch_team(work);
-        if let Some(runtime) = RUNTIME.lock().unwrap_or_else(|p| p.into_inner()).as_mut() {
-            runtime.finish_team_switch(work);
-        }
-    }
-}
-
-fn process_boss_battle_work() {
-    use runtime::boss_battle::Work;
-    loop {
-        let work = {
-            let mut guard = RUNTIME.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            let Some(runtime) = guard.as_mut() else { return };
-            match runtime.take_boss_battle_work() {
-                Ok(Some(work)) => work,
-                Ok(None) => return,
-                Err(fault) => {
-                    runtime.handle_fault(fault);
-                    return;
-                }
-            }
-        };
-        match work {
-            Work::Switch(switch) => {
-                runtime::boss_battle::switch_team(switch);
-                let mut guard = RUNTIME.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                if let Some(runtime) = guard.as_mut()
-                    && let Err(fault) = runtime.finish_boss_team_switch(switch)
-                {
-                    runtime.handle_fault(fault);
-                    return;
-                }
-            }
-            Work::Settle(reason) => {
-                finish_team_round(reason, fault::Mechanism::BossBattle);
-                return;
-            }
-        }
-    }
-}
-
-fn finish_team_round(reason: s2sdk::CSRoundEndReason, mechanism: fault::Mechanism) {
-    if let Err(error) = game::finish_team_round(reason) {
-        let mut guard = RUNTIME.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(runtime) = guard.as_mut() {
-            runtime.handle_fault(fault::Fault::mechanism(mechanism, error));
-        }
-    }
 }
 
 fn register_game_events(
@@ -2273,6 +970,7 @@ fn subscribe() -> Result<(), Box<dyn Error>> {
             Err(reason) => logging::event(LogLevel::Warn, "presentation", reason),
         }
         register_commands()?;
+        menu::register_admin_entry();
         ACTIVE.store(true, Ordering::Release);
         logging::event(
             LogLevel::Info,
@@ -2304,6 +1002,10 @@ fn subscribed_events(names: &[&str], hooks: u32, events: &[&str]) -> capability:
 
 fn cleanup() -> Result<(), Box<dyn Error>> {
     ACTIVE.store(false, Ordering::Release);
+    menu::shutdown();
+    choice_hud::unregister();
+    quick_defuse_hud::unregister();
+    round_banner_hud::unregister();
     legacy_textmsg::set_enabled(false);
     CHICKEN_DAMAGE_ACTIVE.store(false, Ordering::Release);
     let mut failed = Vec::new();
@@ -2654,8 +1356,8 @@ unsafe extern "C" fn on_chicken_entity_damage(
             damage,
         }))
     }))
-    .unwrap_or_else(|_| {
-        contain_failure("chicken damage callback panic contained");
+    .unwrap_or_else(|payload| {
+        contain_panic("chicken damage callback panic contained", payload);
         0
     })
 }
@@ -2669,8 +1371,8 @@ unsafe extern "C" fn on_target_attack_input(pawn: i32) -> bool {
                     .is_some_and(|runtime| runtime.on_game_thread() && runtime.blocks_target_attack(pawn))
             })
     }))
-    .unwrap_or_else(|_| {
-        contain_failure("target attack input callback panic contained");
+    .unwrap_or_else(|payload| {
+        contain_panic("target attack input callback panic contained", payload);
         false
     })
 }
@@ -2698,8 +1400,8 @@ unsafe extern "C" fn on_chrono_attack(weapon: i32, post: bool) -> bool {
         }
         true
     }))
-    .unwrap_or_else(|_| {
-        contain_failure("Zeus attack callback panic contained");
+    .unwrap_or_else(|payload| {
+        contain_panic("Zeus attack callback panic contained", payload);
         false
     })
 }
@@ -2717,8 +1419,8 @@ unsafe extern "C" fn on_healthshot_can_use(pawn_handle: i32, weapon_handle: i32)
         );
         i32::from(runtime.reject_healthshot_use(pawn_handle, weapon_handle))
     }))
-    .unwrap_or_else(|_| {
-        contain_failure("healthshot eligibility callback panic contained");
+    .unwrap_or_else(|payload| {
+        contain_panic("healthshot eligibility callback panic contained", payload);
         0
     })
 }
@@ -2733,7 +1435,7 @@ unsafe extern "C" fn on_healthshot_effect(pawn_handle: i32, weapon_handle: i32) 
         assert!(runtime.on_game_thread(), "FunRounds healthshot effect callback is not on game thread");
         runtime.queue_healthshot_use(pawn_handle, weapon_handle);
     }))
-    .unwrap_or_else(|_| contain_failure("healthshot effect callback panic contained"));
+    .unwrap_or_else(|payload| contain_panic("healthshot effect callback panic contained", payload));
 }
 
 unsafe extern "C" fn on_use_target(pawn_handle: i32, target_handle: i32, in_use: bool) {
@@ -2746,8 +1448,9 @@ unsafe extern "C" fn on_use_target(pawn_handle: i32, target_handle: i32, in_use:
         assert!(runtime.on_game_thread(), "FunRounds player use-target callback is not on game thread");
         runtime.observe_grapple_target(pawn_handle, target_handle, in_use);
         runtime.observe_chicken_use_target(pawn_handle, target_handle, in_use);
+        runtime.observe_devour_use_target(pawn_handle, target_handle, in_use);
     }))
-    .unwrap_or_else(|_| contain_failure("player use-target callback panic contained"));
+    .unwrap_or_else(|payload| contain_panic("player use-target callback panic contained", payload));
 }
 
 unsafe extern "C" fn on_touch(entity: i32, other: i32) -> i32 {
@@ -2772,73 +1475,10 @@ unsafe extern "C" fn on_touch(entity: i32, other: i32) -> i32 {
         }
         i32::from(block)
     }))
-    .unwrap_or_else(|_| {
-        contain_failure("touch callback panic contained");
+    .unwrap_or_else(|payload| {
+        contain_panic("touch callback panic contained", payload);
         1
     })
-}
-
-fn process_projectile_chicken_impact(impact: projectiles::ChickenImpact) {
-    let current = RUNTIME
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .as_ref()
-        .filter(|runtime| callbacks_active() && runtime.on_game_thread())
-        .is_some_and(|runtime| runtime.chicken_impact_current(impact));
-    let result = if current { projectiles::apply_chicken_impact(impact) } else { Ok(0) };
-    if let Some(runtime) = RUNTIME.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).as_mut() {
-        runtime.finish_chicken_impact(impact, result);
-    }
-}
-
-fn process_hostage_rescue(action: compat::hostage_rescue::ForwardAction) {
-    let input = Str::from_str("OnRescueZoneTouch");
-    let value = plugify::Var::new(&plugify::Any::Invalid);
-    let _ = execute_valid_action(runtime::EngineAction::HostageRescue(action), || {
-        s2sdk::AcceptEntityInput(action.hostage, &input, -1, -1, &value, s2sdk::FieldType::Auto, 0);
-        Ok(())
-    });
-}
-
-fn process_projectile_action(action: projectiles::Action) {
-    let result = projectiles::execute(action, || {
-        let guard = RUNTIME.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.as_ref().is_some_and(|runtime| {
-            assert!(runtime.on_game_thread(), "FunRounds projectile action is not on the game thread");
-            (callbacks_active() || matches!(action.kind, projectiles::ActionKind::Remove { .. }))
-                && runtime.action_valid(&runtime::EngineAction::Projectile(action))
-        })
-    });
-    let mut guard = RUNTIME.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(runtime) = guard.as_mut() {
-        runtime.finish_projectile_action(action, result);
-    }
-}
-
-fn apply_projectile_impact(impact: projectiles::Impact) {
-    let mut guard = RUNTIME.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    let diagnostics = logging::debug_enabled();
-    let prepared = guard.as_mut().and_then(|runtime| runtime.prepare_impact(impact));
-    drop(guard);
-    let result = prepared.map(projectiles::apply_impact);
-    if diagnostics && let Some(Ok(applied)) = result.as_ref() {
-        let prepared = prepared.expect("prepared impact produced a result");
-        logging::event(
-            LogLevel::Debug,
-            "combat",
-            &format!(
-                "Projectile {:?} entity={} attacker={} victim={} base={} head={} applied={applied}",
-                prepared.kind, prepared.projectile, prepared.task.player.slot, prepared.victim.slot, prepared.amount, prepared.headshot
-            ),
-        );
-    }
-    let mut guard = RUNTIME.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(runtime) = guard.as_mut() {
-        runtime.finish_impact(prepared.unwrap_or(impact));
-        if let Some(Err(error)) = result {
-            runtime.handle_fault(error);
-        }
-    }
 }
 
 fn probe_player(slot: i32) {
@@ -2886,18 +1526,20 @@ unsafe extern "C" fn on_client_disconnect(slot: i32, _reason: i32) {
         if !callbacks_active() {
             return;
         }
-        let action = {
+        let (actions, connection_id) = {
             let mut guard = RUNTIME.try_lock().expect("FunRounds runtime busy in pre-disconnect callback");
             let Some(runtime) = guard.as_mut() else { return };
             assert!(runtime.on_game_thread(), "FunRounds pre-disconnect is not on the game thread");
-            runtime.prepare_carrier_disconnect(slot)
+            (runtime.prepare_carrier_disconnect(slot), runtime.command_connection_id(slot))
         };
-        if let Some(action) = action {
+        for action in actions {
             process_bomb_action(action);
         }
+        menu::disconnect(slot, menu::bound_authenticated_id(slot), connection_id);
+        round_banner_hud::close_slot(slot);
     }));
-    if result.is_err() {
-        contain_failure("pre-disconnect callback panic contained");
+    if let Err(payload) = result {
+        contain_panic("pre-disconnect callback panic contained", payload);
     }
 }
 
@@ -3073,6 +1715,7 @@ unsafe extern "C" fn on_event(name: &Str, event: usize, _dont_broadcast: bool) -
             process_projectile_action(action);
         }
         if name == "round_prestart" {
+            round_banner_hud::close_all();
             process_team_conversion_work();
         }
         if matches!(name.as_str(), "round_start" | "round_end" | "round_prestart") {
@@ -3117,8 +1760,8 @@ unsafe extern "C" fn on_event(name: &Str, event: usize, _dont_broadcast: bool) -
         }
         probe_event_players(&name, event, diagnostics);
     }));
-    if result.is_err() {
-        contain_failure("event callback panic contained");
+    if let Err(payload) = result {
+        contain_panic("event callback panic contained", payload);
     }
     ResultType::Continue
 }
@@ -3143,462 +1786,13 @@ unsafe extern "C" fn on_player_death_pre(_name: &Str, event: usize, _dont_broadc
             s2sdk::SetEventString(event, &Str::from_str("weapon"), &Str::from_str("knife"));
         }
     }));
-    if result.is_err() {
-        contain_failure("player_death pre callback panic contained");
+    if let Err(payload) = result {
+        contain_panic("player_death pre callback panic contained", payload);
     }
     ResultType::Continue
 }
 
 register_plugin!(start: start, update: update, end: end);
-
-unsafe extern "C" fn on_damage(
-    victim: i32,
-    attacker: i32,
-    inflictor: i32,
-    weapon_kind: i32,
-    hit_group: i32,
-    traced_head: bool,
-    damage: f32,
-    damage_type: u32,
-    multiplier: &mut f32,
-    mark_headshot: &mut bool,
-    weapon: i32,
-    skip_plugin_rules: bool,
-) -> i32 {
-    damage_decision(
-        damage::Damage {
-            victim,
-            attacker,
-            inflictor,
-            weapon_kind,
-            hit_group,
-            traced_head,
-            amount: damage,
-            damage_type,
-            weapon,
-            weapon_class: None,
-            skip_plugin_rules,
-        },
-        multiplier,
-        mark_headshot,
-    )
-}
-
-fn observer_team(team: i32) -> bool {
-    team == 1
-}
-
-fn observer_slot(slot: i32) -> bool {
-    let imports_available = unsafe {
-        std::ptr::addr_of!(s2sdk::__s2sdk_GetMaxClients).read().is_some()
-            && std::ptr::addr_of!(s2sdk::__s2sdk_IsClientInGame).read().is_some()
-            && std::ptr::addr_of!(s2sdk::__s2sdk_GetClientTeam).read().is_some()
-    };
-    imports_available && slot >= 0 && slot < s2sdk::GetMaxClients() && s2sdk::IsClientInGame(slot) && observer_team(s2sdk::GetClientTeam(slot) as i32)
-}
-
-fn observer_attacker_matches(attacker: i32, team: i32, controller: i32, pawn: Option<i32>) -> bool {
-    observer_team(team) && (attacker == controller || pawn == Some(attacker))
-}
-
-fn observer_attacker_handle(attacker: i32) -> bool {
-    if attacker == -1 || !s2sdk::IsValidEntHandle(attacker) {
-        return false;
-    }
-    for slot in 0..s2sdk::GetMaxClients() {
-        if !s2sdk::IsClientInGame(slot) {
-            continue;
-        }
-        let team = s2sdk::GetClientTeam(slot) as i32;
-        if !observer_team(team) {
-            continue;
-        }
-        let controller = s2sdk::PlayerSlotToEntHandle(slot);
-        if !s2sdk::IsValidEntHandle(controller) {
-            continue;
-        }
-        if observer_attacker_matches(attacker, team, controller, None) {
-            return true;
-        }
-        let pawn = game::LivePlayer::resolve_present(slot)
-            .filter(|player| player.controller_handle == controller && player.pawn_controller() == Some(controller))
-            .map(|player| player.pawn_handle);
-        if observer_attacker_matches(attacker, team, controller, pawn) {
-            return true;
-        }
-    }
-    false
-}
-
-fn observer_damage_should_block(internal_attacker_is_observer: Option<bool>, native_observer_attacker: impl FnOnce() -> bool) -> bool {
-    internal_attacker_is_observer.unwrap_or_else(native_observer_attacker)
-}
-
-fn chicken_blast_action(owned_chicken_blast: bool, protected: bool, headshots: funrounds_core::Headshots) -> Option<(i32, bool)> {
-    owned_chicken_blast.then(|| {
-        // Chicken explosions have no hit trace or weapon hitgroup. In a
-        // headshots-only round classify their accepted blast damage as a
-        // headshot regardless of whether that individual blast is lethal.
-        // Protection remains an independent block above this classification.
-        let mark_headshot = !protected && headshots == funrounds_core::Headshots::Only;
-        (i32::from(protected), mark_headshot)
-    })
-}
-
-fn damage_decision(mut context: damage::Damage, multiplier: &mut f32, mark_headshot: &mut bool) -> i32 {
-    *multiplier = 1.0;
-    *mark_headshot = false;
-    catch_unwind(AssertUnwindSafe(|| {
-        if !callbacks_active() {
-            return 0;
-        }
-        let internal_observer = damage::internal_damage_attacker_slot(&context).map(observer_slot);
-        if observer_damage_should_block(internal_observer, || observer_attacker_handle(context.attacker)) {
-            return 1;
-        }
-        if let Some(action) = damage::apply_internal_damage(&context, mark_headshot, || {
-            let mut guard = RUNTIME.try_lock().expect("FunRounds damage runtime busy or poisoned");
-            guard.as_mut().is_some_and(|runtime| {
-                assert!(runtime.on_game_thread(), "FunRounds damage callback is not on game thread");
-                let players = game::DamagePlayers::resolve(context.victim, context.attacker);
-                runtime.blocks_boss_friendly_damage(&players)
-                    || runtime.combat_protected(&players)
-                    || players.victim.zip(players.attacker).is_some_and(|(victim, attacker)| {
-                        damage::parry_return_frame(victim.slot, attacker.slot) && runtime.absorbs_parry_return(&players, context.amount)
-                    })
-            })
-        }) {
-            return action;
-        }
-        let mut guard = RUNTIME.try_lock().expect("FunRounds damage runtime busy or poisoned");
-        let Some(runtime) = guard.as_mut() else { return 0 };
-        assert!(runtime.on_game_thread(), "FunRounds damage callback is not on game thread");
-        runtime.mark_grenade_guidance_detonated(context.inflictor, context.damage_type, context.skip_plugin_rules);
-        context.weapon_class = damage::capture_weapon_class(context.weapon, context.inflictor, context.weapon_kind);
-        runtime::shooting::attribute_damage(&mut context);
-        if runtime.blocks_native_bomb_damage(context.inflictor) || runtime.blocks_chrono_damage(&context) {
-            return 1;
-        }
-        if !s2sdk::IsValidEntHandle(context.victim) || !context.amount.is_finite() || context.amount < 0.0 {
-            return 1;
-        }
-        let players = game::DamagePlayers::resolve(context.victim, context.attacker);
-        if runtime.blocks_boss_friendly_damage(&players) {
-            return 1;
-        }
-        let native_he = runtime.classifies_native_he() && context.is_native_he();
-        if native_he {
-            runtime.observe_he_blast(&context, players.victim);
-        }
-        runtime.observe_chicken_blast_player_damage(&context, &players);
-        let Some((projectile_scale, projectile_head)) = runtime.projectile_damage(&mut context) else {
-            return 1;
-        };
-        // A physical player hit is not a miss even when a later configured rule
-        // blocks it, defers it, or changes its amount to zero.
-        runtime.record_native_player_hit(&context, &players);
-        if runtime.convert_friendly_shot(&context, &players) {
-            return 1;
-        }
-        if runtime.chicken_blast_damage(&context)
-            && let Some((action, is_headshot)) = chicken_blast_action(true, runtime.combat_protected(&players), runtime.headshots())
-        {
-            if action == 0
-                && let Some(victim) = players.victim
-            {
-                runtime.observe_chicken_blast_frame(&context, victim);
-            }
-            *mark_headshot = is_headshot;
-            return action;
-        }
-        let headshots = runtime.headshots();
-        if headshots == funrounds_core::Headshots::Normal && !runtime.classic_round() {
-            if !runtime.combat_protected(&players) && runtime.blocks_knife_parried_bullet(&context, &players, context.amount) {
-                return 1;
-            }
-            let receipt = runtime.recipe_hurt_receipt(&context, &players);
-            runtime.observe_recipe_hurt(receipt);
-            *mark_headshot = projectile_head;
-            return 0;
-        }
-        if runtime.suppress_hit_native_self_damage(&context, &players) {
-            return 1;
-        }
-        if runtime.combat_protected(&players) {
-            return 1;
-        }
-        let (action, scale, headshot) = context.headshot_policy(headshots, players.attacker.is_some(), runtime.classic_round());
-        if action != 0 {
-            return action;
-        }
-        let Some(common) = runtime.classic_damage_scale(&context, &players, native_he) else {
-            return 1;
-        };
-        let combined_scale = common * scale * projectile_scale;
-        if combined_scale == 0.0 || context.amount == 0.0 {
-            return 1;
-        }
-        if runtime.blocks_knife_parried_bullet(&context, &players, context.amount * combined_scale)
-            || (runtime.classic_round() && runtime.helmet_blocks_headshot(&context, &players))
-        {
-            return 1;
-        }
-        let afterburn_damage = runtime.afterburn_flame_damage(&context, &players);
-        let mut effective_damage = afterburn_damage.unwrap_or(context.amount) * combined_scale;
-        let mut damage_scale = if afterburn_damage.is_some() {
-            effective_damage / context.amount
-        } else {
-            combined_scale
-        };
-        let mut random_heal = 0;
-        if let Some(result) = runtime.random_damage_roll(&context, &players, effective_damage) {
-            effective_damage = result.amount;
-            random_heal = result.attacker_heal;
-            damage_scale = effective_damage / context.amount;
-        }
-        if !effective_damage.is_finite() || effective_damage <= 0.0 {
-            if effective_damage.is_finite() && effective_damage < 0.0 {
-                runtime.heal_negative_damage(&context, &players, effective_damage);
-            }
-            return 1;
-        }
-        if !damage_scale.is_finite() {
-            return 1;
-        }
-        let recipe_receipt = runtime.recipe_hurt_receipt(&context, &players);
-        if let Some(mut delayed_hit) =
-            runtime.prepare_delayed_damage_with_heal(&context, &players, effective_damage, headshot || projectile_head, random_heal)
-        {
-            // Record the genuine source tick before the delayed hit is deferred. The
-            // internal skip-rules replay cannot recreate this ground-burn contact.
-            runtime.queue_afterburn_ground_tick(&context, &players);
-            delayed_hit.recipe_receipt = recipe_receipt;
-            runtime.defer_damage(delayed_hit);
-            return 1;
-        }
-        if runtime.combat_damage(&context, &players, damage_scale, true, native_he) {
-            return 1;
-        }
-        if let Some(victim) = players.victim
-            && let Err(error) = runtime.interrupt_movement_for_impulse(victim)
-        {
-            runtime.handle_fault(error.context("accepted damage interrupted temporary movement"));
-        }
-        if let Err(error) = runtime.queue_random_heal(&players, random_heal) {
-            runtime.handle_fault(error);
-            return 1;
-        }
-        runtime.queue_afterburn_ground_tick(&context, &players);
-        runtime.observe_recipe_hurt(recipe_receipt);
-        *multiplier = runtime
-            .target_knife_strike_scale(&context, &players, damage_scale)
-            .unwrap_or(damage_scale);
-        *mark_headshot = headshot || projectile_head;
-        action
-    }))
-    .unwrap_or_else(|_| {
-        contain_failure("damage callback panic contained");
-        1
-    })
-}
-
-#[cfg(test)]
-mod damage_decision_tests {
-    use super::*;
-
-    #[test]
-    fn observer_damage_filter_matches_only_player_attributed_observer_sources() {
-        // Native damage may attribute the observer through its controller or its
-        // validated current pawn. Dead T/CT projectile owners and map sources stay legal.
-        assert!(observer_attacker_matches(-880_574_160, 1, -901, Some(-880_574_160)));
-        assert!(observer_attacker_matches(-901, 1, -901, None));
-        assert!(!observer_attacker_matches(-880_574_160, 2, -901, Some(-880_574_160)));
-        assert!(!observer_attacker_matches(-880_574_160, 3, -901, Some(-880_574_160)));
-        assert!(!observer_attacker_matches(-1, 1, -901, None));
-        assert!(!observer_attacker_matches(2048, 1, -901, None));
-        assert!(observer_team(1));
-        assert!(!observer_team(2));
-        assert!(!observer_team(3));
-    }
-
-    #[test]
-    fn observer_damage_uses_internal_attacker_slot_or_native_handle_path() {
-        assert!(observer_damage_should_block(Some(true), || false));
-        assert!(!observer_damage_should_block(Some(false), || true));
-        assert!(observer_damage_should_block(None, || true));
-        assert!(!observer_damage_should_block(None, || false));
-    }
-
-    #[test]
-    fn owned_chicken_explosion_preserves_protection_and_marks_headshots_only_damage() {
-        // This is the decision branch used by damage_decision after observer
-        // filtering, and before self-damage and damage-scaling rules.
-        use funrounds_core::Headshots;
-        assert_eq!(chicken_blast_action(false, false, Headshots::Only), None);
-        assert_eq!(chicken_blast_action(true, true, Headshots::Only), Some((1, false)));
-        assert_eq!(chicken_blast_action(true, false, Headshots::Only), Some((0, true)));
-        assert_eq!(chicken_blast_action(true, false, Headshots::Normal), Some((0, false)));
-    }
-}
-
-unsafe extern "C" fn on_chat(slot: i32, context: ConCommandContext, args: &Arr<Str>) -> ResultType {
-    catch_unwind(AssertUnwindSafe(|| {
-        if !callbacks_active() || slot < 0 {
-            return ResultType::Continue;
-        }
-        if !s2sdk::IsClientInGame(slot) {
-            // ClientCommand Pre still carries the real slot before SDK alias conversion.
-            // Console context also describes client binds; only slot -1 is the server.
-            let chat = context == ConCommandContext::Chat
-                || args
-                    .iter()
-                    .next()
-                    .is_some_and(|arg| arg.as_str().eq_ignore_ascii_case("say") || arg.as_str().eq_ignore_ascii_case("say_team"));
-            if chat && !compat::server_fixes::external_owns(compat::server_fixes::CHAT) {
-                logging::warning(
-                    "commands",
-                    i64::from(slot),
-                    "pre_ingame_chat",
-                    &format!("Blocked pre-ingame chat slot={slot}"),
-                );
-                return ResultType::Stop;
-            }
-            return ResultType::Continue;
-        }
-        let args = args.iter().map(ToString::to_string).collect::<Vec<_>>();
-        let Some(command) = commands::parse_chat(&args, context == ConCommandContext::Chat) else {
-            return ResultType::Continue;
-        };
-        let mut guard = RUNTIME.try_lock().expect("FunRounds chat runtime busy or poisoned");
-        let Some(runtime) = guard.as_mut() else { return ResultType::Continue };
-        assert!(runtime.on_game_thread(), "FunRounds chat is not on the game thread");
-        if !runtime.chat_commands_enabled() {
-            return ResultType::Continue;
-        }
-        let run = command.dispatch(|command| command.authorize(slot), |command| runtime.command(command, slot));
-        let message = command_message(runtime, slot, None, run);
-        drop(guard);
-        i18n::send_chat(slot, &message);
-        ResultType::Handled
-    }))
-    .unwrap_or_else(|_| {
-        contain_failure("chat callback panic contained");
-        ResultType::Handled
-    })
-}
-
-fn register_commands() -> Result<(), Box<dyn Error>> {
-    for (index, name) in commands::NAMES.iter().enumerate() {
-        if !s2sdk::AddConsoleCommand(
-            &Str::from_str(name),
-            &Str::from_str("FunRounds"),
-            if commands::client_executable(name) {
-                ConVarFlag::ClientCanExecute
-            } else {
-                ConVarFlag::None
-            },
-            on_command,
-            HookMode::Pre,
-        ) {
-            return Err(format!("FunRounds: cannot register {name}").into());
-        }
-        COMMANDS.fetch_or(1 << index, Ordering::Release);
-    }
-    Ok(())
-}
-
-fn reply_to_command(slot: i32, context: ConCommandContext, wire_reply: bool, line_reply: bool, message: &str) {
-    if wire_reply || (slot >= 0 && context == ConCommandContext::Chat) {
-        i18n::send_chat(slot, message);
-        return;
-    }
-    let message = i18n::plain_text(message);
-    let reply = |part| s2sdk::ReplyToCommand(context, slot, &Str::from_str(part));
-    if line_reply {
-        commands::line_reply_parts(&message).for_each(reply);
-    } else {
-        i18n::console_parts(&message).for_each(reply);
-    }
-}
-
-fn audit_actor(runtime: &runtime::Runtime, slot: i32) -> String {
-    if slot == -1 {
-        "actor=server_console".to_owned()
-    } else if let Some(account) = preferences::authenticated_id(slot) {
-        format!("actor=steamid64:{account} slot={slot}")
-    } else if let Some(connection) = runtime.command_connection_id(slot) {
-        format!("actor=connection slot={slot} connection_id={connection}")
-    } else {
-        format!("actor=connection slot={slot}")
-    }
-}
-
-fn command_message(runtime: &mut runtime::Runtime, slot: i32, audit_actor: Option<String>, run: commands::CommandRun) -> String {
-    if let Some(record) = run.record {
-        if record.admin {
-            let actor = audit_actor.expect("management invocation captured its actor");
-            let mut message = format!("{actor} command={:?} result={}", record.command, record.outcome);
-            if let Some(reason) = record.reason {
-                message.push_str(&format!(" reason={reason}"));
-            }
-            if let Some(id) = record.mode_id {
-                message.push_str(&format!(" mode_id={id:?}"));
-            }
-            logging::audit(&message);
-        } else {
-            let reason = record.reason.expect("personal command logs are failures");
-            runtime.record_fault(fault::Fault::operation_for_slot(
-                record.command,
-                slot,
-                format!("Personal command failed result={} reason={reason}", record.outcome),
-            ));
-        }
-    }
-
-    run.reply.unwrap_or_else(|failure| {
-        let error = match failure {
-            commands::CommandFailure::Invalid(key) | commands::CommandFailure::Denied(key) => runtime.text(slot, key, &[]),
-            commands::CommandFailure::Failed(error) => error,
-        };
-        let error = i18n::plain_text(&error);
-        runtime.text(slot, "feedback.error", &[("error", &error)])
-    })
-}
-
-unsafe extern "C" fn on_command(slot: i32, context: ConCommandContext, args: &Arr<Str>) -> ResultType {
-    let invoke = || -> Result<(), Box<dyn Error>> {
-        if !callbacks_active() {
-            return Ok(());
-        }
-        let mut guard = RUNTIME.try_lock().map_err(|_| "FunRounds: runtime busy or poisoned")?;
-        let runtime = guard.as_mut().ok_or("FunRounds: runtime unavailable")?;
-        if !runtime.on_game_thread() {
-            return Err("FunRounds: command is not on the game thread".into());
-        }
-        let invocation = commands::Invocation::console(args.iter().map(Str::as_str));
-        // A client bind has Console context; wire decisions and errors must still be visible in game.
-        let wire_reply = slot >= 0 && invocation.name == "fr_wire";
-        let actor = invocation.is_management().then(|| audit_actor(runtime, slot));
-        let run = invocation.dispatch(|command| command.authorize(slot), |command| runtime.command(command, slot));
-        let (sync_touch, line_reply) = (run.sync_touch, run.line_reply);
-        let message = command_message(runtime, slot, actor, run);
-        if sync_touch {
-            sync_chicken_follow_blocking(runtime);
-            legacy_textmsg::set_enabled(runtime.legacy_textmsg_enabled());
-        }
-        drop(guard);
-        if sync_touch {
-            sync_hostage_rescue_touch();
-        }
-        reply_to_command(slot, context, wire_reply, line_reply, &message);
-        Ok(())
-    };
-    let result = catch_unwind(AssertUnwindSafe(invoke));
-    if !matches!(result, Ok(Ok(()))) {
-        contain_failure("command callback failed");
-    }
-    ResultType::Handled
-}
 
 #[cfg(test)]
 mod tests {
@@ -3654,7 +1848,7 @@ mod tests {
     }
 
     #[test]
-    fn chat_admission_blocks_unready_client_say_and_aliases_without_gating_other_commands_or_console() {
+    fn chat_admission_and_command_callbacks_distinguish_unready_slots_busy_and_poisoned_runtime() {
         let _serial = CALLBACK_TEST.lock().unwrap();
         let _imports = NATIVE_IMPORT_TEST.lock().unwrap();
         crate::test_support::init_plugify_strings();
@@ -3729,6 +1923,29 @@ mod tests {
                 .all(|line| line.contains("Blocked pre-ingame chat slot=") && !line.contains("marker"))
         );
         assert!(!PANIC_PENDING.load(Ordering::Acquire));
+        drop(log);
+        ACTIVE.store(true, Ordering::Release);
+        CHAT_TEST_IN_GAME.store(true, Ordering::Relaxed);
+        let command = || unsafe { on_command(-1, ConCommandContext::Console, &Arr::from(vec![Str::from_str("fr_status")])) };
+        let chat = || call(0, ConCommandContext::Console, &["say", "!info"]);
+        let guard = RUNTIME.lock().unwrap();
+        assert_eq!(command(), ResultType::Handled);
+        assert_eq!(chat(), ResultType::Continue);
+        assert!(callbacks_active());
+        drop(guard);
+        for invoke in [&command as &dyn Fn() -> ResultType, &chat] {
+            assert!(
+                catch_unwind(|| {
+                    let _guard = RUNTIME.lock().unwrap();
+                    panic!("poison the runtime for the callback");
+                })
+                .is_err()
+            );
+            assert_eq!(invoke(), ResultType::Handled);
+            assert!(PANIC_PENDING.load(Ordering::Acquire));
+            apply_pending_fault().unwrap();
+        }
+        CHAT_TEST_IN_GAME.store(false, Ordering::Relaxed);
     }
 
     #[test]
@@ -3752,9 +1969,9 @@ mod tests {
         CHAT_TEST_LOG.lock().unwrap().clear();
         let long_line = "玩法".repeat(140);
         let message = format!("{long_line}\n末行");
-        reply_to_command(1, ConCommandContext::Chat, false, false, &message);
+        reply_to_command(1, ConCommandContext::Chat, false, &message);
         let chat_parts = std::mem::take(&mut *CHAT_TEST_LOG.lock().unwrap());
-        reply_to_command(-1, ConCommandContext::Console, false, true, &message);
+        reply_to_command(-1, ConCommandContext::Console, true, &message);
         let console_parts = std::mem::take(&mut *CHAT_TEST_LOG.lock().unwrap());
         unsafe {
             s2sdk::__s2sdk_PrintToChat = previous.0;
@@ -3896,6 +2113,7 @@ mod tests {
         assert!(!missing.contains("SetChickenFollowBlocking"));
         assert!(!missing.contains("HasAttackInputFilterSupport"));
         assert!(!missing.contains("SetAttackInputFilterCallback"));
+        assert!(!missing.contains("imomoe_native_base_Hud"));
     }
 
     #[test]
@@ -3936,9 +2154,21 @@ mod tests {
     }
 
     #[test]
-    fn missing_suicide_resource_import_excludes_only_the_dependent_capability() {
+    fn missing_manifest_import_disables_blast_particles_without_disabling_player_blasts() {
+        unsafe extern "C" fn origin(_: i32) -> plugify::Vec3 {
+            plugify::Vec3::default()
+        }
+        unsafe extern "C" fn find(_: &Str) -> u64 {
+            1
+        }
         let _imports = NATIVE_IMPORT_TEST.lock().unwrap();
         crate::test_support::init_plugify_strings();
+        let (old_origin, old_find) = unsafe {
+            let previous = (s2sdk::__s2sdk_GetEntityAbsOrigin, s2sdk::__s2sdk_FindConVar);
+            s2sdk::__s2sdk_GetEntityAbsOrigin = Some(origin);
+            s2sdk::__s2sdk_FindConVar = Some(find);
+            previous
+        };
         for missing in 0..3 {
             let _state = ManifestCallbackTestState::install();
             unsafe {
@@ -3949,10 +2179,19 @@ mod tests {
                 }
             }
             assert!(!suicide::resource_probe().available());
+            assert!(suicide::blast_probe().available());
             register_resource_manifest_callback().unwrap();
+            assert_eq!(
+                suicide::spawn_blast_feedback_at(5, plugify::Vec3::default(), suicide::EXPLOSION_PARTICLE).unwrap(),
+                None
+            );
             assert!(!RESOURCE_MANIFEST_CALLBACK_REGISTERED.load(Ordering::Acquire));
             assert!(MANIFEST_REGISTERED.lock().unwrap().is_empty());
             assert!(MANIFEST_PRECACHED.lock().unwrap().is_empty());
+        }
+        unsafe {
+            s2sdk::__s2sdk_GetEntityAbsOrigin = old_origin;
+            s2sdk::__s2sdk_FindConVar = old_find;
         }
     }
 
@@ -4223,5 +2462,69 @@ mod tests {
         assert_eq!(unsafe { on_touch(0x12345678, -1) }, 0);
         assert!(ACTIVE.load(Ordering::Acquire));
         ACTIVE.store(was_active, Ordering::Release);
+    }
+
+    #[test]
+    fn poisoned_runtime_recovers_in_active_update_prologue_without_hook_sync_repanicking() {
+        let _serial = CALLBACK_TEST.lock().unwrap();
+        let _imports = NATIVE_IMPORT_TEST.lock().unwrap();
+        crate::test_support::init_plugify_strings();
+        crate::test_support::init_plugify_string_vectors();
+        struct Restore {
+            active: bool,
+            pending: bool,
+            print: Option<s2sdk::_PrintToServer>,
+        }
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                ACTIVE.store(self.active, Ordering::Release);
+                PANIC_PENDING.store(self.pending, Ordering::Release);
+                *RUNTIME.lock().unwrap_or_else(|p| p.into_inner()) = None;
+                RUNTIME.clear_poison();
+                unsafe {
+                    s2sdk::__s2sdk_PrintToServer = self.print;
+                }
+            }
+        }
+        let _restore = Restore {
+            active: ACTIVE.swap(true, Ordering::AcqRel),
+            pending: PANIC_PENDING.swap(false, Ordering::AcqRel),
+            print: unsafe { s2sdk::__s2sdk_PrintToServer },
+        };
+        unsafe {
+            s2sdk::__s2sdk_PrintToServer = Some(chat_test_print);
+        }
+        CHAT_TEST_LOG.lock().unwrap().clear();
+        let rt = runtime::test_runtime_on_current_thread();
+        *RUNTIME.lock().unwrap() = Some(rt);
+
+        assert!(
+            boundary(|| {
+                let _guard = RUNTIME.lock().unwrap();
+                panic!("simulated panic holding runtime");
+            })
+            .is_err()
+        );
+        assert!(RUNTIME.is_poisoned());
+        assert!(PANIC_PENDING.load(Ordering::Acquire));
+
+        // Direct hook sync calls before recovery must silently yield rather than panicking.
+        sync_interaction_hooks();
+        sync_grenade_guidance_spawn_listener();
+
+        // Active update prologue clears poison and transitions the runtime to stopped.
+        boundary(prepare_active_update).unwrap();
+        assert!(!RUNTIME.is_poisoned());
+        assert!(!PANIC_PENDING.load(Ordering::Acquire));
+        let rt = RUNTIME.lock().unwrap().take().unwrap();
+        assert!(!rt.legacy_textmsg_enabled());
+        logging::poll();
+        assert!(
+            CHAT_TEST_LOG
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|line| line.contains("simulated panic holding runtime"))
+        );
     }
 }

@@ -19,7 +19,6 @@ pub(crate) const MODEL: &str = disguise::SPAWN_MODEL;
 pub(crate) const FEATHERS: &str = "particles/critters/chicken/chicken_gone_feathers.vpcf";
 const IDLE_SOUND: &str = "funrounds.tactical.chicken_idle";
 const PANIC_SOUND: &str = "funrounds.tactical.chicken_panic";
-const CALL_COOLDOWN: f32 = 1.0;
 const MOVE_LEFT: u64 = 1 << 9;
 const MOVE_RIGHT: u64 = 1 << 10;
 const WEAPON_SCALE: f32 = 0.55;
@@ -42,7 +41,7 @@ pub(crate) fn probe() -> crate::capability::Probe {
         __s2sdk_GetClientFlags, __s2sdk_GetClientAbsVelocity, __s2sdk_GetClientButtons,
         __s2sdk_GetClientActiveWeapon, __s2sdk_GetClientWeapons, __s2sdk_GetGameTime,
         __s2sdk_GetEntityAngRotation, __s2sdk_GetEntityParent,
-        __s2sdk_SetEntityParent, __s2sdk_SetEntityLocalOrigin, __s2sdk_GetEntityLocalOrigin,
+        __s2sdk_SetEntityParent, __s2sdk_SetEntityLocalOrigin,
         __s2sdk_GetEntityModelScale, __s2sdk_SetEntityModelScale,
     );
     probe.schema("CBaseEntity", "m_pCollision");
@@ -151,6 +150,10 @@ impl Body {
         self.disguise.take_death_render()
     }
 
+    pub(super) fn disguise_proxy(&self) -> Option<i32> {
+        self.disguise.proxy()
+    }
+
     pub(super) fn set_chicken(&mut self, player: LivePlayer) -> Result<(), String> {
         let pawn = player.pawn_handle;
         let actual = s2sdk::GetEntityModel(pawn);
@@ -173,7 +176,13 @@ impl Body {
     }
 
     fn accessory_handles(&self) -> Vec<i32> {
-        self.accessories.iter().flatten().map(|item| item.prop).collect()
+        // A failed setup can retain a removal receipt without a mounted visual.
+        self.accessories
+            .iter()
+            .flatten()
+            .filter(|item| item.weapon != -1)
+            .map(|item| item.prop)
+            .collect()
     }
 
     pub(super) fn takeover(&mut self, player: LivePlayer, identity: PlayerIdentity, round: RoundGeneration) -> Result<(), Fault> {
@@ -195,22 +204,36 @@ impl Body {
         self.disguise.set_visual_hidden(hidden, &accessories)
     }
 
-    pub(super) fn needs_update(&self, player: LivePlayer, now: f32) -> bool {
+    pub(super) fn needs_update(&self, player: LivePlayer, now: f32, settings: funrounds_core::v2::mechanisms::ChickenPoseSettings) -> bool {
+        let scale_dirty = model_scale(player.pawn_handle).is_some_and(|pawn_scale| {
+            self.disguise
+                .proxy()
+                .and_then(model_scale)
+                .is_some_and(|proxy_scale| (pawn_scale - proxy_scale).abs() > 0.0001)
+        });
         self.disguise.needs_pose(WorldPose::read(player.pawn_handle))
-            || self.gait != Some(Gait::for_player(player))
+            || scale_dirty
+            || self.gait != Some(Gait::for_player(player, settings.walk_speed))
+            || (self.muted_pawn == Some(player.pawn_handle)) != settings.suppress_footsteps
             || self.accessory_dirty(player)
             || self.call(player, now).is_some()
     }
 
-    pub(super) fn update_visual(&mut self, player: LivePlayer, current: impl Fn() -> bool) -> Result<(), Fault> {
+    pub(super) fn update_visual(&mut self, player: LivePlayer, walk_speed: f32, current: impl Fn() -> bool) -> Result<(), Fault> {
         if self.disguise.proxy().is_none() {
             self.remove_accessories().map_err(pose_fault)?;
             self.gait = None;
         }
+        let pawn_scale = model_scale(player.pawn_handle).filter(|&s| {
+            self.disguise
+                .proxy()
+                .and_then(model_scale)
+                .map_or_else(|| (s - 1.0).abs() > 0.0001, |proxy_scale| (s - proxy_scale).abs() > 0.0001)
+        });
         let prop = self
             .disguise
-            .sync_proxy(MODEL, WorldPose::read(player.pawn_handle), true, None, &current)?;
-        let gait = Gait::for_player(player);
+            .sync_proxy(MODEL, WorldPose::read(player.pawn_handle), true, pawn_scale, &current)?;
+        let gait = Gait::for_player(player, walk_speed);
         if self.gait != Some(gait) {
             if !native::SetPoseGraphAction(prop, gait as u8) {
                 return Err(pose_fault("chicken visual graph action was rejected"));
@@ -220,12 +243,12 @@ impl Body {
         Ok(())
     }
 
-    pub(super) fn mute_footsteps(&mut self, player: LivePlayer) -> Result<(), Fault> {
-        if self.muted_pawn != Some(player.pawn_handle) {
-            if !native::SetPlayerFootstepsSuppressed(player.pawn_handle, true) {
-                return Err(pose_fault("could not suppress human footsteps for the chicken pawn"));
+    pub(super) fn sync_footsteps(&mut self, player: LivePlayer, suppress: bool) -> Result<(), Fault> {
+        if (self.muted_pawn == Some(player.pawn_handle)) != suppress {
+            if !native::SetPlayerFootstepsSuppressed(player.pawn_handle, suppress) {
+                return Err(pose_fault("could not update human footsteps for the chicken pawn"));
             }
-            self.muted_pawn = Some(player.pawn_handle);
+            self.muted_pawn = suppress.then_some(player.pawn_handle);
         }
         Ok(())
     }
@@ -236,9 +259,9 @@ impl Body {
             .flatten()
     }
 
-    pub(super) fn play_call(&mut self, player: LivePlayer, now: f32) {
+    pub(super) fn play_call(&mut self, player: LivePlayer, now: f32, cooldown: f32) {
         if let Some(sound) = self.call(player, now) {
-            self.next_call = now + CALL_COOLDOWN;
+            self.next_call = now + cooldown;
             crate::sounds::tactical(sound, player.pawn_handle, 0.0);
         }
     }
@@ -260,45 +283,94 @@ impl Body {
     }
 
     pub(super) fn update_accessory(&mut self, player: LivePlayer, current: impl Fn() -> bool) -> Result<(), Fault> {
-        let chicken = self.disguise.proxy().ok_or_else(|| pose_fault("chicken body proxy is unavailable"))?;
+        let life_current = || current() && LivePlayer::resolve(player.slot) == Some(player);
+        let chicken = self
+            .disguise
+            .proxy()
+            .ok_or_else(|| accessory_fault("chicken body proxy is unavailable"))?;
         for mount in Mount::ALL {
-            let weapon = mount.weapon(player);
-            let slot = &mut self.accessories[mount as usize];
-            let side_scale = if matches!(mount, Mount::Side) && weapon.is_some() {
-                Some(model_scale(chicken).ok_or_else(|| pose_fault("chicken body model scale is unavailable"))?)
-            } else {
-                None
-            };
-            if let Some(item) = slot.as_mut().filter(|item| weapon == Some(item.weapon) && pointer(item.prop).is_some()) {
-                if let (Some(old), Some(scale)) = (item.side_scale, side_scale)
-                    && (scale - old).abs() > 0.0001
-                {
-                    apply_weapon_mount(item.prop, scale)?;
-                    item.side_scale = side_scale;
+            if let Err(fault) = self.update_mount(mount, player, chicken, life_current) {
+                if !matches!(fault.scope, crate::fault::Scope::Operation(_)) {
+                    return Err(fault);
                 }
-                continue;
-            }
-            remove_accessory(slot, &mut self.disguise).map_err(pose_fault)?;
-            let Some(weapon) = weapon else { continue };
-            let current = || current() && mount.weapon(player) == Some(weapon);
-            if !current() {
-                return Err(Fault::cancelled("chicken accessory context changed"));
-            }
-            let prop = create_prop().map_err(chicken_render_fault)?;
-            *slot = Some(Accessory { weapon, prop, side_scale });
-            if let Some(scale) = side_scale {
-                let model = s2sdk::GetEntityModel(weapon);
-                if model.as_str().is_empty() {
-                    return Err(pose_fault("active weapon has no model"));
-                }
-                setup_prop(prop, chicken, model.as_str(), scaled_offset(scale), current)?;
-                apply_weapon_mount(prop, scale)?;
-            } else {
-                setup_c4_back_prop(prop, chicken, current)?;
+                crate::logging::warning("player", i64::from(player.slot), "chicken_accessory", &fault.to_string());
             }
         }
         let accessories = self.accessory_handles();
         self.disguise.sync_proxy_render(&accessories)
+    }
+
+    fn update_mount(&mut self, mount: Mount, player: LivePlayer, chicken: i32, current: impl Fn() -> bool) -> Result<(), Fault> {
+        let stale = || Fault::cancelled("chicken accessory player life changed");
+        if !current() {
+            return Err(stale());
+        }
+        let weapon = mount.weapon(player);
+        let slot = &mut self.accessories[mount as usize];
+        let side_scale = if matches!(mount, Mount::Side) && weapon.is_some() {
+            Some(model_scale(chicken).ok_or_else(|| accessory_fault("chicken body model scale is unavailable"))?)
+        } else {
+            None
+        };
+        if let Some(item) = slot.as_mut().filter(|item| weapon == Some(item.weapon) && pointer(item.prop).is_some()) {
+            if let (Some(old), Some(scale)) = (item.side_scale, side_scale)
+                && (scale - old).abs() > 0.0001
+            {
+                apply_weapon_mount(item.prop, scale)?;
+                item.side_scale = side_scale;
+            }
+            return Ok(());
+        }
+        remove_accessory(slot, &mut self.disguise).map_err(accessory_fault)?;
+        if !current() {
+            return Err(stale());
+        }
+        let Some(weapon) = weapon else { return Ok(()) };
+        let weapon_current = || mount.weapon(player) == Some(weapon);
+        if !weapon_current() {
+            return Ok(());
+        }
+        let mount_current = || current() && weapon_current();
+        let check_mount = || {
+            if !current() {
+                Err(stale())
+            } else if !weapon_current() {
+                Err(accessory_fault("chicken accessory weapon changed during setup"))
+            } else {
+                Ok(())
+            }
+        };
+        let side = if let Some(scale) = side_scale {
+            let model = s2sdk::GetEntityModel(weapon);
+            if model.as_str().is_empty() {
+                return Err(accessory_fault("active weapon has no model"));
+            }
+            Some((scale, model))
+        } else {
+            None
+        };
+        let prop = create_prop()?;
+        let setup = if let Some((scale, model)) = side {
+            setup_prop(prop, chicken, model.as_str(), scaled_offset(scale), mount_current).and_then(|()| {
+                check_mount()?;
+                apply_weapon_mount(prop, scale)
+            })
+        } else {
+            setup_c4_back_prop(prop, chicken, mount_current)
+        };
+        if let Err(fault) = check_mount().and(setup) {
+            if let Err(error) = remove_prop(prop) {
+                *slot = Some(Accessory {
+                    weapon: -1,
+                    prop,
+                    side_scale: None,
+                });
+                return Err(fault.context(error));
+            }
+            return Err(fault);
+        }
+        *slot = Some(Accessory { weapon, prop, side_scale });
+        Ok(())
     }
 
     fn remove_accessories(&mut self) -> Result<(), String> {
@@ -373,24 +445,13 @@ fn scaled_offset(body_scale: f32) -> Vec3 {
 
 fn apply_weapon_mount(prop: i32, body_scale: f32) -> Result<(), Fault> {
     if !body_scale.is_finite() || body_scale <= 0.0 || !s2sdk::IsValidEntHandle(prop) {
-        return Err(pose_fault("chicken weapon mount has an invalid scale or prop"));
+        return Err(accessory_fault("chicken weapon mount has an invalid scale or prop"));
     }
     let offset = scaled_offset(body_scale);
     s2sdk::SetEntityLocalOrigin(prop, &offset);
-    let actual_offset = s2sdk::GetEntityLocalOrigin(prop);
-    if !close_vec3(actual_offset, offset, 0.05) {
-        return Err(pose_fault("chicken weapon mount position readback failed"));
-    }
     let scale = body_scale * WEAPON_SCALE;
     s2sdk::SetEntityModelScale(prop, scale);
-    if (s2sdk::GetEntityModelScale(prop) - scale).abs() > 0.0001 {
-        return Err(pose_fault("chicken weapon mount scale readback failed"));
-    }
     Ok(())
-}
-
-fn close_vec3(actual: Vec3, expected: Vec3, tolerance: f32) -> bool {
-    (actual.x - expected.x).abs() <= tolerance && (actual.y - expected.y).abs() <= tolerance && (actual.z - expected.z).abs() <= tolerance
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -404,21 +465,21 @@ enum Gait {
 }
 
 impl Gait {
-    fn for_player(player: LivePlayer) -> Self {
+    fn for_player(player: LivePlayer, walk_speed: f32) -> Self {
         let grounded = s2sdk::GetClientFlags(player.slot) & 1 != 0;
         let velocity = s2sdk::GetClientAbsVelocity(player.slot);
         let glide = !grounded && velocity.z < 0.0 && s2sdk::GetClientButtons(player.slot, 0) & crate::chicken_motion::JUMP != 0;
-        Self::from_movement(grounded, velocity.x.hypot(velocity.y), glide)
+        Self::from_movement(grounded, velocity.x.hypot(velocity.y), glide, walk_speed)
     }
 
-    fn from_movement(grounded: bool, speed: f32, glide: bool) -> Self {
+    fn from_movement(grounded: bool, speed: f32, glide: bool, walk_speed: f32) -> Self {
         if !grounded {
             // The retail graph has no action_jump. Tuck the legs in ordinary
             // airborne motion; use its wing-flap clip only during the glide.
             if glide { Self::Glide } else { Self::Tucked }
         } else if speed <= 1.0 {
             Self::Idle
-        } else if speed <= crate::chicken_motion::WALK_SPEED + 1.0 {
+        } else if speed <= walk_speed + 1.0 {
             Self::Walk
         } else {
             Self::Run
@@ -431,11 +492,14 @@ fn setup_prop(prop: i32, pawn: i32, model: &str, offset: Vec3, current: impl Fn(
         origin: s2sdk::GetEntityAbsOrigin(pawn),
         angles: s2sdk::GetEntityAngRotation(pawn),
     };
-    spawn_visual(prop, model, pose, false, None, current).map_err(chicken_render_fault)?;
+    spawn_visual(prop, model, pose, false, None, &current)?;
+    if !current() {
+        return Err(Fault::cancelled("chicken prop context changed before attachment"));
+    }
     s2sdk::SetEntityParent(prop, pawn);
     s2sdk::SetEntityLocalOrigin(prop, &offset);
     if s2sdk::GetEntityParent(prop) != pawn {
-        return Err(pose_fault("chicken visual prop parent did not match its anchor"));
+        return Err(accessory_fault("chicken visual prop parent did not match its anchor"));
     }
     Ok(())
 }
@@ -458,12 +522,8 @@ fn pose_fault(message: impl Into<String>) -> Fault {
     Fault::mechanism(Mechanism::ChickenPose, message)
 }
 
-fn chicken_render_fault(error: Fault) -> Fault {
-    if error.scope == crate::fault::Scope::Cancelled {
-        error
-    } else {
-        pose_fault(error.to_string())
-    }
+fn accessory_fault(message: impl Into<String>) -> Fault {
+    Fault::operation("chicken_pose.accessory", message)
 }
 
 fn displayed_weapon(player: LivePlayer) -> Option<i32> {
@@ -519,6 +579,26 @@ mod tests {
     }
 
     #[test]
+    fn a_pending_removal_is_not_used_as_a_visual_mount() {
+        let body = Body {
+            accessories: [
+                Some(Accessory {
+                    weapon: -1,
+                    prop: 703,
+                    side_scale: None,
+                }),
+                Some(Accessory {
+                    weapon: 124,
+                    prop: 702,
+                    side_scale: None,
+                }),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(body.accessory_handles(), [702]);
+    }
+
+    #[test]
     fn a_partial_hull_write_remains_recoverable_without_overwriting_changed_bounds() {
         let human = [[-16.0, -16.0, 0.0], [16.0, 16.0, 72.0]];
         let half_written = [human[0], [7.0, 8.0, 18.0]];
@@ -533,11 +613,11 @@ mod tests {
 
     #[test]
     fn graph_gait_distinguishes_ordinary_airborne_motion_from_a_glide() {
-        assert_eq!(Gait::from_movement(true, 0.0, false), Gait::Idle);
-        assert_eq!(Gait::from_movement(true, crate::chicken_motion::WALK_SPEED, false), Gait::Walk);
-        assert_eq!(Gait::from_movement(true, 102.0, false), Gait::Run);
-        assert_eq!(Gait::from_movement(false, 0.0, false), Gait::Tucked);
-        assert_eq!(Gait::from_movement(false, 0.0, true), Gait::Glide);
+        assert_eq!(Gait::from_movement(true, 0.0, false, 6.5), Gait::Idle);
+        assert_eq!(Gait::from_movement(true, 6.5, false, 6.5), Gait::Walk);
+        assert_eq!(Gait::from_movement(true, 102.0, false, 6.5), Gait::Run);
+        assert_eq!(Gait::from_movement(false, 0.0, false, 6.5), Gait::Tucked);
+        assert_eq!(Gait::from_movement(false, 0.0, true, 6.5), Gait::Glide);
     }
 
     #[test]
@@ -545,7 +625,141 @@ mod tests {
         assert_eq!(scaled_offset(1.0), Vec3::from([-5.0, 5.0, 6.0]));
         assert_eq!(scaled_offset(0.5).z, 3.0);
         assert_eq!(WEAPON_SCALE * 0.5, 0.275);
-        assert!(close_vec3(Vec3 { x: -5.02, y: 5.0, z: 6.03 }, WEAPON_OFFSET, 0.05));
-        assert!(!close_vec3(Vec3 { x: -5.06, y: 5.0, z: 6.0 }, WEAPON_OFFSET, 0.05));
+    }
+
+    #[test]
+    fn existing_chicken_proxy_resyncs_scale_from_pawn_scale_and_marks_accessory_dirty() {
+        let _imports = crate::NATIVE_IMPORT_TEST.lock().unwrap();
+        crate::test_support::init_plugify_strings();
+
+        const PAWN: i32 = 0x1010;
+        const PROXY: i32 = 0x2020;
+        const WEAPON: i32 = 0x3030;
+        const PROP: i32 = 0x4040;
+        static PAWN_SCALE_BITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1.5f32.to_bits());
+        static PROXY_SCALE_BITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1.0f32.to_bits());
+
+        unsafe extern "C" fn valid(handle: i32) -> bool {
+            matches!(handle, PAWN | PROXY | WEAPON | PROP)
+        }
+        unsafe extern "C" fn ptr(handle: i32) -> usize {
+            if matches!(handle, PAWN | PROXY | WEAPON | PROP) {
+                handle as usize
+            } else {
+                0
+            }
+        }
+        unsafe extern "C" fn ptr_to_handle(pointer: usize) -> i32 {
+            if pointer != 0 { pointer as i32 } else { -1 }
+        }
+        unsafe extern "C" fn get_scale(handle: i32) -> f32 {
+            match handle {
+                PAWN => f32::from_bits(PAWN_SCALE_BITS.load(std::sync::atomic::Ordering::SeqCst)),
+                PROXY => f32::from_bits(PROXY_SCALE_BITS.load(std::sync::atomic::Ordering::SeqCst)),
+                _ => 1.0,
+            }
+        }
+        unsafe extern "C" fn set_scale(handle: i32, scale: f32) {
+            if handle == PROXY {
+                PROXY_SCALE_BITS.store(scale.to_bits(), std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        unsafe extern "C" fn get_vec(_: i32) -> Vec3 {
+            Vec3::default()
+        }
+        unsafe extern "C" fn set_vec(_: i32, _: &Vec3) {}
+        unsafe extern "C" fn get_flags(_: i32) -> i32 {
+            1
+        }
+        unsafe extern "C" fn get_buttons(_: i32, _: i32) -> u64 {
+            0
+        }
+        unsafe extern "C" fn get_active(_: i32) -> i32 {
+            WEAPON
+        }
+        unsafe extern "C" fn get_weapons(_: i32) -> plugify::Arr<i32> {
+            plugify::Arr::from(vec![WEAPON])
+        }
+        unsafe extern "C" fn get_owner(handle: i32) -> i32 {
+            if handle == WEAPON { PAWN } else { -1 }
+        }
+        unsafe extern "C" fn get_class(handle: i32) -> Str {
+            if handle == WEAPON {
+                Str::from_str("weapon_ak47")
+            } else {
+                Str::from_str("")
+            }
+        }
+        unsafe extern "C" fn set_action(_: i32, _: u8) -> bool {
+            true
+        }
+
+        PAWN_SCALE_BITS.store(1.5f32.to_bits(), std::sync::atomic::Ordering::SeqCst);
+        PROXY_SCALE_BITS.store(1.0f32.to_bits(), std::sync::atomic::Ordering::SeqCst);
+
+        unsafe {
+            s2sdk::__s2sdk_IsValidEntHandle = Some(valid);
+            s2sdk::__s2sdk_EntHandleToEntPointer = Some(ptr);
+            s2sdk::__s2sdk_EntPointerToEntHandle = Some(ptr_to_handle);
+            s2sdk::__s2sdk_GetEntityModelScale = Some(get_scale);
+            s2sdk::__s2sdk_SetEntityModelScale = Some(set_scale);
+            s2sdk::__s2sdk_GetEntityAbsOrigin = Some(get_vec);
+            s2sdk::__s2sdk_GetEntityAbsAngles = Some(get_vec);
+            s2sdk::__s2sdk_SetEntityAbsOrigin = Some(set_vec);
+            s2sdk::__s2sdk_SetEntityAbsAngles = Some(set_vec);
+            s2sdk::__s2sdk_GetClientFlags = Some(get_flags);
+            s2sdk::__s2sdk_GetClientAbsVelocity = Some(get_vec);
+            s2sdk::__s2sdk_GetClientButtons = Some(get_buttons);
+            s2sdk::__s2sdk_GetClientActiveWeapon = Some(get_active);
+            s2sdk::__s2sdk_GetClientWeapons = Some(get_weapons);
+            s2sdk::__s2sdk_GetEntityOwner = Some(get_owner);
+            s2sdk::__s2sdk_GetEntityClassname = Some(get_class);
+            crate::imomoe_native_base::__imomoe_native_base_SetPoseGraphAction = Some(set_action);
+        }
+
+        let player = LivePlayer {
+            slot: 1,
+            controller_handle: 0x100,
+            pawn_handle: PAWN,
+        };
+        let mut body = Body::default();
+        body.disguise.set_proxy_for_test(
+            PROXY,
+            WorldPose {
+                origin: Vec3::default(),
+                angles: Vec3::default(),
+            },
+        );
+        body.gait = Some(Gait::Idle);
+        body.accessories[Mount::Side as usize] = Some(Accessory {
+            weapon: WEAPON,
+            prop: PROP,
+            side_scale: Some(1.0),
+        });
+        let settings = funrounds_core::v2::mechanisms::ChickenPoseSettings::default();
+        assert!(body.needs_update(player, 0.0, settings));
+        body.update_visual(player, settings.walk_speed, || true).unwrap();
+        assert_eq!(f32::from_bits(PROXY_SCALE_BITS.load(std::sync::atomic::Ordering::SeqCst)), 1.5);
+        assert!(body.accessory_dirty(player));
+
+        unsafe {
+            s2sdk::__s2sdk_IsValidEntHandle = None;
+            s2sdk::__s2sdk_EntHandleToEntPointer = None;
+            s2sdk::__s2sdk_EntPointerToEntHandle = None;
+            s2sdk::__s2sdk_GetEntityModelScale = None;
+            s2sdk::__s2sdk_SetEntityModelScale = None;
+            s2sdk::__s2sdk_GetEntityAbsOrigin = None;
+            s2sdk::__s2sdk_GetEntityAbsAngles = None;
+            s2sdk::__s2sdk_SetEntityAbsOrigin = None;
+            s2sdk::__s2sdk_SetEntityAbsAngles = None;
+            s2sdk::__s2sdk_GetClientFlags = None;
+            s2sdk::__s2sdk_GetClientAbsVelocity = None;
+            s2sdk::__s2sdk_GetClientButtons = None;
+            s2sdk::__s2sdk_GetClientActiveWeapon = None;
+            s2sdk::__s2sdk_GetClientWeapons = None;
+            s2sdk::__s2sdk_GetEntityOwner = None;
+            s2sdk::__s2sdk_GetEntityClassname = None;
+            crate::imomoe_native_base::__imomoe_native_base_SetPoseGraphAction = None;
+        }
     }
 }

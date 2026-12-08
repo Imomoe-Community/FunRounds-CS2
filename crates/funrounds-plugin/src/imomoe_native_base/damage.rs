@@ -145,6 +145,43 @@ pub type _GetCurrentDirectFirearmSourceBearing = unsafe extern "C" fn() -> f32;
 #[unsafe(no_mangle)]
 pub static mut __imomoe_native_base_GetCurrentDirectFirearmSourceBearing: Option<_GetCurrentDirectFirearmSourceBearing> = None;
 
+/// Reports whether CNavPhysicsInterface hitbox trace resolution is available for projectile head checks.
+#[track_caller]
+#[allow(dead_code, non_snake_case)]
+pub fn HasProjectileHeadTrace() -> bool {
+    unsafe { __imomoe_native_base_HasProjectileHeadTrace.expect("HasProjectileHeadTrace function was not found")() }
+}
+pub type _HasProjectileHeadTrace = unsafe extern "C" fn() -> bool;
+#[allow(dead_code, non_upper_case_globals)]
+#[unsafe(no_mangle)]
+pub static mut __imomoe_native_base_HasProjectileHeadTrace: Option<_HasProjectileHeadTrace> = None;
+
+/// Traces along a projectile impact ray through the player hull and reports whether it hits victimPawnHandle's head hitbox.
+///
+/// # Arguments
+/// * `projectileHandle` - (int32)
+/// * `victimPawnHandle` - (int32)
+/// * `position` - (vec3)
+/// * `direction` - (vec3)
+/// * `maxDistance` - (float)
+#[track_caller]
+#[allow(dead_code, non_snake_case)]
+pub fn TraceProjectileHeadHit(projectileHandle: i32, victimPawnHandle: i32, position: &Vec3, direction: &Vec3, maxDistance: f32) -> bool {
+    unsafe {
+        __imomoe_native_base_TraceProjectileHeadHit.expect("TraceProjectileHeadHit function was not found")(
+            projectileHandle,
+            victimPawnHandle,
+            position,
+            direction,
+            maxDistance,
+        )
+    }
+}
+pub type _TraceProjectileHeadHit = unsafe extern "C" fn(i32, i32, &Vec3, &Vec3, f32) -> bool;
+#[allow(dead_code, non_upper_case_globals)]
+#[unsafe(no_mangle)]
+pub static mut __imomoe_native_base_TraceProjectileHeadHit: Option<_TraceProjectileHeadHit> = None;
+
 /// Applies native damage with an exact ability weapon handle and optional callback-specific rule bypass; returns -1 on execution failure, otherwise the actual non-negative health lost (0 is valid).
 ///
 /// # Arguments

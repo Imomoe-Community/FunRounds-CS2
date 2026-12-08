@@ -7,11 +7,52 @@ use crate::{
     imomoe_native_base, s2sdk,
 };
 use funrounds_core::NightVisionSettings;
-use plugify::Str;
-use std::collections::HashMap;
+use plugify::{Any, Arr, Str};
+use std::{
+    collections::HashMap,
+    ffi::{CStr, c_char},
+    sync::Mutex,
+};
 
 const CLASS: &str = "CPostProcessingVolume";
 const CLASSNAME: &str = "post_processing_volume";
+const POST_SETTINGS: &str = "m_hPostSettings";
+
+#[derive(Default)]
+struct TintManifest {
+    pending: Option<String>,
+    active: Option<String>,
+}
+
+static TINT_MANIFEST: Mutex<TintManifest> = Mutex::new(TintManifest { pending: None, active: None });
+
+pub(crate) fn queue_tint(settings: Option<&NightVisionSettings>) {
+    TINT_MANIFEST.lock().unwrap().pending = settings.and_then(|s| s.post_processing_resource.clone());
+}
+
+pub(crate) fn clear_tint_manifest() {
+    *TINT_MANIFEST.lock().unwrap() = TintManifest::default();
+}
+
+pub(crate) fn precache_tint() {
+    let mut manifest = TINT_MANIFEST.lock().unwrap();
+    // GAME lookup checks the server's mount, not individual client installations.
+    // S2SDK adds queued resources after the manifest callbacks return.
+    manifest.active = manifest
+        .pending
+        .as_ref()
+        .filter(|path| {
+            let (Some(read), Some(precache)) = (unsafe { (s2sdk::__s2sdk_ReadFileVPK, s2sdk::__s2sdk_Precache) }) else {
+                return false;
+            };
+            if unsafe { read(&Str::from_str(&format!("{path}_c")), &Str::from_str("GAME")) }.is_empty() {
+                return false;
+            }
+            unsafe { precache(&Str::from_str(path)) };
+            true
+        })
+        .cloned();
+}
 
 #[derive(Clone, Copy)]
 struct Volume {
@@ -30,12 +71,22 @@ fn live_owner(slot: i32) -> Option<LivePlayer> {
     (life == 0 && controller == player.controller_handle && s2sdk::GetEntityClassname(player.pawn_handle).as_str() == "player").then_some(player)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NvgToggleResult {
+    Enabled,
+    Disabled,
+    Cooldown,
+    NotAlive,
+    Unavailable,
+}
+
 #[derive(Default)]
 pub(crate) struct NightVision {
     volumes: HashMap<i32, Volume>,
     retired: Vec<Volume>,
     cooldown: HashMap<i32, (LivePlayer, f64)>,
     available: Option<bool>,
+    tint_offset: Option<Option<usize>>,
     faulted: bool,
 }
 
@@ -76,6 +127,7 @@ impl NightVision {
         self.retired.clear();
         self.cooldown.clear();
         self.available = None;
+        self.tint_offset = None;
         self.faulted = false;
     }
 
@@ -91,33 +143,122 @@ impl NightVision {
             })
     }
 
-    pub(crate) fn toggle(&mut self, slot: i32, settings: &NightVisionSettings) -> Option<bool> {
+    pub(crate) fn is_active(&self, slot: i32) -> bool {
+        live_owner(slot).is_some_and(|player| self.volumes.get(&slot).is_some_and(|volume| volume.player == player))
+    }
+
+    pub(crate) fn can_use(&mut self, slot: i32) -> bool {
+        self.ready() && live_owner(slot).is_some()
+    }
+
+    pub(crate) fn toggle(&mut self, slot: i32, settings: &NightVisionSettings) -> NvgToggleResult {
         if !self.ready() {
-            return None;
+            return NvgToggleResult::Unavailable;
         }
-        let player = live_owner(slot)?;
+        let Some(player) = live_owner(slot) else {
+            return NvgToggleResult::NotAlive;
+        };
         if let Some(&(owner, until)) = self.cooldown.get(&slot)
             && owner == player
             && until > f64::from(s2sdk::GetGameTime())
         {
-            return None;
+            return NvgToggleResult::Cooldown;
         }
         if self.volumes.get(&slot).is_some_and(|volume| volume.player == player) {
             self.remove_player(slot);
             if self.faulted {
-                return None;
+                return NvgToggleResult::Unavailable;
             }
             self.start_cooldown(player, settings.cooldown_seconds);
-            return Some(false);
+            return NvgToggleResult::Disabled;
         }
         self.remove_player(slot);
         if self.faulted {
-            return None;
+            return NvgToggleResult::Unavailable;
         }
         if self.retired.iter().any(|retired| retired.player == player) {
-            return None;
+            return NvgToggleResult::Cooldown;
         }
 
+        let tint = settings.post_processing_resource.as_deref().and_then(|path| {
+            let active = TINT_MANIFEST.lock().unwrap().active.as_deref() == Some(path);
+            if !active {
+                crate::logging::emit!(
+                    Warn,
+                    "night_vision",
+                    "slot={slot} tint {path} is not in this map's resource manifest; using exposure only"
+                );
+                return None;
+            }
+            let offset = *self.tint_offset.get_or_insert_with(|| {
+                unsafe { s2sdk::__s2sdk_DispatchSpawn2 }?;
+                usize::try_from(s2sdk::GetSchemaOffset(&Str::from_str(CLASS), &Str::from_str(POST_SETTINGS))).ok()
+            });
+            if offset.is_none() {
+                crate::logging::emit!(
+                    Warn,
+                    "night_vision",
+                    "slot={slot} tint {path} binding is unavailable; using exposure only"
+                );
+            }
+            offset.map(|offset| (path, offset))
+        });
+        let Some((volume, loaded)) = self.spawn_volume(player, settings, tint) else {
+            return NvgToggleResult::Unavailable;
+        };
+        let volume = if let Some((path, _)) = tint {
+            match loaded {
+                TintBinding::Bound { id, payload } => {
+                    crate::logging::emit!(
+                        Debug,
+                        "night_vision",
+                        "slot={slot} volume={} bound tint {path} resource_id={id:#018x} server_payload={payload}",
+                        volume.handle
+                    );
+                    volume
+                }
+                TintBinding::Absent => {
+                    crate::logging::emit!(
+                        Warn,
+                        "night_vision",
+                        "slot={slot} volume={} did not bind tint {path}; using exposure only",
+                        volume.handle
+                    );
+                    volume
+                }
+                TintBinding::Invalid => {
+                    crate::logging::emit!(
+                        Warn,
+                        "night_vision",
+                        "slot={slot} volume={} has an invalid binding for tint {path}; using exposure only",
+                        volume.handle
+                    );
+                    self.retire(volume);
+                    let Some((fallback, _)) = self.spawn_volume(player, settings, None) else {
+                        return NvgToggleResult::Unavailable;
+                    };
+                    fallback
+                }
+            }
+        } else {
+            volume
+        };
+        if live_owner(slot) != Some(player) {
+            self.retire(volume);
+            return NvgToggleResult::NotAlive;
+        }
+        if !set_recipient(volume.handle, Some(player)) {
+            self.retire(volume);
+            self.report_fault(&format!("could not publish owner for volume {}", volume.handle));
+            return NvgToggleResult::Unavailable;
+        }
+        self.volumes.insert(slot, volume);
+        self.start_cooldown(player, settings.cooldown_seconds);
+        NvgToggleResult::Enabled
+    }
+
+    fn spawn_volume(&mut self, player: LivePlayer, settings: &NightVisionSettings, tint: Option<(&str, usize)>) -> Option<(Volume, TintBinding)> {
+        let slot = player.slot;
         let handle = s2sdk::CreateEntityByName(&Str::from_str(CLASSNAME));
         if !s2sdk::IsValidEntHandle(handle) {
             crate::logging::emit!(Warn, "night_vision", "slot={slot} could not create private volume");
@@ -131,23 +272,14 @@ impl NightVision {
             return None;
         }
         let volume = Volume { player, handle };
-        if let Err(error) = initialize_volume(handle, settings) {
-            crate::logging::emit!(Warn, "night_vision", "slot={slot} volume initialization failed: {error}");
-            self.retire(volume);
-            return None;
+        match initialize_volume(handle, settings, tint) {
+            Ok(loaded) => Some((volume, loaded)),
+            Err(error) => {
+                crate::logging::emit!(Warn, "night_vision", "slot={slot} volume initialization failed: {error}");
+                self.retire(volume);
+                None
+            }
         }
-        if live_owner(slot) != Some(player) {
-            self.retire(volume);
-            return None;
-        }
-        if !set_recipient(handle, Some(player)) {
-            self.retire(volume);
-            self.report_fault(&format!("could not publish owner for volume {handle}"));
-            return None;
-        }
-        self.volumes.insert(slot, volume);
-        self.start_cooldown(player, settings.cooldown_seconds);
-        Some(true)
     }
 
     fn start_cooldown(&mut self, player: LivePlayer, seconds: f64) {
@@ -214,7 +346,46 @@ fn set_recipient(handle: i32, player: Option<LivePlayer>) -> bool {
     imomoe_native_base::SetPrivateVolumeRecipient(handle, slot, controller, pawn)
 }
 
-fn initialize_volume(handle: i32, settings: &NightVisionSettings) -> Result<(), String> {
+enum TintBinding {
+    Absent,
+    Invalid,
+    Bound { id: u64, payload: bool },
+}
+
+// ResourceBindingBase_t prefix from SourceSDK resourcefile/resourcetype.h.
+#[repr(C)]
+struct ResourceBinding {
+    data: *const (),
+    name: *const *const c_char,
+    id: u64,
+    flags: u16,
+}
+
+fn read_tint_binding(entity: usize, offset: usize, path: &str) -> TintBinding {
+    // CStrongHandle owns the binding throughout this game-thread read. The server
+    // can replicate its resource identity without loading the client's rendering data.
+    let handle = (entity + offset) as *const *const ResourceBinding;
+    let Some(binding) = (unsafe { handle.read_unaligned().as_ref() }) else {
+        return TintBinding::Absent;
+    };
+    const ERROR_FLAGS: u16 = 0x02 | 0x40;
+    if binding.id == 0 || binding.flags & ERROR_FLAGS != 0 {
+        return TintBinding::Invalid;
+    }
+    // ResourceNameInfo_t holds a CUtlSymbolLarge (an interned C string).
+    let Some(&name) = (unsafe { binding.name.as_ref() }) else {
+        return TintBinding::Invalid;
+    };
+    if name.is_null() || !unsafe { CStr::from_ptr(name) }.to_bytes().eq_ignore_ascii_case(path.as_bytes()) {
+        return TintBinding::Invalid;
+    }
+    TintBinding::Bound {
+        id: binding.id,
+        payload: !binding.data.is_null(),
+    }
+}
+
+fn initialize_volume(handle: i32, settings: &NightVisionSettings, tint: Option<(&str, usize)>) -> Result<TintBinding, String> {
     if !s2sdk::IsValidEntHandle(handle) {
         return Err("night-vision volume became invalid before spawn".into());
     }
@@ -250,7 +421,13 @@ fn initialize_volume(handle: i32, settings: &NightVisionSettings) -> Result<(), 
         0,
     );
 
-    s2sdk::DispatchSpawn(handle);
+    if let Some((path, _)) = tint {
+        let keys = Arr::from(vec!["postprocessing".to_owned()]);
+        let values = Arr::from(vec![Any::from(path)]);
+        s2sdk::DispatchSpawn2(handle, &keys, &values);
+    } else {
+        s2sdk::DispatchSpawn(handle);
+    }
     if !s2sdk::IsValidEntHandle(handle) {
         return Err("night-vision volume disappeared during spawn".into());
     }
@@ -276,7 +453,7 @@ fn initialize_volume(handle: i32, settings: &NightVisionSettings) -> Result<(), 
     {
         return Err("night-vision volume schema readback failed".into());
     }
-    Ok(())
+    Ok(tint.map_or(TintBinding::Absent, |(path, offset)| read_tint_binding(pointer, offset, path)))
 }
 
 fn near(actual: f64, expected: f64) -> bool {

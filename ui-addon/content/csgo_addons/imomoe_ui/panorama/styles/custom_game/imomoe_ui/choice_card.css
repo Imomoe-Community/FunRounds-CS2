@@ -1,0 +1,374 @@
+/* Imomoe UI Public Default Theme: Tactical Smoked Glass (Centered Choice Cards)
+ * Spec: ui-addon/DESIGN.md
+ * Shared by round-start skill pick and solo mutator choice. Supports 2 to 4 cards cleanly centered.
+ */
+
+.cc-screen
+{
+	width: 100%;
+	height: 100%;
+}
+
+.cc-shell
+{
+	width: fit-children;
+	flow-children: down;
+	horizontal-align: center;
+	vertical-align: center;
+	margin-left: 0px;
+	margin-right: 0px;
+	padding: 20px 22px 16px 22px;
+	border: 1px solid #C8D8F036;
+	border-top: 2px solid #F08AA8FF;
+	border-radius: 14px;
+	background-color: gradient( linear, 0% 0%, 100% 100%, from( #18202CEB ), color-stop( 0.52, #111620F0 ), to( #0A0D13F6 ) );
+	background-blur: gaussian( 7, 7, 1 );
+	box-shadow: #04060ACC 0px 18px 44px 0px;
+	font-family: 'Noto Sans', Stratum2;
+	transition-property: opacity, transform;
+	transition-duration: 0.16s;
+	transition-timing-function: ease-out;
+}
+
+.cc-shell.passive
+{
+	width: 348px;
+	horizontal-align: right;
+	vertical-align: center;
+	margin-right: 42px;
+	padding: 14px 16px;
+	opacity: 0.94;
+	border-color: #C8D8F024;
+	border-top-color: #F08AA880;
+}
+
+.cc-shell.passive .cc-header
+{
+	horizontal-align: left;
+	padding-bottom: 8px;
+	margin-bottom: 8px;
+}
+
+.cc-shell.passive .cc-header-row
+{
+	horizontal-align: left;
+}
+
+.cc-shell.passive .cc-header-title
+{
+	font-size: 18px;
+	white-space: normal;
+}
+
+.cc-shell.passive .cc-header-subtitle
+{
+	width: 100%;
+	horizontal-align: left;
+	text-align: left;
+	white-space: normal;
+}
+
+.cc-shell.passive .cc-cards,
+.cc-shell.passive .cc-footer
+{
+	visibility: collapse;
+}
+
+.cc-passive-hint
+{
+	visibility: collapse;
+	width: 100%;
+	padding: 7px 12px;
+	border: 1px solid #C8D8F02C;
+	border-radius: 8px;
+	background-color: #E2ECFA12;
+	color: #D2DFEEFF;
+	font-size: 13px;
+	font-weight: bold;
+	text-align: center;
+	white-space: normal;
+}
+
+.cc-shell.passive .cc-passive-hint
+{
+	visibility: visible;
+}
+
+.cc-shell.passive .cc-passive-hint.hidden
+{
+	visibility: collapse;
+}
+
+.cc-header
+{
+	width: 100%;
+	horizontal-align: center;
+	flow-children: down;
+	padding-bottom: 12px;
+	margin-bottom: 10px;
+	border-bottom: 1px solid #C8D8F024;
+}
+
+.cc-header-row
+{
+	horizontal-align: center;
+	flow-children: right;
+	vertical-align: center;
+}
+
+.cc-header-badge
+{
+	padding: 2px 10px;
+	margin-right: 10px;
+	vertical-align: center;
+	border-radius: 5px;
+	border: 1px solid #F08AA84D;
+	background-color: #F08AA826;
+	color: #F8B0C6FF;
+	font-size: 12px;
+	font-weight: bold;
+	letter-spacing: 0.4px;
+}
+
+.cc-header-title
+{
+	vertical-align: center;
+	color: #F5F8FCFF;
+	font-size: 21px;
+	font-weight: bold;
+	letter-spacing: 0.4px;
+}
+
+.cc-header-subtitle
+{
+	horizontal-align: center;
+	color: #96A5B8FF;
+	font-size: 13px;
+	margin-top: 4px;
+	text-align: center;
+}
+
+.cc-cards
+{
+	horizontal-align: center;
+	flow-children: right;
+	padding-top: 4px;
+}
+
+.cc-card
+{
+	width: 234px;
+	min-height: 206px;
+	margin: 0px 6px;
+	padding: 0px 16px 14px 16px;
+	flow-children: down;
+	border-radius: 10px;
+	border: 1px solid #C8D8F024;
+	background-color: #E2ECFA12;
+	transition-property: background-color, border-color, transform;
+	transition-duration: 0.12s;
+	transition-timing-function: ease-out;
+}
+
+.cc-card-accent
+{
+	width: 100%;
+	height: 3px;
+	margin-bottom: 12px;
+	border-radius: 2px;
+	background-color: gradient( linear, 0% 0%, 100% 0%, from( #F08AA8FF ), to( #C96A8CFF ) );
+}
+
+.cc-card-badge
+{
+	padding: 2px 8px;
+	border-radius: 5px;
+	border: 1px solid #F08AA845;
+	background-color: #F08AA824;
+	color: #F8B0C6FF;
+	font-size: 11px;
+	font-weight: bold;
+	letter-spacing: 0.3px;
+}
+
+.cc-card-title
+{
+	width: 100%;
+	margin-top: 9px;
+	color: #F5F8FCFF;
+	font-size: 18px;
+	font-weight: bold;
+	white-space: normal;
+}
+
+.cc-card-desc
+{
+	width: 100%;
+	min-height: 78px;
+	margin-top: 7px;
+	color: #BCC8D8FF;
+	font-size: 13px;
+	line-height: 18px;
+	white-space: normal;
+}
+
+.cc-card-hint
+{
+	width: 100%;
+	margin-top: 10px;
+	padding-top: 8px;
+	border-top: 1px solid #C8D8F020;
+	color: #F5A3BCFF;
+	font-size: 12px;
+	font-weight: bold;
+	text-align: center;
+}
+
+.cc-card:hover
+{
+	background-color: #F08AA826;
+	border-color: #F08AA8BF;
+	transform: translateY( -2px );
+	sound: "UIPanorama.mainmenu_rollover";
+}
+
+.cc-card:hover .cc-card-title
+{
+	color: #FFFFFFFF;
+}
+
+.cc-card:active
+{
+	background-color: #F08AA842;
+	transform: translateY( 0px );
+	sound: "UIPanorama.generic_button_press";
+}
+
+/* Semantic tones */
+.cc-card.tone-positive .cc-card-accent { background-color: gradient( linear, 0% 0%, 100% 0%, from( #48D1BEFF ), to( #7CEEE0FF ) ); }
+.cc-card.tone-positive .cc-card-badge { background-color: #48D1BE26; border-color: #48D1BE52; color: #8FF2E3FF; }
+.cc-card.tone-positive .cc-card-hint { color: #8FF2E3FF; }
+.cc-card.tone-positive:hover
+{
+	background-color: #48D1BE26;
+	border-color: #48D1BEC7;
+}
+.cc-card.tone-positive:active { background-color: #48D1BE42; }
+
+.cc-card.tone-negative .cc-card-accent { background-color: gradient( linear, 0% 0%, 100% 0%, from( #F2A541FF ), to( #FFC773FF ) ); }
+.cc-card.tone-negative .cc-card-badge { background-color: #F2A54128; border-color: #F2A54154; color: #FFD28EFF; }
+.cc-card.tone-negative .cc-card-hint { color: #FFD28EFF; }
+.cc-card.tone-negative:hover
+{
+	background-color: #F2A54126;
+	border-color: #F2A541C7;
+}
+.cc-card.tone-negative:active { background-color: #F2A54142; }
+
+.cc-card.tone-wild .cc-card-accent { background-color: gradient( linear, 0% 0%, 100% 0%, from( #A682FFFF ), to( #CBB3FFFF ) ); }
+.cc-card.tone-wild .cc-card-badge { background-color: #A682FF28; border-color: #A682FF54; color: #D6C6FFFF; }
+.cc-card.tone-wild .cc-card-hint { color: #D6C6FFFF; }
+.cc-card.tone-wild:hover
+{
+	background-color: #A682FF26;
+	border-color: #A682FFC7;
+}
+.cc-card.tone-wild:active { background-color: #A682FF42; }
+
+.cc-footer
+{
+	horizontal-align: center;
+	flow-children: right;
+	margin-top: 14px;
+}
+
+.cc-skip
+{
+	min-width: 196px;
+	height: 34px;
+	margin: 0px 6px;
+	padding: 0px 18px;
+	border-radius: 8px;
+	border: 1px solid #C8D8F024;
+	background-color: #E2ECFA12;
+	transition-property: background-color, border-color;
+	transition-duration: 0.11s;
+	transition-timing-function: ease-out;
+}
+
+.cc-skip:hover
+{
+	background-color: #F08AA82B;
+	border-color: #F08AA880;
+	sound: "UIPanorama.mainmenu_rollover";
+}
+
+.cc-skip:active
+{
+	background-color: #F08AA845;
+	sound: "UIPanorama.generic_button_press";
+}
+
+.cc-skip-text
+{
+	horizontal-align: center;
+	vertical-align: center;
+	color: #D2DFEEFF;
+	font-size: 13px;
+	font-weight: bold;
+}
+
+.cc-skip:hover .cc-skip-text
+{
+	color: #FFFFFFFF;
+}
+
+.cc-release
+{
+	min-width: 168px;
+	height: 34px;
+	margin: 0px 6px;
+	padding: 0px 18px;
+	border-radius: 8px;
+	border: 1px solid #74DCEB47;
+	background-color: #5EC8DA1F;
+	transition-property: background-color, border-color;
+	transition-duration: 0.11s;
+	transition-timing-function: ease-out;
+}
+
+.cc-release:hover
+{
+	background-color: #5EC8DA38;
+	border-color: #74DCEBB8;
+	sound: "UIPanorama.mainmenu_rollover";
+}
+
+.cc-release:active
+{
+	background-color: #5EC8DA52;
+	sound: "UIPanorama.generic_button_press";
+}
+
+.cc-release-text
+{
+	horizontal-align: center;
+	vertical-align: center;
+	color: #C6F3FAFF;
+	font-size: 13px;
+	font-weight: bold;
+}
+
+.cc-release:hover .cc-release-text
+{
+	color: #FFFFFFFF;
+}
+
+.cc-shell.hidden,
+.cc-card.hidden,
+.cc-skip.hidden,
+.cc-release.hidden,
+.cc-passive-hint.hidden
+{
+	visibility: collapse;
+}

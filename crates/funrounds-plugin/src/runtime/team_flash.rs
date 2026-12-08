@@ -73,7 +73,7 @@ impl Runtime {
         let active = self.classic_enabled()
             && self.faults.capabilities().team_flash
             && active_combat_phase(self.controller.phase())
-            && self.controller.current_mode().is_some_and(|mode| mode.no_team_flash);
+            && self.controller.current_mode().is_some_and(funrounds_core::v2::Mode::no_team_flash);
         self.team_flash.apply(active)
     }
 }

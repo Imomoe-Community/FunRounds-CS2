@@ -7,7 +7,7 @@ use crate::{
     game::{LivePlayer, engine_removal_acknowledged},
     s2sdk,
 };
-use funrounds_core::{PlayerTask, RoundGeneration, SuicideSequence};
+use funrounds_core::{PlayerTask, RoundGeneration, SuicideSequence, v2::SuicideSettings};
 use plugify::{Str, Vec3};
 use std::collections::HashMap;
 
@@ -59,11 +59,8 @@ pub fn probe(hook_ready: bool) -> Probe {
 }
 
 pub(crate) fn blast_probe() -> Probe {
-    let mut probe = resource_probe();
-    imports!(probe;
-        __s2sdk_GetEntityAbsOrigin, __s2sdk_RemoveEntity,
-        __s2sdk_CreateEntityByName, __s2sdk_DispatchSpawn2, __s2sdk_AcceptEntityInput, __s2sdk_TeleportEntity,
-    );
+    let mut probe = Probe::default();
+    imports!(probe; __s2sdk_GetEntityAbsOrigin);
     for name in [
         "mp_friendlyfire",
         "ff_damage_reduction_bullets",
@@ -164,11 +161,11 @@ pub fn grant_c4(player: LivePlayer, map_epoch: u64, current: impl Fn() -> bool) 
 // Engine grant/equip can synchronously dispatch events: execute without the runtime lock.
 pub(crate) fn purchase(
     player: LivePlayer,
-    price: u32,
+    price: crate::cash::PurchasePrice,
     map_epoch: u64,
     current: impl Fn() -> bool,
     same_buyer: impl Fn() -> bool,
-) -> Result<i32, crate::cash::PurchaseError> {
+) -> Result<(i32, crate::cash::Paid), crate::cash::PurchaseError> {
     if !current() {
         return Err(crate::cash::PurchaseError::Rejected("purchase.cancelled"));
     }
@@ -187,24 +184,26 @@ pub struct Owned {
     speed_written: f32,
     attack_before: f32,
     attack_written: f32,
+    pub settings: SuicideSettings,
 }
 
 impl Owned {
-    fn capture(player: LivePlayer, now: f32, seconds: f32) -> Result<Self, String> {
-        if services(player) == 0 {
+    fn capture(player: LivePlayer, now: f32, seconds: f32, settings: SuicideSettings) -> Result<Self, String> {
+        if settings.disarm && services(player) == 0 {
             return Err("武器服务不可用".into());
         }
         let speed = s2sdk::GetClientSpeed(player.slot);
-        let attack = attack_time(player);
+        let attack = if settings.disarm { attack_time(player) } else { 0.0 };
         if !speed.is_finite() || !attack.is_finite() || !now.is_finite() {
             return Err("自爆属性无效".into());
         }
         Ok(Self {
             player,
             speed_before: speed,
-            speed_written: speed * 1.6,
+            speed_written: speed * settings.speed_multiplier,
             attack_before: attack,
             attack_written: now + seconds + 1.0,
+            settings,
         })
     }
 
@@ -219,7 +218,7 @@ impl Owned {
                 return Err("自爆速度恢复失败".into());
             }
         }
-        if services(self.player) != 0 && attack_time(self.player) == self.attack_written {
+        if self.settings.disarm && services(self.player) != 0 && attack_time(self.player) == self.attack_written {
             set_attack_time(self.player, self.attack_before);
             if attack_time(self.player) != self.attack_before {
                 return Err("自爆攻击锁恢复失败".into());
@@ -244,7 +243,7 @@ impl Owned {
                 if s2sdk::IsValidEntHandle(weapon) {
                     s2sdk::RemoveEntity(weapon);
                 }
-            } else {
+            } else if self.settings.disarm {
                 s2sdk::DropWeapon(self.player.slot, weapon, &ZERO, &ZERO);
             }
         }
@@ -252,10 +251,13 @@ impl Owned {
             return Err("自爆装备事务中生命已改变".into());
         }
         s2sdk::SetClientSpeed(self.player.slot, self.speed_written);
-        set_attack_time(self.player, self.attack_written);
-        if !s2sdk::GetClientWeapons(self.player.slot).is_empty()
-            || s2sdk::GetClientSpeed(self.player.slot) != self.speed_written
-            || attack_time(self.player) != self.attack_written
+        if self.settings.disarm {
+            set_attack_time(self.player, self.attack_written);
+        }
+        let remaining = s2sdk::GetClientWeapons(self.player.slot);
+        if s2sdk::GetClientSpeed(self.player.slot) != self.speed_written
+            || (self.settings.disarm && (!remaining.is_empty() || attack_time(self.player) != self.attack_written))
+            || (!self.settings.disarm && remaining.iter().any(|&weapon| real_c4(self.player, weapon)))
         {
             return Err("自爆空手／速度／攻击锁读回失败".into());
         }
@@ -278,7 +280,7 @@ pub enum Action {
         task: PlayerTask,
         player: LivePlayer,
         start: bool,
-        price: u32,
+        price: crate::cash::PurchasePrice,
     },
     Start {
         task: PlayerTask,
@@ -533,7 +535,7 @@ impl Suicides {
         Ok(Some(source_slot))
     }
 
-    pub fn begin(&mut self, slot: i32, tick: i32, now: f32) -> Result<(), String> {
+    pub fn begin(&mut self, slot: i32, tick: i32, now: f32, settings: SuicideSettings) -> Result<(), String> {
         let entry = self.entries.get_mut(&slot).ok_or("没有有效C4自爆资格")?;
         if entry.sequence.is_some() {
             return Err("已启动自爆".into());
@@ -541,8 +543,12 @@ impl Suicides {
         if !real_c4(entry.player, entry.c4) {
             return Err("真实C4已不在身上".into());
         }
-        let seconds = if s2sdk::GetClientTeam(slot) as i32 == 2 { 5.0 } else { 0.0 };
-        let owned = Owned::capture(entry.player, now, seconds)?;
+        let seconds = if s2sdk::GetClientTeam(slot) as i32 == 2 {
+            settings.t_fuse_seconds
+        } else {
+            settings.ct_fuse_seconds
+        };
+        let owned = Owned::capture(entry.player, now, seconds, settings)?;
         entry.sequence = SuicideSequence::begin(entry.task, now + seconds, tick);
         entry.owned = Some(owned);
         self.pending.push(Action::Start { task: entry.task, owned });
@@ -677,6 +683,28 @@ pub(crate) fn blast_hit(
         },
     );
     result.map_err(|error| error.to_string())
+}
+
+pub(crate) fn spawn_blast_feedback_at(source: i32, origin: Vec3, particle: &str) -> Result<Option<i32>, String> {
+    spawn_blast_feedback_at_with_cleanup(source, || origin, particle, remove_feedback)
+}
+
+pub(crate) fn spawn_blast_feedback_at_with_cleanup(
+    source: i32,
+    origin: impl FnOnce() -> Vec3,
+    particle: &str,
+    retire: impl FnOnce(i32),
+) -> Result<Option<i32>, String> {
+    if !crate::RESOURCE_MANIFEST_CALLBACK_REGISTERED.load(std::sync::atomic::Ordering::Acquire) {
+        return Ok(None);
+    }
+    let mut probe = Probe::default();
+    imports!(probe; __s2sdk_IsValidEntHandle, __s2sdk_CreateEntityByName, __s2sdk_DispatchSpawn2,
+        __s2sdk_AcceptEntityInput, __s2sdk_TeleportEntity, __s2sdk_GetEntityAbsOrigin, __s2sdk_RemoveEntity);
+    if !probe.available() {
+        return Ok(None);
+    }
+    spawn_feedback_at_with_cleanup(source, origin(), particle, retire).map(Some)
 }
 
 pub(crate) fn spawn_feedback_at(source: i32, origin: Vec3, particle: &str) -> Result<i32, String> {
@@ -844,7 +872,8 @@ impl FeedbackEntities {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use funrounds_core::{Capabilities, PlayerTracker, RoundController};
+    use funrounds_core::v2::RoundController;
+    use funrounds_core::{Capabilities, PlayerTracker};
     use std::sync::Mutex;
 
     static MOCK_CUES: Mutex<Vec<(String, i32, bool)>> = Mutex::new(Vec::new());
@@ -1002,7 +1031,7 @@ mod tests {
                 task,
                 player,
                 start: false,
-                price: 10_000,
+                price: crate::cash::PurchasePrice::cash_only(10_000),
             });
             assert!(suicides.active(player));
             assert!(!suicides.active(LivePlayer {
@@ -1060,6 +1089,7 @@ mod tests {
             speed_written: 1.6,
             attack_before: 7.0,
             attack_written: 48.0,
+            settings: SuicideSettings::default(),
         };
         let mut suicides = Suicides::default();
         suicides.entries.insert(
@@ -1100,6 +1130,7 @@ mod tests {
                     speed_written: 1.6,
                     attack_before: 7.0,
                     attack_written: 48.0,
+                    settings: SuicideSettings::default(),
                 }),
             },
         );
@@ -1189,7 +1220,7 @@ mod tests {
             task,
             player,
             start: false,
-            price: 10_000,
+            price: crate::cash::PurchasePrice::cash_only(10_000),
         });
         suicides.cleanup_after_round_end().unwrap();
         assert!(matches!(
@@ -1242,6 +1273,7 @@ mod tests {
                     speed_written: 1.6,
                     attack_before: 0.0,
                     attack_written: 43.0,
+                    settings: SuicideSettings::default(),
                 }),
             },
         );

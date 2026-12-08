@@ -6,7 +6,7 @@ use std::{fs, path::PathBuf, process::ExitCode};
 fn run() -> Result<(), String> {
     let mut args = std::env::args_os().skip(1);
     let usage = "usage: generate-config-schema --out-dir <dir> [--check]";
-    if args.next().is_none_or(|flag| flag != "--out-dir") {
+    if args.next().ok_or(usage)? != "--out-dir" {
         return Err(usage.into());
     }
     let dir = PathBuf::from(args.next().ok_or(usage)?);
@@ -18,7 +18,7 @@ fn run() -> Result<(), String> {
     if !check {
         fs::create_dir_all(&dir).map_err(|error| format!("{}: {error}", dir.display()))?;
     }
-    for (file, schema) in funrounds_core::config_schemas() {
+    for (file, schema) in funrounds_core::v2::config_schemas() {
         let path = dir.join(file);
         if check {
             let contents = fs::read(&path).map_err(|error| format!("{}: {error}", path.display()))?;

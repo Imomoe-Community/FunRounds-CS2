@@ -252,7 +252,7 @@ impl Action {
     }
 }
 
-pub(super) fn probe(events: &EventCapabilities, caps: &mut funrounds_core::Capabilities, reasons: &mut Vec<String>) {
+pub(super) fn probe(events: &EventCapabilities, caps: &mut funrounds_core::v2::Capabilities, reasons: &mut Vec<String>) {
     let mut common = crate::capability::Probe::default();
     common.require(events.grenade_thrown && events.combat_events, "events:grenade_thrown/lifecycle");
     crate::capability::imports!(common; __s2sdk_GetFirstActiveEntity, __s2sdk_GetNextActiveEntity, __s2sdk_IsValidEntHandle,
@@ -557,7 +557,7 @@ impl Runtime {
     fn proximity_active(&self) -> bool {
         self.classic_round()
             && active_combat_phase(self.controller.phase())
-            && self.controller.current_mode().is_some_and(|m| m.proximity_fuse.is_some())
+            && self.controller.current_mode().is_some_and(|m| m.world.proximity_fuse.is_some())
     }
 
     fn proximity_source_current(&self, source: Source) -> bool {
@@ -576,7 +576,7 @@ impl Runtime {
             && self
                 .controller
                 .current_mode()
-                .and_then(|mode| mode.grenade_guidance)
+                .and_then(|mode| mode.world.grenade_guidance)
                 .is_some_and(|settings| settings.grenades.contains(source.kind))
             && self.controllers.get(&source.player.slot) == Some(&source.player.controller_handle)
             && LivePlayer::resolve(source.player.slot) == Some(source.player)
@@ -589,7 +589,14 @@ impl Runtime {
     }
 
     pub(super) fn observe_proximity_throw(&mut self, slot: i32, kind: Option<GrenadeKind>) {
-        if kind == Some(GrenadeKind::Decoy) && self.controller.current_mode().is_some_and(|mode| mode.dodgeball) {
+        if kind == Some(GrenadeKind::Decoy)
+            && self.controller.current_mode().is_some_and(|mode| {
+                !matches!(
+                    mode.base.mechanisms.dodgeball,
+                    funrounds_core::v2::OptionalOverride::Unset | funrounds_core::v2::OptionalOverride::Clear
+                )
+            })
+        {
             return;
         }
         self.sync_grenade_guidance_spawn_epoch();
@@ -599,15 +606,17 @@ impl Runtime {
             && kind.is_some_and(|kind| {
                 self.controller
                     .current_mode()
-                    .and_then(|mode| mode.random_grenade_fuse.as_ref())
+                    .and_then(|mode| mode.world.random_grenade_fuse.as_ref())
                     .is_some_and(|settings| settings.grenades.contains(kind))
             });
         let old_path_kind = kind.filter(|kind| {
             (proximity_enabled
-                && self
-                    .controller
-                    .current_mode()
-                    .is_some_and(|mode| mode.proximity_fuse.as_ref().is_some_and(|settings| settings.grenades.contains(kind))))
+                && self.controller.current_mode().is_some_and(|mode| {
+                    mode.world
+                        .proximity_fuse
+                        .as_ref()
+                        .is_some_and(|settings| settings.grenades.contains(kind))
+                }))
                 || random_enabled
         });
         let guided_kind = kind.filter(|kind| {
@@ -615,7 +624,7 @@ impl Runtime {
                 && self
                     .controller
                     .current_mode()
-                    .and_then(|mode| mode.grenade_guidance)
+                    .and_then(|mode| mode.world.grenade_guidance)
                     .is_some_and(|settings| settings.grenades.contains(*kind))
         });
         let Some(kind) = old_path_kind.or(guided_kind) else {
@@ -636,7 +645,7 @@ impl Runtime {
             random_grenade_fuse: if random_enabled {
                 self.controller
                     .current_mode()
-                    .and_then(|mode| mode.random_grenade_fuse.as_ref())
+                    .and_then(|mode| mode.world.random_grenade_fuse.as_ref())
                     .and_then(|settings| {
                         let choice = settings.sample(&mut self.rng)?;
                         let now = f64::from(s2sdk::GetGameTime());
@@ -739,12 +748,30 @@ impl Runtime {
             fuse_pause,
             restore_deadline,
         };
-        if !self
-            .engine_actions
-            .iter()
-            .any(|queued| matches!(queued, EngineAction::GrenadeGuidanceFuseRestore(existing) if *existing == action))
-        {
+        self.enqueue_guidance_fuse_restore(action);
+    }
+
+    fn enqueue_guidance_fuse_restore(&mut self, action: GuidanceFuseRestoreAction) {
+        if let Some(queued) = self.engine_actions.iter_mut().find_map(|queued| match queued {
+            EngineAction::GrenadeGuidanceFuseRestore(existing)
+                if existing.handle == action.handle && existing.source == action.source && existing.fuse_pause == action.fuse_pause =>
+            {
+                Some(existing)
+            }
+            _ => None,
+        }) {
+            // A retry may already have resolved its absolute deadline.
+            if action.restore_deadline.is_some() {
+                *queued = action;
+            }
+        } else {
             self.engine_actions.push(EngineAction::GrenadeGuidanceFuseRestore(action));
+        }
+    }
+
+    pub(crate) fn retry_grenade_guidance_fuse_restore(&mut self, action: GuidanceFuseRestoreAction) {
+        if self.grenade_guidance_fuse_restore_action_valid(action) {
+            self.enqueue_guidance_fuse_restore(action);
         }
     }
 
@@ -915,7 +942,7 @@ impl Runtime {
                     }
                 }
             }
-            let settings = self.controller.current_mode().and_then(|m| m.proximity_fuse.clone());
+            let settings = self.controller.current_mode().and_then(|m| m.world.proximity_fuse.clone());
             let now = s2sdk::GetGameTime();
             let mut team_relation_fault = None;
             for (handle, mut grenade) in std::mem::take(&mut self.proximity.grenades) {
@@ -1187,7 +1214,7 @@ impl Runtime {
     }
 
     fn update_grenade_guidance(&mut self) {
-        let Some(settings) = self.controller.current_mode().and_then(|mode| mode.grenade_guidance) else {
+        let Some(settings) = self.controller.current_mode().and_then(|mode| mode.world.grenade_guidance) else {
             self.stop_all_guidance(false);
             return;
         };
@@ -1423,7 +1450,7 @@ impl Runtime {
             && action.delta_seconds.is_finite()
             && action.delta_seconds >= 0.0
             && action.game_time.is_finite()
-            && self.controller.current_mode().and_then(|mode| mode.grenade_guidance) == Some(action.settings)
+            && self.controller.current_mode().and_then(|mode| mode.world.grenade_guidance) == Some(action.settings)
             && now.is_finite()
             && self.guidance_source_current(action.source)
             && s2sdk::IsValidEntHandle(action.handle)
@@ -1551,7 +1578,7 @@ impl Runtime {
         if !self.classic_round() || !active_combat_phase(self.controller.phase()) {
             return None;
         }
-        self.controller.current_mode()?.hegrenade_impulse.map(|settings| settings.impulse)
+        self.controller.current_mode()?.world.hegrenade_impulse.map(|settings| settings.impulse)
     }
 
     pub(crate) fn observe_he_blast(&mut self, damage: &crate::damage::Damage, victim: Option<LivePlayer>) {
@@ -1622,21 +1649,13 @@ pub(crate) fn execute_shockwave(action: ShockwaveAction) -> Result<(), Fault> {
         z: before.z + action.delta.z,
     };
     if ![before.x, before.y, before.z, after.x, after.y, after.z].iter().all(|v| v.is_finite()) {
-        return Err(Fault::mechanism(Mechanism::HeGrenadeImpulse, "HE shockwave velocity unavailable"));
+        return Err(Fault::operation_for_slot(
+            "he_shockwave.velocity",
+            action.player.slot,
+            "HE shockwave velocity unavailable",
+        ));
     }
     s2sdk::SetEntityAbsVelocity(action.player.pawn_handle, &after);
-    if s2sdk::IsValidEntHandle(action.player.pawn_handle) {
-        let actual = s2sdk::GetEntityAbsVelocity(action.player.pawn_handle);
-        if ![(actual.x, after.x), (actual.y, after.y), (actual.z, after.z)]
-            .iter()
-            .all(|(a, b)| a.is_finite() && (a - b).abs() <= 0.1)
-        {
-            return Err(Fault::mechanism(
-                Mechanism::HeGrenadeImpulse,
-                "HE shockwave velocity write/readback failed",
-            ));
-        }
-    }
     Ok(())
 }
 
@@ -1645,7 +1664,7 @@ pub(crate) fn execute_guidance(
     current: impl Fn(GuidanceAction) -> bool,
     confirm_fuse_pause: impl FnOnce() -> bool,
 ) -> Result<(), Fault> {
-    let fault = |reason| Fault::mechanism(Mechanism::GrenadeGuidance, reason);
+    let fault = |reason| Fault::operation_for_slot("grenade_guidance.steer", action.source.player.slot, reason);
     if !current(action) {
         return Ok(());
     }
@@ -1682,6 +1701,9 @@ pub(crate) fn execute_guidance(
     if velocity.iter().chain(direction.iter()).any(|value| !value.is_finite()) {
         return Err(fault("grenade guidance projectile velocity or target direction is unavailable"));
     }
+    if direction[0].hypot(direction[1]).hypot(direction[2]) <= f32::EPSILON {
+        return Ok(());
+    }
     let desired = funrounds_core::turn_projectile_velocity(velocity, direction, action.delta_seconds, action.settings)
         .ok_or_else(|| fault("grenade guidance velocity calculation rejected current motion"))?;
     let output = Vec3 {
@@ -1690,25 +1712,15 @@ pub(crate) fn execute_guidance(
         z: desired[2],
     };
     s2sdk::SetEntityAbsVelocity(action.handle, &output);
-    if !s2sdk::IsValidEntHandle(action.handle)
-        || s2sdk::GetEntityClassname(action.handle).as_str() != classname(action.source.kind)
-        || thrower(action.handle) != action.source.player.pawn_handle
-    {
-        return Err(fault("grenade guidance projectile identity changed after velocity write"));
-    }
-    let actual = s2sdk::GetEntityAbsVelocity(action.handle);
-    if ![(actual.x, output.x), (actual.y, output.y), (actual.z, output.z)]
-        .iter()
-        .all(|(actual, expected)| actual.is_finite() && (actual - expected).abs() <= 0.1)
-    {
-        return Err(fault("grenade guidance velocity write/readback failed"));
-    }
     Ok(())
 }
 
-pub(crate) fn execute_guidance_fuse_restore(action: GuidanceFuseRestoreAction, current: impl Fn() -> bool) -> Result<(), Fault> {
-    let fault = |reason| Fault::mechanism(Mechanism::GrenadeGuidance, reason);
-    if !current() {
+pub(crate) fn execute_guidance_fuse_restore(
+    action: &mut GuidanceFuseRestoreAction,
+    current: impl Fn(GuidanceFuseRestoreAction) -> bool,
+) -> Result<(), Fault> {
+    let fault = |reason| Fault::operation("grenade_guidance.restore", format!("grenade {}: {reason}", action.handle));
+    if !current(*action) {
         return Ok(());
     }
     if !s2sdk::IsValidEntHandle(action.handle)
@@ -1721,37 +1733,45 @@ pub(crate) fn execute_guidance_fuse_restore(action: GuidanceFuseRestoreAction, c
     if !now.is_finite() {
         return Err(fault("grenade guidance fuse restore has no finite game time"));
     }
-    let deadline = grenade_detonate_deadline(action.handle);
-    // A randomized fuse can start with the native deadline already held.
-    // Only restore if guidance actually moved it and still owns the live value.
-    if same_fuse_deadline(deadline, action.fuse_pause.native_deadline)
-        || !same_fuse_deadline(deadline, action.fuse_pause.held_deadline)
-        || action.fuse_pause.held_deadline <= f64::from(now)
-    {
+    if action.fuse_pause.held_deadline <= f64::from(now) {
         return Ok(());
     }
     let resume_deadline = action
         .restore_deadline
         .unwrap_or_else(|| f64::from((f64::from(now) + action.fuse_pause.remaining_seconds) as f32));
-    if !resume_deadline.is_finite() || (action.restore_deadline.is_none() && resume_deadline <= f64::from(now)) {
-        return Err(fault("grenade guidance fuse remaining time cannot be represented"));
+    if !resume_deadline.is_finite() {
+        return Err(fault("fuse remaining time cannot be represented"));
     }
-    if !current()
+    // Keep the first absolute deadline, even if it becomes due before a retry.
+    action.restore_deadline = Some(resume_deadline);
+    if !current(*action)
         || !s2sdk::IsValidEntHandle(action.handle)
         || s2sdk::GetEntityClassname(action.handle).as_str() != classname(action.source.kind)
         || (action.source.random_grenade_fuse.is_none() && thrower(action.handle) != action.source.player.pawn_handle)
-        || !same_fuse_deadline(grenade_detonate_deadline(action.handle), action.fuse_pause.held_deadline)
     {
         return Ok(());
     }
+    let deadline = grenade_detonate_deadline(action.handle);
+    if !deadline.is_finite() {
+        return Err(fault("held deadline is unreadable"));
+    }
+    // A randomized fuse can start with the native deadline already held.
+    // Only restore if guidance actually moved it and still owns the live value.
+    if same_fuse_deadline(deadline, action.fuse_pause.native_deadline) || !same_fuse_deadline(deadline, action.fuse_pause.held_deadline) {
+        return Ok(());
+    }
     set_grenade_detonate_deadline(action.handle, resume_deadline);
-    let actual = grenade_detonate_deadline(action.handle);
-    if !s2sdk::IsValidEntHandle(action.handle)
-        || s2sdk::GetEntityClassname(action.handle).as_str() != classname(action.source.kind)
-        || (action.source.random_grenade_fuse.is_none() && thrower(action.handle) != action.source.player.pawn_handle)
-        || !same_fuse_deadline(actual, resume_deadline)
+    if s2sdk::IsValidEntHandle(action.handle)
+        && s2sdk::GetEntityClassname(action.handle).as_str() == classname(action.source.kind)
+        && (action.source.random_grenade_fuse.is_some() || thrower(action.handle) == action.source.player.pawn_handle)
     {
-        return Err(fault("grenade guidance native fuse restore write/readback failed"));
+        let actual = grenade_detonate_deadline(action.handle);
+        if !actual.is_finite() {
+            return Err(fault("deadline is unreadable after restore"));
+        }
+        if !same_fuse_deadline(resume_deadline, action.fuse_pause.held_deadline) && same_fuse_deadline(actual, action.fuse_pause.held_deadline) {
+            return Err(fault("held deadline is still installed"));
+        }
     }
     Ok(())
 }
@@ -1873,14 +1893,6 @@ pub(crate) fn execute(action: Action) -> Result<(), Fault> {
                 true,
                 0,
             );
-            if s2sdk::IsValidEntHandle(action.handle)
-                && s2sdk::GetEntSchemaFloat2(pointer, &Str::from_str(PROJECTILE_CLASS), &Str::from_str("m_flDetonateTime"), 0) != now
-            {
-                return Err(Fault::mechanism(
-                    Mechanism::ProximityFuse(action.source.kind),
-                    "grenade deadline write/readback failed",
-                ));
-            }
         }
     }
     Ok(())
@@ -1896,22 +1908,16 @@ fn descend(handle: i32, kind: GrenadeKind) -> Result<(), Fault> {
     }
     let previous = s2sdk::GetEntityAbsVelocity(handle);
     if ![previous.x, previous.y, previous.z].iter().all(|value| value.is_finite()) {
-        return Err(fault("grenade velocity read failed"));
+        return Err(Fault::operation(
+            "proximity_fuse.descend",
+            format!("grenade {handle} velocity read failed"),
+        ));
     }
     let desired = Vec3 {
         z: previous.z.min(-1200.0),
         ..previous
     };
     s2sdk::SetEntityAbsVelocity(handle, &desired);
-    if s2sdk::IsValidEntHandle(handle) {
-        let actual = s2sdk::GetEntityAbsVelocity(handle);
-        if ![(actual.x, desired.x), (actual.y, desired.y), (actual.z, desired.z)]
-            .iter()
-            .all(|(actual, desired)| actual.is_finite() && (actual - desired).abs() <= 0.1)
-        {
-            return Err(fault("grenade descent write/readback failed"));
-        }
-    }
     Ok(())
 }
 

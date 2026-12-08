@@ -1,9 +1,9 @@
 // Copyright (C) 2026 Mai Ooizumi
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+#[cfg(feature = "legacy-v1-migrate")]
 use crate::config::{Leaf, OptionalOverride, choose_optional};
 use serde::Deserialize;
-use std::collections::HashSet;
 
 pub const DEFAULT_CHARGE_PARTICLE: &str = "particles/weapons/cs_weapon_fx/weapon_taser_glow.vpcf";
 pub const DEFAULT_FIRE_PARTICLE: &str = "particles/weapons/cs_weapon_fx/weapon_tracers_taser.vpcf";
@@ -11,7 +11,9 @@ pub const DEFAULT_CHARGE_PARTICLE_INTERVAL: f32 = 0.1;
 pub const DEFAULT_CHARGE_SOUND_CUE: &str = "funrounds.tactical.weapon_charge_start";
 pub const DEFAULT_FIRE_SOUND_CUE: &str = "funrounds.tactical.weapon_charge_fire";
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(default, deny_unknown_fields)]
 pub struct WeaponChargeSettings {
     pub hold_seconds: f32,
     pub particle_feedback: bool,
@@ -74,17 +76,15 @@ impl WeaponChargeSettings {
     }
 }
 
+#[cfg(feature = "legacy-v1-migrate")]
 #[derive(Clone, Debug, Default, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct WeaponChargeInput {
     /// Hold duration in seconds before opening a single native shot, in `(0, 10]`.
-    #[serde(default, deserialize_with = "crate::config::present")]
-    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
+    #[serde(default, deserialize_with = "crate::jsonc::present")]
     hold_seconds: Option<f32>,
     /// Enable muzzle charge and shot tracer particle feedback (`false` disables both particles).
-    #[serde(default, deserialize_with = "crate::config::present")]
-    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
+    #[serde(default, deserialize_with = "crate::jsonc::present")]
     particle_feedback: Option<bool>,
     /// Relative `.vpcf` particle attached to the muzzle while charging (`false`/`null` disables; defaults to stock taser glow).
     #[serde(default)]
@@ -93,9 +93,7 @@ pub(crate) struct WeaponChargeInput {
     #[serde(default)]
     fire_particle: Leaf<OptionalOverride<String>>,
     /// Charge particle re-emit interval in seconds (`>= 0`; `0` spawns once per charge without re-emission; default `0.1`).
-    #[serde(default, deserialize_with = "crate::config::present")]
-    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
-    #[cfg_attr(feature = "schema", schemars(transform = crate::nonnegative_override))]
+    #[serde(default, deserialize_with = "crate::jsonc::present")]
     charge_particle_interval: Option<f32>,
     /// Spatial sound-provider cue (`funrounds.tactical.<name>` or `funrounds.flavor.<name>`) played while charging (`false`/`null` silences; default `funrounds.tactical.weapon_charge_start`).
     #[serde(default)]
@@ -105,6 +103,7 @@ pub(crate) struct WeaponChargeInput {
     fire_sound_cue: Leaf<OptionalOverride<String>>,
 }
 
+#[cfg(feature = "legacy-v1-migrate")]
 impl WeaponChargeInput {
     pub(crate) fn resolve(self, base: Option<WeaponChargeSettings>) -> Result<WeaponChargeSettings, String> {
         let base = base.unwrap_or_default();
@@ -127,23 +126,6 @@ impl WeaponChargeInput {
         };
         settings.validate().map_err(str::to_owned)?;
         Ok(settings)
-    }
-}
-
-impl crate::Config {
-    /// Returns deduplicated non-stock `.vpcf` particle paths configured across all modes.
-    pub fn custom_weapon_charge_particles(&self) -> Vec<String> {
-        let mut seen = HashSet::from([DEFAULT_CHARGE_PARTICLE.to_owned(), DEFAULT_FIRE_PARTICLE.to_owned()]);
-        let mut custom = Vec::new();
-        for mode in self.modes.iter().chain(self.warmup.iter().map(|warmup| &warmup.mode)) {
-            let Some(settings) = &mode.weapon_charge else { continue };
-            for particle in [&settings.charge_particle, &settings.fire_particle].into_iter().flatten() {
-                if seen.insert(particle.clone()) {
-                    custom.push(particle.clone());
-                }
-            }
-        }
-        custom
     }
 }
 
@@ -212,8 +194,16 @@ impl WeaponCharge {
     /// A shot always closes the gate. Repeatable weapons start a fresh charge
     /// on the next update; invalidation always requires a release.
     pub fn update(&mut self, now: f64, held: bool, can_charge: bool, native_ready: bool, shot: bool, settings: &WeaponChargeSettings) -> ChargeGate {
-        let previous = self.last_update.replace(now);
-        let usable = held && can_charge && now.is_finite() && previous.is_none_or(|last| now >= last) && settings.validate().is_ok();
+        let previous = self.last_update;
+        if now.is_finite() {
+            self.last_update = Some(now);
+        }
+        let usable = held
+            && can_charge
+            && now.is_finite()
+            && previous.is_none_or(|last| now >= last)
+            && settings.hold_seconds.is_finite()
+            && settings.hold_seconds > 0.0;
         if !usable {
             self.observe_trigger(held, usable);
             return ChargeGate::Block;
@@ -234,10 +224,10 @@ impl WeaponCharge {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "legacy-v1-migrate"))]
 mod tests {
     use super::*;
-    use crate::{Capabilities, Config};
+    use crate::Config;
 
     const MODE: &str = r#"{
     "modes": [
@@ -320,6 +310,15 @@ mod tests {
     }
 
     #[test]
+    fn non_finite_tick_does_not_discard_the_next_press() {
+        let mut state = WeaponCharge::default();
+        update(&mut state, 1.0, false, true, true, false);
+        assert_eq!(update(&mut state, f64::NAN, false, true, true, false), ChargeGate::Block);
+        assert_eq!(update(&mut state, 2.0, true, true, true, false), ChargeGate::Block);
+        assert_eq!(update(&mut state, 2.5, true, true, true, false), ChargeGate::Open);
+    }
+
+    #[test]
     fn full_charge_waits_for_native_cooldown_without_restarting() {
         let mut state = WeaponCharge::default();
         update(&mut state, 0.0, false, true, true, false);
@@ -394,16 +393,6 @@ mod tests {
         assert!(config.modes[1].weapon_charge.as_ref().unwrap().particle_feedback);
         assert!(!config.modes[2].weapon_charge.as_ref().unwrap().particle_feedback);
         assert_eq!(config.modes[3].weapon_charge, None);
-        assert!(Capabilities::default().missing_for(&config.modes[0]).contains(&"weapon_charge"));
-        assert!(
-            !Capabilities {
-                weapon_charge: true,
-                ..Capabilities::default()
-            }
-            .missing_for(&config.modes[0])
-            .contains(&"weapon_charge")
-        );
-        assert!(!Capabilities::default().missing_for(&config.modes[3]).contains(&"weapon_charge"));
         let empty = Config::parse(
             r#"{
     "modes": [
@@ -471,7 +460,7 @@ mod tests {
     }
 
     #[test]
-    fn custom_particles_intervals_and_sound_cues_inherit_override_clear_and_collect() {
+    fn custom_particles_intervals_and_sound_cues_inherit_override_and_clear() {
         let source = r#"{
     "defaults": {
         "abilities": {
@@ -530,15 +519,6 @@ mod tests {
         assert_eq!(b.charge_particle_interval, 0.25);
         assert_eq!(b.charge_sound_cue, None);
         assert_eq!(b.fire_sound_cue, None);
-
-        assert_eq!(
-            config.custom_weapon_charge_particles(),
-            vec![
-                "particles/custom/tesla_charge.vpcf".to_owned(),
-                "particles/custom/tesla_fire.vpcf".to_owned(),
-                "particles/custom/rail_fire.vpcf".to_owned(),
-            ]
-        );
     }
 
     #[test]

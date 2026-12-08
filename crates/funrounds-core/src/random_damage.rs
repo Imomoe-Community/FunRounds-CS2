@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 use rand::{Rng, RngExt};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RandomDamage {
@@ -18,7 +18,7 @@ pub struct RandomDamageSettings {
     tiers: Vec<DamageTier>,
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 struct DamageTier {
@@ -28,7 +28,7 @@ struct DamageTier {
     max: f32,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 enum TierKind {
@@ -39,6 +39,11 @@ enum TierKind {
 }
 
 impl RandomDamageSettings {
+    #[cfg(feature = "legacy-v1-migrate")]
+    pub(crate) fn to_config_value(&self) -> serde_json::Value {
+        serde_json::json!({"tiers": self.tiers})
+    }
+
     pub(crate) fn validate(&self) -> Result<(), String> {
         if !self.tiers.iter().any(|tier| tier.weight > 0) {
             return Err("tiers must include a positive weight".into());

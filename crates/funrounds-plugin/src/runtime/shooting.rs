@@ -8,6 +8,7 @@ pub(super) struct FireReceipt {
     pub actor: recipes::Participant,
     pub serial: u64,
     pub weapon: i32,
+    pub item_definition: u16,
     pub origin: plugify::Vec3,
     pub eye: plugify::Vec3,
     pub impact: Option<plugify::Vec3>,
@@ -131,7 +132,7 @@ pub(super) fn probe(events: &EventCapabilities, caps: &mut funrounds_core::Capab
         "event:player_death_pre",
     );
     blast.require(events.damage && crate::damage::damage_frame_token_available(), "native:damage/frame");
-    blast.require(crate::chicken_entities::available(), "env_explosion/feedback");
+    blast.require(crate::chicken_entities::available(), "env_explosion");
     crate::capability::imports!(blast; __s2sdk_GetEventFloat, __s2sdk_SetEventString, __s2sdk_AcceptEntityInput);
     caps.explosive_bullets = blast.record("explosive_bullets", reasons);
     caps.damage_multiplier = events.damage;
@@ -139,7 +140,7 @@ pub(super) fn probe(events: &EventCapabilities, caps: &mut funrounds_core::Capab
 
 impl Runtime {
     pub(super) fn capture_fire_recipe(&mut self, slot: i32, event_weapon: &str) {
-        if !crate::effects::firearm_event(event_weapon) || self.recipe_mode().is_none_or(|mode| mode.triggers.on_fire.is_none()) {
+        if !crate::effects::firearm_event(event_weapon) || !(self.demands("recipe_on_fire") || self.demands("recipe_bullet_impact")) {
             return;
         }
         let tick = s2sdk::GetGameTickCount();
@@ -150,7 +151,17 @@ impl Runtime {
         let Some(weapon) = fired_weapon(actor.player, event_weapon) else {
             return;
         };
-        self.shooting.serial = self.shooting.serial.wrapping_add(1);
+        let serial = if let Some(shot) = self
+            .shooting
+            .shots
+            .get(&slot)
+            .filter(|shot| shot.tick == tick && shot.weapon == weapon && shot.task == actor.task)
+        {
+            shot.serial
+        } else {
+            self.shooting.serial = self.shooting.serial.wrapping_add(1);
+            self.shooting.serial
+        };
         let origin = s2sdk::GetEntityAbsOrigin(actor.player.pawn_handle);
         let eye = s2sdk::GetClientEyePosition(slot);
         if ![origin.x, origin.y, origin.z, eye.x, eye.y, eye.z].into_iter().all(f32::is_finite) {
@@ -158,8 +169,9 @@ impl Runtime {
         }
         let fire = FireReceipt {
             actor,
-            serial: self.shooting.serial,
+            serial,
             weapon: weapon.handle,
+            item_definition: weapon.item_definition,
             origin,
             eye,
             impact: None,
@@ -202,9 +214,7 @@ impl Runtime {
     }
 
     fn explosive_bullet_settings(&self, player: LivePlayer) -> Option<funrounds_core::ExplosiveBulletsSettings> {
-        self.player_overlay(player)
-            .explosive_bullets
-            .or_else(|| self.controller.current_mode().and_then(|mode| mode.explosive_bullets))
+        self.player_state(player)?.mechanisms.explosive_bullets
     }
 
     fn shooting_active(&self) -> bool {
@@ -212,18 +222,14 @@ impl Runtime {
     }
 
     fn shot_current(&self, shot: &Shot) -> bool {
-        self.shooting_active() && self.combat_task(shot.player) == Some(shot.task) && LivePlayer::resolve(shot.player.slot) == Some(shot.player)
+        self.shooting_active() && self.owned_live_task_player(shot.task) == Some(shot.player)
     }
 
     pub(super) fn capture_shot(&mut self, slot: i32, event_weapon: &str) {
         self.shooting.shots.remove(&slot);
         let Some(player) = LivePlayer::resolve(slot) else { return };
         if !self.shooting_active()
-            || (self.explosive_bullet_settings(player).is_none()
-                && self
-                    .controller
-                    .current_mode()
-                    .is_none_or(|mode| mode.friendly_fire_heal.is_none() && mode.triggers.on_hurt.is_none() && mode.triggers.on_hit.is_none()))
+            || (self.explosive_bullet_settings(player).is_none() && !self.demands("friendly_fire_heal") && !self.demands("recipe_on_hurt"))
         {
             return;
         }
@@ -309,7 +315,11 @@ impl Runtime {
         {
             return false;
         }
-        let Some(settings) = self.controller.current_mode().and_then(|m| m.friendly_fire_heal) else {
+        let Some(settings) = players
+            .attacker
+            .and_then(|player| self.player_state(player))
+            .and_then(|state| state.mechanisms.friendly_fire_heal)
+        else {
             return false;
         };
         let (Some(attacker), Some(victim)) = (players.attacker, players.victim) else {
@@ -359,11 +369,7 @@ impl Runtime {
                 self.shooting.heals.push(heal);
                 continue;
             }
-            if tick <= heal.shot.tick
-                || !self.shot_current(&heal.shot)
-                || self.combat_task(heal.player) != Some(heal.target)
-                || LivePlayer::resolve(heal.player.slot) != Some(heal.player)
-            {
+            if tick <= heal.shot.tick || !self.shot_current(&heal.shot) || self.owned_live_task_player(heal.target) != Some(heal.player) {
                 continue;
             }
             let is_friendly = match friendly(heal.shot.player, heal.player) {
@@ -396,10 +402,11 @@ impl Runtime {
             Action::Blast { shot, .. } => self.shot_current(shot) && self.explosive_bullet_settings(shot.player).is_some(),
             Action::Heal { shot, target, player, .. } => {
                 self.shot_current(shot)
-                    && self.combat_task(*player) == Some(*target)
-                    && LivePlayer::resolve(player.slot) == Some(*player)
+                    && self.owned_live_task_player(*target) == Some(*player)
                     && friendly(shot.player, *player).is_ok_and(|friendly| friendly)
-                    && self.controller.current_mode().is_some_and(|m| m.friendly_fire_heal.is_some())
+                    && self
+                        .player_state(shot.player)
+                        .is_some_and(|state| state.mechanisms.friendly_fire_heal.is_some())
             }
         }
     }
@@ -435,15 +442,14 @@ pub(crate) fn execute(action: Action) -> Result<(), Fault> {
             Ok(())
         }
         Action::Blast { shot, origin, config } => {
-            let (effect, _) = crate::chicken_entities::prepare_explosion(shot.player.pawn_handle, Some(shot.player.pawn_handle), origin, config)
-                .map_err(|e| Fault::mechanism(Mechanism::ExplosiveBullets, e))?;
-            // Each explosion uses its own inflictor; it never enters chicken exceptions.
-            let pointer = s2sdk::EntHandleToEntPointer(effect);
-            s2sdk::SetEntSchemaEnt2(pointer, &Str::from_str("CEnvExplosion"), &Str::from_str("m_hInflictor"), effect, false, 0);
-            if s2sdk::GetEntSchemaEnt2(pointer, &Str::from_str("CEnvExplosion"), &Str::from_str("m_hInflictor"), 0) != effect {
-                crate::chicken_entities::remove(effect);
-                return Err(Fault::mechanism(Mechanism::ExplosiveBullets, "explosion inflictor readback failed"));
-            }
+            let (effect, _) = crate::chicken_entities::prepare_explosion(
+                shot.player.pawn_handle,
+                Some(shot.player.pawn_handle),
+                origin,
+                config,
+                crate::chicken_entities::BlastInflictor::Explosion,
+            )
+            .map_err(|e| Fault::mechanism(Mechanism::ExplosiveBullets, e))?;
             let _entity = BlastEntity(effect);
             let _scope = BlastScope::enter(effect, shot.clone());
             let action = EngineAction::Shooting(Action::Blast {
@@ -454,19 +460,30 @@ pub(crate) fn execute(action: Action) -> Result<(), Fault> {
             if !crate::engine_action_current(&action) {
                 return Ok(());
             }
-            let feedback = crate::suicide::spawn_feedback_at(shot.player.pawn_handle, origin, crate::chicken_entities::EXPLOSION_PARTICLE)
-                .map_err(|e| Fault::mechanism(Mechanism::ExplosiveBullets, e))?;
-            let tracked = crate::RUNTIME
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .as_mut()
-                .is_some_and(|runtime| runtime.track_suicide_feedback(feedback, s2sdk::GetGameTime()));
-            if !tracked {
-                crate::suicide::remove_feedback(feedback);
-                return Ok(());
+            let sound_source =
+                match crate::suicide::spawn_blast_feedback_at(shot.player.pawn_handle, origin, crate::chicken_entities::EXPLOSION_PARTICLE) {
+                    Ok(Some(feedback)) => {
+                        let tracked =
+                            crate::RUNTIME.lock().unwrap_or_else(|p| p.into_inner()).as_mut().is_some_and(|runtime| {
+                                runtime.action_valid(&action) && runtime.track_suicide_feedback(feedback, s2sdk::GetGameTime())
+                            });
+                        if tracked {
+                            feedback
+                        } else {
+                            crate::suicide::remove_feedback(feedback);
+                            effect
+                        }
+                    }
+                    Ok(None) => effect,
+                    Err(error) => {
+                        crate::logging::warning("combat", i64::from(shot.player.slot), "explosive_bullet_feedback", &error);
+                        effect
+                    }
+                };
+            if crate::engine_action_current(&action) {
+                crate::sounds::tactical("funrounds.tactical.explosive_bullet", sound_source, config.radius);
+                crate::chicken_entities::detonate(effect, shot.player.pawn_handle);
             }
-            crate::sounds::tactical("funrounds.tactical.explosive_bullet", feedback, config.radius);
-            crate::chicken_entities::detonate(effect, shot.player.pawn_handle);
             Ok(())
         }
     }
@@ -553,7 +570,7 @@ mod tests {
         let mut players = funrounds_core::PlayerTracker::default();
         players.connect(0);
         let player = players.spawn(0, 1, 101).unwrap();
-        let round = funrounds_core::RoundController::new(None, Default::default()).unwrap().generation();
+        let round = funrounds_core::v2::RoundController::new(None, Default::default()).unwrap().generation();
         let fire = FireReceipt {
             actor: recipes::Participant {
                 player: LivePlayer {
@@ -565,6 +582,7 @@ mod tests {
             },
             serial: 1,
             weapon: 103,
+            item_definition: 0,
             origin: plugify::Vec3::default(),
             eye: plugify::Vec3::default(),
             impact: None,

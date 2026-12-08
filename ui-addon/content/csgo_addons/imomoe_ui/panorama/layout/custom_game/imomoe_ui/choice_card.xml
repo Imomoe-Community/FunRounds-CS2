@@ -1,0 +1,55 @@
+<root>
+	<styles>
+		<include src="s2r://panorama/styles/custom_game/imomoe_ui/choice_card.vcss_c" />
+	</styles>
+	<Panel class="cc-screen" hittest="false">
+		<Panel id="ChoiceRoot" class="cc-shell hidden" hittest="false">
+			<Panel class="cc-header" hittest="false">
+				<Panel class="cc-header-row" hittest="false">
+					<Label id="HeaderBadge" class="cc-header-badge" hittest="false" text="{s:header_badge}" />
+					<Label id="HeaderTitle" class="cc-header-title" hittest="false" text="{s:header_title}" />
+				</Panel>
+				<Label id="HeaderSubtitle" class="cc-header-subtitle" hittest="false" text="{s:header_subtitle}" />
+			</Panel>
+			<Label id="PassiveHint" class="cc-passive-hint hidden" hittest="false" text="{s:passive_hint}" />
+			<Panel class="cc-cards" hittest="false">
+				<Button id="Card1" class="cc-card hidden">
+					<Panel class="cc-card-accent" hittest="false" />
+					<Label id="CardBadge1" class="cc-card-badge" hittest="false" text="{s:card_badge_1}" />
+					<Label id="CardTitle1" class="cc-card-title" hittest="false" text="{s:card_title_1}" />
+					<Label id="CardDesc1" class="cc-card-desc" hittest="false" text="{s:card_desc_1}" />
+					<Label id="CardHint1" class="cc-card-hint" hittest="false" text="{s:card_hint_1}" />
+				</Button>
+				<Button id="Card2" class="cc-card hidden">
+					<Panel class="cc-card-accent" hittest="false" />
+					<Label id="CardBadge2" class="cc-card-badge" hittest="false" text="{s:card_badge_2}" />
+					<Label id="CardTitle2" class="cc-card-title" hittest="false" text="{s:card_title_2}" />
+					<Label id="CardDesc2" class="cc-card-desc" hittest="false" text="{s:card_desc_2}" />
+					<Label id="CardHint2" class="cc-card-hint" hittest="false" text="{s:card_hint_2}" />
+				</Button>
+				<Button id="Card3" class="cc-card hidden">
+					<Panel class="cc-card-accent" hittest="false" />
+					<Label id="CardBadge3" class="cc-card-badge" hittest="false" text="{s:card_badge_3}" />
+					<Label id="CardTitle3" class="cc-card-title" hittest="false" text="{s:card_title_3}" />
+					<Label id="CardDesc3" class="cc-card-desc" hittest="false" text="{s:card_desc_3}" />
+					<Label id="CardHint3" class="cc-card-hint" hittest="false" text="{s:card_hint_3}" />
+				</Button>
+				<Button id="Card4" class="cc-card hidden">
+					<Panel class="cc-card-accent" hittest="false" />
+					<Label id="CardBadge4" class="cc-card-badge" hittest="false" text="{s:card_badge_4}" />
+					<Label id="CardTitle4" class="cc-card-title" hittest="false" text="{s:card_title_4}" />
+					<Label id="CardDesc4" class="cc-card-desc" hittest="false" text="{s:card_desc_4}" />
+					<Label id="CardHint4" class="cc-card-hint" hittest="false" text="{s:card_hint_4}" />
+				</Button>
+			</Panel>
+			<Panel class="cc-footer" hittest="false">
+				<Button id="Skip" class="cc-skip hidden">
+					<Label id="SkipText" class="cc-skip-text" hittest="false" text="{s:skip}" />
+				</Button>
+				<Button id="Release" class="cc-release hidden">
+					<Label id="ReleaseText" class="cc-release-text" hittest="false" text="{s:release}" />
+				</Button>
+			</Panel>
+		</Panel>
+	</Panel>
+</root>

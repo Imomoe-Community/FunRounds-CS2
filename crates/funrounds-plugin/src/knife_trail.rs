@@ -76,8 +76,8 @@ pub(crate) fn available() -> bool {
     let mut probe = Probe::default();
     crate::capability::imports!(probe; __s2sdk_CreateEntityByName, __s2sdk_DispatchSpawn, __s2sdk_TeleportEntity,
         __s2sdk_EntHandleToEntPointer, __s2sdk_IsValidEntHandle, __s2sdk_GetEntityClassname, __s2sdk_GetEntityAbsOrigin,
-        __s2sdk_SetEntSchemaFloat2, __s2sdk_GetEntSchemaFloat2, __s2sdk_SetEntSchemaVector3D2, __s2sdk_GetEntSchemaVector3D2,
-        __s2sdk_SetEntSchemaColor, __s2sdk_GetEntSchemaColor, __s2sdk_RemoveEntity);
+        __s2sdk_SetEntSchemaFloat2, __s2sdk_GetEntSchemaFloat2, __s2sdk_SetEntSchemaVector3D2,
+        __s2sdk_SetEntSchemaColor, __s2sdk_RemoveEntity);
     probe.schema(CLASS, END);
     probe.schema(CLASS, WIDTH);
     probe.schema(MODEL, COLOR);
@@ -137,11 +137,10 @@ impl Trail {
         s2sdk::SetEntSchemaColor(handle, &Str::from_str(MODEL), &Str::from_str(COLOR), &style.color(), true, 0);
         position(handle, ptr, last, last);
         let width = s2sdk::GetEntSchemaFloat2(ptr, &Str::from_str(CLASS), &Str::from_str(WIDTH), 0);
-        let color = s2sdk::GetEntSchemaColor(handle, &Str::from_str(MODEL), &Str::from_str(COLOR), 0);
-        if (width - style.width()).abs() > 0.01 || color != style.color() {
+        if (width - style.width()).abs() > 0.01 {
             return Err(Failure {
                 handle: Some(handle),
-                message: "trail width or color failed readback",
+                message: "trail width failed readback",
             });
         }
         Ok(Self {

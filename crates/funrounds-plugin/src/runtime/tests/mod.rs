@@ -31,11 +31,99 @@ mod healthshot_lifecycle;
 mod logging_lifecycle;
 mod movement_mutators;
 mod properties;
+mod quick_defuse;
 mod round_lifecycle;
+mod v2_review;
 
 include!("../../runtime_i18n_tests.rs");
 use super::{LivePlayer, ModeListenerDemand, Runtime, chickens, combat, healthshot, public_properties, respawn, suicide};
 use std::collections::HashMap;
+
+use funrounds_core::v2;
+
+pub(crate) fn parse_test_config(source: &str) -> Result<v2::Config, String> {
+    use funrounds_core::migrate::{MAIN_PATH, MigrateInput, MigrateOptions, migrate_v1_set};
+    // Retain the existing gameplay regression inputs through the same migration
+    // operators use. New v2 runtime coverage uses v2 fixtures directly.
+    let source_has_v2_header = source.contains("schema_version");
+    if source_has_v2_header {
+        return v2::Config::parse(source);
+    }
+    let input = MigrateInput {
+        main_path: MAIN_PATH,
+        main_source: source,
+        modes: Vec::new(),
+        i18n: None,
+    };
+    let mut config = migrate_v1_set(
+        &input,
+        &MigrateOptions {
+            allow_v2_numeric_stacking: true,
+            ..MigrateOptions::default()
+        },
+    )?
+    .parse()?;
+    // The lifecycle fixtures predate explicit v2 world scaling and recipient HUD leases.
+    // Keep those channels unconfigured unless the fixture asks for them.
+    for mode in config.modes.iter_mut().chain(config.warmup.iter_mut().map(|warmup| &mut warmup.mode)) {
+        if !source.contains(r#""world_scale""#) {
+            mode.world.world_scale = Default::default();
+        }
+        if !source.contains(r#""radar""#) {
+            mode.defaults_base.visual.hud.hide_radar = None;
+            mode.base.visual.hud.hide_radar = None;
+        }
+    }
+    Ok(config)
+}
+
+fn test_layers(mode: &v2::Mode, rng: &mut impl rand::Rng) -> (super::player_overlay::LifeLayers, v2::ResolvedPlayerState) {
+    let mut layers = super::player_overlay::LifeLayers::sample(mode, false, rng);
+    let state = layers.resolve(&[], rng);
+    (layers, state)
+}
+
+fn test_combat_life(mode: &v2::Mode, now: f32, rng: &mut impl rand::Rng) -> v2::CombatLife {
+    v2::CombatLife::from_v2(&test_layers(mode, rng).1, now)
+}
+
+fn test_attributes(mode: &v2::Mode, rng: &mut impl rand::Rng) -> funrounds_core::LifeAttributes {
+    test_combat_life(mode, 0.0, rng).attributes()
+}
+
+fn test_mode_state(mode: &v2::Mode) -> v2::ResolvedPlayerState {
+    v2::OverlayStack::team_base(mode, false).resolve(&mut <rand::rngs::StdRng as rand::SeedableRng>::seed_from_u64(0))
+}
+
+fn test_upgrade_plan(mode: &v2::Mode) -> v2::WeaponsPlan {
+    test_mode_state(mode)
+        .rules
+        .iter()
+        .filter_map(|rule| match &rule.action_plan {
+            v2::RuleActionPlan::Steps(actions) => Some(actions.as_slice()),
+            _ => None,
+        })
+        .flatten()
+        .find_map(|action| match action {
+            v2::RuleAction::GrantLoadout {
+                mode: v2::rules::GrantLoadoutMode::UpgradeOne,
+                weapons,
+            } => weapons.clone(),
+            _ => None,
+        })
+        .expect("fixture has an on-kill weapon upgrade plan")
+}
+
+fn test_effect(
+    player: LivePlayer,
+    identity: funrounds_core::PlayerIdentity,
+    round: funrounds_core::RoundGeneration,
+    mode: &v2::Mode,
+    attributes: funrounds_core::LifeAttributes,
+) -> crate::fault::PlayerResult<crate::effects::Effect> {
+    let (layers, state) = test_layers(mode, &mut <rand::rngs::StdRng as rand::SeedableRng>::seed_from_u64(0));
+    crate::effects::Effect::capture(player, identity, round, mode, attributes, state, layers)
+}
 
 static FORMAL53_PLAYER_ID_CALLS: std::sync::Mutex<Vec<(i32, String)>> = std::sync::Mutex::new(Vec::new());
 static FORMAL53_RADAR_CALLS: std::sync::Mutex<Vec<(Vec<i32>, Vec<u64>)>> = std::sync::Mutex::new(Vec::new());
@@ -343,6 +431,8 @@ fn install_c4_assignment_imports() -> impl Drop {
             s2sdk::__s2sdk_IsValidEntHandle = c4_assignment_test_valid;
             s2sdk::__s2sdk_EntPointerToEntHandle = c4_assignment_test_to_handle;
             s2sdk::__s2sdk_EntHandleToEntPointer = c4_assignment_test_to_pointer;
+            s2sdk::__s2sdk_GetSchemaOffset = formal53_schema_offset;
+            s2sdk::__s2sdk_GetEntSchemaEnt2 = formal53_schema_handle;
             s2sdk::__s2sdk_GetClientWeapons = c4_assignment_test_weapons;
         }
     }
@@ -445,6 +535,14 @@ unsafe extern "C" fn formal53_schema_offset(_: &plugify::Str, _: &plugify::Str) 
     0
 }
 
+unsafe extern "C" fn formal53_schema_handle(entity: usize, class: &plugify::Str, field: &plugify::Str, _: i32) -> i32 {
+    if (201..=204).contains(&entity) && class.as_str() == "CBasePlayerPawn" && field.as_str() == "m_hController" {
+        entity as i32 - 100
+    } else {
+        -1
+    }
+}
+
 unsafe extern "C" fn formal53_get_schema(entity: usize, class: &plugify::Str, field: &plugify::Str, _: i32) -> i64 {
     match (class.as_str(), field.as_str()) {
         ("CBasePlayerPawn", "m_pItemServices") => 500,
@@ -507,6 +605,9 @@ unsafe extern "C" fn formal53_find_convar(name: &plugify::Str) -> u64 {
         "mp_death_drop_gun" => 74,
         "mp_death_drop_grenade" => 75,
         "mp_give_player_c4" => 76,
+        "mp_teammates_are_enemies" => 77,
+        "mp_teamname_1" => 78,
+        "mp_teamname_2" => 79,
         _ => 99,
     }
 }
@@ -517,6 +618,9 @@ fn formal53_convar_name(handle: u64) -> &'static str {
         74 => "mp_death_drop_gun",
         75 => "mp_death_drop_grenade",
         76 => "mp_give_player_c4",
+        77 => "mp_teammates_are_enemies",
+        78 => "mp_teamname_1",
+        79 => "mp_teamname_2",
         _ => "unknown",
     }
 }
@@ -527,7 +631,7 @@ unsafe extern "C" fn formal53_get_convar(handle: u64) -> plugify::Str {
         .unwrap()
         .iter()
         .find_map(|(current, value)| (*current == handle).then_some(value.clone()))
-        .unwrap_or_else(|| if handle == 73 { "0".into() } else { "1".into() });
+        .unwrap_or_else(|| if matches!(handle, 73 | 77) { "0".into() } else { "1".into() });
     plugify::Str::from_str(&value)
 }
 
@@ -600,6 +704,7 @@ fn install_formal53_imports() -> impl Drop {
             s2sdk::__s2sdk_EntPointerToEntHandle = formal53_to_handle;
             s2sdk::__s2sdk_GetSchemaOffset = formal53_schema_offset;
             s2sdk::__s2sdk_GetEntSchema2 = formal53_get_schema;
+            s2sdk::__s2sdk_GetEntSchemaEnt2 = formal53_schema_handle;
             s2sdk::__s2sdk_SetEntSchema2 = formal53_set_schema;
             s2sdk::__s2sdk_GetClientWeapons = formal53_weapons;
             s2sdk::__s2sdk_GetEntityOwner = formal53_owner;
@@ -648,7 +753,7 @@ fn stopped_status_puts_recovery_and_fault_before_a_large_excluded_list() {
 
 #[test]
 fn warmup_reactivation_requires_a_confirmed_active_supported_idle_phase() {
-    use funrounds_core::{Capabilities, Config, Phase};
+    use funrounds_core::{Capabilities, Phase};
 
     assert!(super::warmup_reactivation_needed(Some(true), true, Phase::Idle, false, true));
     for (state, active, phase, pending, available) in [
@@ -665,7 +770,7 @@ fn warmup_reactivation_requires_a_confirmed_active_supported_idle_phase() {
         );
     }
 
-    let config = Config::parse(
+    let config = parse_test_config(
         r#"{
     "chicken": {},
     "modes": [
@@ -706,13 +811,15 @@ fn warmup_reactivation_requires_a_confirmed_active_supported_idle_phase() {
         respawn: true,
         ..Capabilities::default()
     };
-    assert!(missing_chicken.supports_warmup(warmup));
-    assert!(!missing_chicken.supports_warmup_with_chicken_config(warmup, true));
+    let mut disabled_chicken_config = config.clone();
+    disabled_chicken_config.chicken = None;
+    assert!(v2::supports_warmup(missing_chicken, warmup, &disabled_chicken_config));
+    assert!(!v2::supports_warmup(missing_chicken, warmup, &config));
     assert!(!super::warmup_reactivation_needed(Some(true), true, Phase::Idle, false, false));
-    assert!(missing_chicken.supports_warmup_with_chicken_config(warmup, false));
+    assert!(v2::supports_warmup(missing_chicken, warmup, &disabled_chicken_config));
     let mut ordinary_off = warmup.clone();
-    ordinary_off.ordinary_chickens = false;
-    assert!(missing_chicken.supports_warmup_with_chicken_config(&ordinary_off, true));
+    ordinary_off.world.ordinary_chickens = false;
+    assert!(v2::supports_warmup(missing_chicken, &ordinary_off, &config));
 }
 
 #[test]
@@ -819,10 +926,11 @@ fn sync_warmup_does_not_retry_a_chicken_ineligible_mode_and_recovers_when_requir
 
 #[test]
 fn confirmed_warmup_reenters_after_controller_phase_clears_without_consuming_forced_mode() {
-    use funrounds_core::{Capabilities, Config, NextMode, Phase, RoundController};
+    use funrounds_core::v2::RoundController;
+    use funrounds_core::{Capabilities, NextMode, Phase};
     use rand::{SeedableRng, rngs::StdRng};
 
-    let config = Config::parse(
+    let config = parse_test_config(
         r#"{
     "modes": [
         {
@@ -968,12 +1076,12 @@ fn warmup_capabilities_reach_the_runtime_settings_and_combat_gates() {
         grenade_guidance: true,
         ..Capabilities::default()
     };
-    let config = funrounds_core::Config::parse(source).unwrap();
+    let config = parse_test_config(source).unwrap();
     let warmup = &config.warmup.as_ref().unwrap().mode;
     assert!(
-        capabilities.supports_warmup(warmup),
+        v2::supports_warmup(capabilities, warmup, &config),
         "fixture is missing warmup capabilities: {:?}",
-        capabilities.missing_for(warmup)
+        v2::missing_for_warmup(capabilities, warmup, &config)
     );
 
     let mut runtime = running_chicken_runtime_with_capabilities(
@@ -999,13 +1107,15 @@ fn warmup_capabilities_reach_the_runtime_settings_and_combat_gates() {
     unsafe { crate::s2sdk::__s2sdk_PrintToServer = None };
     assert!(runtime.warmup_activation_available());
     assert!(runtime.controller.start_warmup());
+    runtime.refresh_round_demands();
     assert_eq!(runtime.controller.phase(), Phase::Warmup);
     let mode = runtime.controller.current_mode().expect("warmup mode is active");
     assert_eq!(mode.id, "warmup");
-    assert_eq!(mode.respawn, None);
-    assert!(mode.damage.random.is_some());
-    assert!(mode.kill_loadout.is_some());
-    assert!(mode.weapons.per_spawn);
+    assert_eq!(test_mode_state(mode).mechanisms.respawn, None);
+    let state = test_mode_state(mode);
+    assert!(state.modifiers.random_damage.is_some());
+    assert!(state.rules.iter().any(|rule| rule.id.as_deref() == Some("kill_loadout")));
+    assert_eq!(state.loadout.weapons.draw, v2::WeaponDrawScope::PerSpawn);
     assert!(super::active_combat_phase(runtime.controller.phase()));
     assert!(runtime.wall_hang_active());
     assert!(runtime.grapple_mode_active());
@@ -1017,7 +1127,7 @@ fn warmup_capabilities_reach_the_runtime_settings_and_combat_gates() {
     let settings = crate::parameters::settings(mode);
     assert!(settings.iter().any(|(name, value)| *name == "sv_enablebunnyhopping" && value == "1"));
     assert!(settings.iter().any(|(name, value)| *name == "mp_randomspawn" && value == "1"));
-    assert_eq!(mode.select_equipment(&mut runtime.rng).len(), 3);
+    assert_eq!(v2::sample_weapons_plan(&state.loadout.weapons, &mut runtime.rng).len(), 3);
     runtime.controller.clear_active_round();
     assert!(!runtime.wall_hang_active());
     assert!(!runtime.grapple_mode_active());
@@ -1031,64 +1141,26 @@ fn classic_console_output_starts_on_a_separate_line() {
 
 #[test]
 fn dodgeball_decoy_tracking_does_not_require_replenishment() {
-    use funrounds_core::{Config, GrenadeKind};
+    use funrounds_core::GrenadeKind;
 
-    let modes = Config::parse(
-        r#"{
-    "modes": [
-        {
-            "id": "dodgeball-unconfigured-replenish",
-            "enabled": true,
-            "name": "Dodgeball",
-            "description": "Decoys are tracked without refill",
-            "abilities": {
-                "dodgeball": true
-            },
-            "loadout": {
-                "weapons": [
-                    "decoy"
-                ]
-            }
-        },
-        {
-            "id": "dodgeball-empty-replenish",
-            "enabled": true,
-            "name": "Dodgeball",
-            "description": "Decoys are tracked with an empty refill list",
-            "abilities": {
-                "dodgeball": true
-            },
-            "loadout": {
-                "weapons": [
-                    "decoy"
-                ],
-                "replenish": []
-            }
-        },
-        {
-            "id": "refill-only",
-            "enabled": true,
-            "name": "Decoy refill",
-            "description": "Refill remains independent from Dodgeball",
-            "loadout": {
-                "weapons": [
-                    "decoy"
-                ],
-                "replenish": [
-                    "decoy"
-                ]
-            }
-        }
-    ]
-}"#,
+    let modes = v2::Config::parse(
+        r#"{"schema_version":2,"modes":[
+            {"id":"unconfigured-replenish","enabled":true,"name":"Dodgeball","description":"No refill",
+             "base":{"loadout":{"weapons":{"give":["decoy"]}},"mechanisms":{"dodgeball":true}}},
+            {"id":"empty-replenish","enabled":true,"name":"Dodgeball","description":"Empty refill",
+             "base":{"loadout":{"weapons":{"give":["decoy"]},"replenish":[]},"mechanisms":{"dodgeball":true}}},
+            {"id":"refill-only","enabled":true,"name":"Decoy refill","description":"Independent refill",
+             "base":{"loadout":{"weapons":{"give":["decoy"]},"replenish":["decoy"]}}}
+        ]}"#,
     )
     .unwrap()
     .modes;
 
     for mode in &modes[..2] {
-        assert!(mode.replenish.is_empty());
+        let state = test_mode_state(mode);
+        assert!(state.loadout.replenish.is_empty());
         assert_eq!(
-            super::grenade_thrown_route(Some(mode), Some(GrenadeKind::Decoy)),
+            super::grenade_thrown_route(Some(&state), Some(GrenadeKind::Decoy)),
             super::GrenadeThrownRoute {
                 track_dodgeball_decoy: true,
                 replenish: false,
@@ -1097,7 +1169,7 @@ fn dodgeball_decoy_tracking_does_not_require_replenishment() {
     }
 
     assert_eq!(
-        super::grenade_thrown_route(Some(&modes[2]), Some(GrenadeKind::Decoy)),
+        super::grenade_thrown_route(Some(&test_mode_state(&modes[2])), Some(GrenadeKind::Decoy)),
         super::GrenadeThrownRoute {
             track_dodgeball_decoy: false,
             replenish: true,
@@ -1107,7 +1179,10 @@ fn dodgeball_decoy_tracking_does_not_require_replenishment() {
         super::grenade_thrown_route(None, Some(GrenadeKind::Decoy)),
         super::GrenadeThrownRoute::default()
     );
-    assert_eq!(super::grenade_thrown_route(Some(&modes[0]), None), super::GrenadeThrownRoute::default());
+    assert_eq!(
+        super::grenade_thrown_route(Some(&test_mode_state(&modes[0])), None),
+        super::GrenadeThrownRoute::default()
+    );
 }
 
 use super::{EngineAction, PendingAction, PendingTakeover, discard_map_effects};
@@ -1161,6 +1236,8 @@ fn ghost_breath_does_not_require_the_sounds_provider() {
         translucent: true,
         ghost_visibility: true,
         ghost_breath: true,
+        hide_player_identification: true,
+        team_names: true,
         grapple: true,
         ..Default::default()
     };
@@ -1235,10 +1312,11 @@ fn delayed_readiness_preserves_prestart_and_active_capability_loss_restores_owne
 
 #[test]
 fn round_selection_uses_readiness_after_cleanup_in_both_directions() {
-    use funrounds_core::{Capabilities, Config, Phase, RoundController};
+    use funrounds_core::v2::RoundController;
+    use funrounds_core::{Capabilities, Phase};
     use rand::{SeedableRng, rngs::StdRng};
 
-    let config = Config::parse(
+    let config = parse_test_config(
         r#"{
     "modes": [
         {
@@ -1285,10 +1363,11 @@ fn round_selection_uses_readiness_after_cleanup_in_both_directions() {
 
 #[test]
 fn new_map_round_boundaries_before_frame_discard_old_state_and_reach_running() {
-    use funrounds_core::{Capabilities, Config, Phase, RoundController};
+    use funrounds_core::v2::RoundController;
+    use funrounds_core::{Capabilities, Phase};
     use rand::{SeedableRng, rngs::StdRng};
 
-    let config = Config::parse(
+    let config = parse_test_config(
         r#"{
     "modes": [
         {
@@ -1362,8 +1441,6 @@ fn warmup_reconciliation_registers_late_pawns_after_connection_without_a_live_sp
 
 #[test]
 fn mode_listener_demand_uses_only_enabled_resolved_modes() {
-    use funrounds_core::Config;
-
     let empty = ModeListenerDemand::from_config(None);
     assert!(!empty.grenade_guidance && !empty.grapple);
 
@@ -1380,7 +1457,7 @@ fn mode_listener_demand_uses_only_enabled_resolved_modes() {
             ),
             ("warmup", format!(r#"{{"modes":[{plain}],"warmup":{{"enabled":{enabled},{abilities}}}}}"#)),
         ] {
-            let config = Config::parse(&source).unwrap();
+            let config = parse_test_config(&source).unwrap();
             let demand = ModeListenerDemand::from_config(Some(&config));
             assert_eq!((demand.grenade_guidance, demand.grapple), (enabled, enabled), "{kind}");
         }
@@ -1507,14 +1584,15 @@ fn idle_warmup_grapple_binds_the_observed_spawn_before_requesting_its_hook() {
     assert!(
         runtime.warmup_activation_available(),
         "missing warmup capabilities: {:?}",
-        runtime
-            .controller
-            .capabilities()
-            .missing_for(&runtime.controller.config().unwrap().warmup.as_ref().unwrap().mode)
+        runtime.controller.config().map(|config| v2::missing_for_warmup(
+            runtime.controller.capabilities(),
+            &config.warmup.as_ref().unwrap().mode,
+            config
+        ))
     );
     runtime.sync_warmup(Some(true), 22_281, None);
     assert_eq!(runtime.controller.phase(), Phase::Warmup);
-    assert!(runtime.controller.current_mode().unwrap().grapple.is_some());
+    assert!(test_mode_state(runtime.controller.current_mode().unwrap()).mechanisms.grapple.is_some());
 }
 
 #[test]
@@ -1777,7 +1855,7 @@ fn two_queued_upgrade_actions_draw_again_after_the_first_changes_the_tracked_tar
         let identity = attacker;
         let round = runtime.controller.generation();
         let mut attribute_rng = rand::rngs::StdRng::seed_from_u64(1);
-        let effect = crate::effects::Effect::capture(live, identity, round, &mode, mode.sample_attributes(&mut attribute_rng)).unwrap();
+        let effect = test_effect(live, identity, round, &mode, test_attributes(&mode, &mut attribute_rng)).unwrap();
         runtime.effects.insert(live.slot, effect);
 
         let task = PlayerTask { round, player: attacker };
@@ -1788,25 +1866,23 @@ fn two_queued_upgrade_actions_draw_again_after_the_first_changes_the_tracked_tar
             item_definition: 0,
         };
         let queue = [
-            EngineAction::Upgrade(task, live, Some(fallback.clone())),
-            EngineAction::Upgrade(task, live, Some(fallback.clone())),
+            EngineAction::Upgrade(task, live, Some(fallback.clone()), test_upgrade_plan(&mode)),
+            EngineAction::Upgrade(task, live, Some(fallback.clone()), test_upgrade_plan(&mode)),
         ];
         let mut completed = Vec::new();
         for action in queue {
             let PreparedEquipmentEffect {
                 map_epoch,
                 mut effect,
-                mode,
                 upgrade,
+                ..
             } = runtime
                 .take_equipment_effect(&action)
                 .unwrap()
                 .expect("queued kill action prepares an equipment transaction");
             let upgrade = upgrade.expect("kill action carries its selected target");
             completed.push((upgrade.target, upgrade.weapon.clone()));
-            let result = effect.replace_upgrade_weapon(upgrade.target, std::slice::from_ref(&upgrade.weapon), &mode, || {
-                runtime.action_valid(&action)
-            });
+            let result = effect.replace_upgrade_weapon(upgrade.target, std::slice::from_ref(&upgrade.weapon), || runtime.action_valid(&action));
             assert!(result.is_ok(), "Glock/{reward} replacement transaction failed: {:?}", result.err());
             let _ = runtime.finish_equipment_effect(map_epoch, &action, effect, Ok(result.map(|_| ())));
         }
@@ -1835,7 +1911,7 @@ fn two_queued_upgrade_actions_draw_again_after_the_first_changes_the_tracked_tar
 #[test]
 fn queued_upgrade_uses_still_owned_deagle_or_knife_after_tracked_gun_disappears() {
     use super::{EngineAction, KillWeaponTarget, prepare_kill_loadout_upgrade};
-    use funrounds_core::{Config, PlayerTracker};
+    use funrounds_core::PlayerTracker;
     use rand::SeedableRng;
 
     let mut players = PlayerTracker::default();
@@ -1846,11 +1922,11 @@ fn queued_upgrade_uses_still_owned_deagle_or_knife_after_tracked_gun_disappears(
         controller_handle: 0x7000_1000,
         pawn_handle: attacker.pawn_handle as i32,
     };
-    let round = funrounds_core::RoundController::new(None, funrounds_core::Capabilities::default())
+    let round = funrounds_core::v2::RoundController::new(None, funrounds_core::Capabilities::default())
         .unwrap()
         .generation();
     let task = funrounds_core::PlayerTask { round, player: attacker };
-    let mode = Config::parse(
+    let mode = parse_test_config(
         r#"{
     "weapon_groups": {"upgrades":["ak47","m4a1"]},
     "modes": [
@@ -1887,8 +1963,8 @@ fn queued_upgrade_uses_still_owned_deagle_or_knife_after_tracked_gun_disappears(
         classname: "weapon_deagle".into(),
         item_definition: 1,
     };
-    let deagle_action = EngineAction::Upgrade(task, live, Some(deagle.clone()));
-    let EngineAction::Upgrade(_, _, fallback) = deagle_action else {
+    let deagle_action = EngineAction::Upgrade(task, live, Some(deagle.clone()), test_upgrade_plan(&mode));
+    let EngineAction::Upgrade(_, _, fallback, _) = deagle_action else {
         panic!("upgrade action queued")
     };
     let inventory = [deagle.handle];
@@ -1899,7 +1975,7 @@ fn queued_upgrade_uses_still_owned_deagle_or_knife_after_tracked_gun_disappears(
         super::kill_weapon_target_readback_matches(target, attacker, true, attacker.pawn_handle as i32, &inventory, "weapon_deagle", 1)
     });
     let target = tracked.or(fallback).unwrap();
-    let upgrade = prepare_kill_loadout_upgrade(&mode, &mut rand::rngs::StdRng::seed_from_u64(4), &target).unwrap();
+    let upgrade = prepare_kill_loadout_upgrade(&test_upgrade_plan(&mode), &mut rand::rngs::StdRng::seed_from_u64(4), &target).unwrap();
     assert_eq!(upgrade.target, deagle.handle);
     assert_ne!(upgrade.weapon, deagle.classname);
 
@@ -1909,14 +1985,14 @@ fn queued_upgrade_uses_still_owned_deagle_or_knife_after_tracked_gun_disappears(
         classname: "weapon_knife_t".into(),
         item_definition: 0,
     };
-    let knife_action = EngineAction::Upgrade(task, live, Some(knife.clone()));
-    let EngineAction::Upgrade(_, _, fallback) = knife_action else {
+    let knife_action = EngineAction::Upgrade(task, live, Some(knife.clone()), test_upgrade_plan(&mode));
+    let EngineAction::Upgrade(_, _, fallback, _) = knife_action else {
         panic!("upgrade action queued")
     };
     let knife_owned =
         super::kill_weapon_target_readback_matches(&knife, attacker, true, attacker.pawn_handle as i32, &[knife.handle], "weapon_knife_t", 0);
     let target = fallback.filter(|_| knife_owned).unwrap();
-    let upgrade = prepare_kill_loadout_upgrade(&mode, &mut rand::rngs::StdRng::seed_from_u64(5), &target).unwrap();
+    let upgrade = prepare_kill_loadout_upgrade(&test_upgrade_plan(&mode), &mut rand::rngs::StdRng::seed_from_u64(5), &target).unwrap();
     assert_eq!(upgrade.target, knife.handle);
     assert!(matches!(upgrade.weapon.as_str(), "ak47" | "m4a1"));
 }
@@ -1955,7 +2031,7 @@ static TAKEOVER_OBSERVER: std::sync::atomic::AtomicBool = std::sync::atomic::Ato
 static TAKEOVER_LIFE_STATE: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
 static TAKEOVER_PLAYER_ALIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static TAKEOVER_CONTROLLER_HANDLE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(102);
-static TAKEOVER_PAWN_CONTROLLER: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(102);
+pub(super) static TAKEOVER_PAWN_CONTROLLER: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(102);
 static TAKEOVER_TICK: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(22280);
 static TAKEOVER_HELPER_VALID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static TAKEOVER_BUY_TIME: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(15.0f32.to_bits());
@@ -2288,6 +2364,7 @@ unsafe fn install_takeover_imports() {
         s2sdk::__s2sdk_IsClientInGame = Some(takeover_in_game);
         s2sdk::__s2sdk_IsClientAlive = Some(takeover_alive);
         s2sdk::__s2sdk_GetClientHealth = Some(takeover_health);
+        s2sdk::__s2sdk_GetClientTeam = Some(takeover_team);
         s2sdk::__s2sdk_SetClientHealth = Some(takeover_set_health);
         s2sdk::__s2sdk_GetClientArmor = Some(takeover_armor);
         s2sdk::__s2sdk_SetClientArmor = Some(takeover_set_armor);
@@ -2449,8 +2526,8 @@ fn temporary_chicken_routes_enable_the_same_movement_callback_as_chicken_mode() 
         ),
     ] {
         let source = format!(r#"{{"modes":[{{"id":"test","enabled":true,"name":"Test","description":"Test",{recipe}}}]}}"#);
-        let config = funrounds_core::Config::parse(&source).unwrap();
-        let missing = capabilities.missing_for(&config.modes[0]);
+        let config = parse_test_config(&source).unwrap();
+        let missing = v2::missing_for_mode(capabilities, &config.modes[0], &config);
         assert!(missing.is_empty(), "{recipe} mock is missing {missing:?}");
         let mut runtime = running_chicken_runtime_with_capabilities(&source, "test", capabilities);
         assert_eq!(runtime.chicken_motion_active(), expected, "{recipe}");
@@ -2459,12 +2536,20 @@ fn temporary_chicken_routes_enable_the_same_movement_callback_as_chicken_mode() 
     }
 }
 
+pub(crate) fn test_runtime_on_current_thread() -> Runtime {
+    running_chicken_runtime(
+        r#"{"schema_version":2,"modes":[{"id":"m","enabled":true,"name":"M","description":"M"}]}"#,
+        "m",
+    )
+}
+
 pub(super) fn running_chicken_runtime_with_capabilities(source: &str, mode: &str, capabilities: funrounds_core::Capabilities) -> Runtime {
-    use funrounds_core::{Config, NextMode, PlayerTracker, RoundController};
+    use funrounds_core::v2::RoundController;
+    use funrounds_core::{NextMode, PlayerTracker};
     use rand::{SeedableRng, rngs::StdRng};
     use std::{collections::HashMap, path::PathBuf, thread::current};
 
-    let mut controller = RoundController::new(Some(Config::parse(source).unwrap()), capabilities).unwrap();
+    let mut controller = RoundController::new(Some(parse_test_config(source).unwrap()), capabilities).unwrap();
     controller.force_next(NextMode::Id(mode.into())).unwrap();
     let mut rng = StdRng::seed_from_u64(1307);
     let round = controller.round_key(1);
@@ -2476,6 +2561,12 @@ pub(super) fn running_chicken_runtime_with_capabilities(source: &str, mode: &str
 
     Runtime {
         listener_demand: ModeListenerDemand::from_config(controller.config()),
+        round_demands: controller
+            .current_mode()
+            .zip(controller.config())
+            .map_or_else(Vec::new, |(mode, config)| {
+                v2::missing_capabilities_for_mode(v2::Capabilities::default(), mode, config, false)
+            }),
         controller,
         config_path: PathBuf::new(),
         i18n_path: PathBuf::new(),
@@ -2501,9 +2592,12 @@ pub(super) fn running_chicken_runtime_with_capabilities(source: &str, mode: &str
         retired_effects: Vec::new(),
         death_presentation: Default::default(),
         third_person_map_detach_pending: false,
-        equipment: Vec::new(),
+        birth_layers: Default::default(),
+        shared_weapon_draws: Default::default(),
+        player_weapon_draws: Default::default(),
         parameters: crate::parameters::Parameters::default(),
         mutators: None,
+        personal_grants: Default::default(),
         healthshot: healthshot::State::default(),
         ground_reverse: crate::ground_reverse::GroundReverse::default(),
         air_strafe: Default::default(),
@@ -2512,6 +2606,7 @@ pub(super) fn running_chicken_runtime_with_capabilities(source: &str, mode: &str
         player_bunnyhop: Default::default(),
         night_vision: crate::night_vision::NightVision::default(),
         ghost: crate::effects::GhostRuntime::default(),
+        silhouette_glow: crate::effects::SilhouetteGlowRuntime::default(),
         identification: crate::identification::Identification::default(),
         team_names: crate::parameters::Parameters::default(),
         last_name: None,
@@ -2523,11 +2618,13 @@ pub(super) fn running_chicken_runtime_with_capabilities(source: &str, mode: &str
         team_match: None,
         football: crate::runtime::football::State::default(),
         chrono: Default::default(),
+        devour: Default::default(),
+        assist: Default::default(),
         weapon_charge: Default::default(),
         fire_rate_cycle_offset: None,
         rewind: Default::default(),
         recipe_hurt: Default::default(),
-        recipes: Default::default(),
+        rules: Default::default(),
         knife_strikes: Default::default(),
         team_conversions: Default::default(),
         target_attack_callback_attempted: false,
@@ -2536,7 +2633,7 @@ pub(super) fn running_chicken_runtime_with_capabilities(source: &str, mode: &str
         leave_chicken: Default::default(),
         c4_access: crate::runtime::c4_access::State::default(),
         periodic_movement: None,
-        money_income: None,
+        money_income: Default::default(),
         respawning: respawn::State::default(),
         bombs: crate::bombs::Bombs::default(),
         carrier_chicken: Default::default(),
@@ -2855,6 +2952,7 @@ fn associated_grenade_guidance_runtime_with_fuse(fuse: &str) -> Runtime {
     let capabilities = Capabilities {
         grenade_guidance: true,
         random_grenade_fuse: true,
+        he_dud_conversion: true,
         proximity_he: true,
         bomb_tracking: true,
         health: true,
@@ -2864,12 +2962,12 @@ fn associated_grenade_guidance_runtime_with_fuse(fuse: &str) -> Runtime {
         speed: true,
         ..Capabilities::default()
     };
-    let parsed = funrounds_core::Config::parse(&config).unwrap();
+    let parsed = parse_test_config(&config).unwrap();
     assert_eq!(parsed.modes[0].id, "he-guidance-zero-delta");
     assert!(
-        capabilities.supports_mode(&parsed.modes[0]),
+        v2::supports_mode(capabilities, &parsed.modes[0], &parsed),
         "missing {:?}",
-        capabilities.missing_for(&parsed.modes[0])
+        v2::missing_for_mode(capabilities, &parsed.modes[0], &parsed)
     );
     let mut runtime = running_chicken_runtime_with_capabilities(&config, "he-guidance-zero-delta", capabilities);
     runtime.grenade_guidance_spawn_listener_ready = true;
@@ -3074,8 +3172,8 @@ fn late_relock_holds_the_already_owned_random_deadline_before_it_can_expire() {
     );
 
     runtime.borrow_mut().stop_grenade_guidance_for_cleanup();
-    let action = runtime.borrow_mut().take_grenade_guidance_fuse_restore_actions().pop().unwrap();
-    proximity::execute_guidance_fuse_restore(action, || runtime.borrow().grenade_guidance_fuse_restore_action_valid(action)).unwrap();
+    let mut action = runtime.borrow_mut().take_grenade_guidance_fuse_restore_actions().pop().unwrap();
+    proximity::execute_guidance_fuse_restore(&mut action, |action| runtime.borrow().grenade_guidance_fuse_restore_action_valid(action)).unwrap();
     assert_eq!(
         *GRENADE_GUIDANCE_RUNTIME_FUSE.lock().unwrap(),
         5.0,
@@ -3173,6 +3271,62 @@ fn guidance_uses_the_current_lease_before_a_short_fuse_extends_it() {
     assert_eq!(*GRENADE_GUIDANCE_RUNTIME_FUSE.lock().unwrap(), 8.25);
 }
 
+#[test]
+fn refused_first_random_fuse_extension_retries_without_adopting_a_foreign_write() {
+    use crate::s2sdk;
+    use std::cell::RefCell;
+    use std::sync::atomic::Ordering::Relaxed;
+
+    unsafe extern "C" fn refuse_extension(_: usize, _: &plugify::Str, _: &plugify::Str, _: f64, _: bool, _: i32) {}
+    unsafe extern "C" fn foreign_extension(_: usize, _: &plugify::Str, _: &plugify::Str, _: f64, _: bool, _: i32) {
+        *GRENADE_GUIDANCE_RUNTIME_FUSE.lock().unwrap() = 5.5;
+    }
+
+    let _callbacks = crate::CALLBACK_TEST.lock().unwrap();
+    let _imports = crate::NATIVE_IMPORT_TEST.lock().unwrap();
+    for (foreign_during_write, foreign_between_ticks) in [(false, false), (true, false), (false, true)] {
+        let _reset = ResetGrenadeGuidanceRuntimeImports;
+        let runtime = RefCell::new(associated_grenade_guidance_runtime_with_fuse(
+            r#""random_grenade_fuse":{"long_seconds":[4.0],"guidance_first":false},"#,
+        ));
+        let initial = runtime.borrow_mut().take_immediate_random_grenade_fuses().pop().unwrap();
+        let execute = |action| {
+            super::proximity::execute_random_grenade_fuse(
+                action,
+                |action| runtime.borrow().random_grenade_fuse_action_valid(action),
+                |handle| runtime.borrow_mut().complete_random_grenade_fuse(action, handle),
+            )
+            .unwrap();
+        };
+        unsafe {
+            s2sdk::__s2sdk_SetEntSchemaFloat2 = Some(if foreign_during_write { foreign_extension } else { refuse_extension });
+        }
+        execute(initial);
+        assert_eq!(
+            *GRENADE_GUIDANCE_RUNTIME_FUSE.lock().unwrap(),
+            if foreign_during_write { 5.5 } else { 5.0 }
+        );
+        if foreign_between_ticks {
+            *GRENADE_GUIDANCE_RUNTIME_FUSE.lock().unwrap() = 5.5;
+        }
+
+        runtime.borrow_mut().engine_actions.clear();
+        GRENADE_GUIDANCE_RUNTIME_TIME.store(4.25f32.to_bits(), Relaxed);
+        runtime.borrow_mut().update_proximity_with_spawned_entities(13, &[]);
+        let retry = runtime.borrow().engine_actions.iter().find_map(|action| match action {
+            super::EngineAction::RandomGrenadeFuse(action) => Some(*action),
+            _ => None,
+        });
+        if foreign_during_write || foreign_between_ticks {
+            assert!(retry.is_none(), "must not replace a foreign deadline");
+        } else {
+            unsafe { s2sdk::__s2sdk_SetEntSchemaFloat2 = Some(grenade_guidance_runtime_set_fuse) };
+            execute(retry.expect("unchanged native deadline must retry"));
+            assert_eq!(*GRENADE_GUIDANCE_RUNTIME_FUSE.lock().unwrap(), 8.0);
+        }
+    }
+}
+
 fn queued_grenade_guidance_action(runtime: &Runtime) -> super::proximity::GuidanceAction {
     runtime
         .engine_actions
@@ -3226,7 +3380,7 @@ fn same_tick_he_spawn_association_queues_a_valid_zero_delta_pause_action() {
     runtime.players.spawn(1, 2, 100).unwrap();
     GRENADE_GUIDANCE_RUNTIME_TIME.store(6.0f32.to_bits(), std::sync::atomic::Ordering::Relaxed);
     runtime.update_proximity_with_spawned_entities(15, &[]);
-    let restore = runtime
+    let mut restore = runtime
         .engine_actions
         .iter()
         .find_map(|action| match action {
@@ -3236,7 +3390,7 @@ fn same_tick_he_spawn_association_queues_a_valid_zero_delta_pause_action() {
         .expect("stale proximity source must retain fuse recovery after the thrower life changes");
     assert!(runtime.grenade_guidance_fuse_restore_action_valid(restore));
     let runtime = std::cell::RefCell::new(runtime);
-    proximity::execute_guidance_fuse_restore(restore, || runtime.borrow().grenade_guidance_fuse_restore_action_valid(restore)).unwrap();
+    proximity::execute_guidance_fuse_restore(&mut restore, |action| runtime.borrow().grenade_guidance_fuse_restore_action_valid(action)).unwrap();
     runtime.borrow_mut().complete_grenade_guidance_fuse_restore(restore);
     assert_eq!(*GRENADE_GUIDANCE_RUNTIME_FUSE.lock().unwrap(), 7.0);
 }
@@ -3251,6 +3405,7 @@ fn he_searches_through_cover_reacquires_and_spends_only_the_original_guidance_bu
     let _reset = ResetGrenadeGuidanceRuntimeImports;
     GRENADE_GUIDANCE_RUNTIME_X.store(-40, Relaxed);
     let runtime = RefCell::new(associated_grenade_guidance_runtime());
+    unsafe extern "C" fn refuse_restore(_: usize, _: &plugify::Str, _: &plugify::Str, _: f64, _: bool, _: i32) {}
     let fuse = || *GRENADE_GUIDANCE_RUNTIME_FUSE.lock().unwrap();
     let steering_queued = || {
         runtime
@@ -3276,10 +3431,17 @@ fn he_searches_through_cover_reacquires_and_spends_only_the_original_guidance_bu
         .unwrap();
     };
     let resume = || {
-        let action = runtime.borrow_mut().take_grenade_guidance_fuse_restore_actions().pop().unwrap();
+        let mut action = runtime.borrow_mut().take_grenade_guidance_fuse_restore_actions().pop().unwrap();
         assert!(runtime.borrow().grenade_guidance_fuse_restore_action_valid(action));
-        proximity::execute_guidance_fuse_restore(action, || runtime.borrow().grenade_guidance_fuse_restore_action_valid(action)).unwrap();
-        runtime.borrow_mut().complete_grenade_guidance_fuse_restore(action);
+        let result =
+            proximity::execute_guidance_fuse_restore(&mut action, |action| runtime.borrow().grenade_guidance_fuse_restore_action_valid(action));
+        match result {
+            Ok(()) => runtime.borrow_mut().complete_grenade_guidance_fuse_restore(action),
+            Err(error) => {
+                assert_eq!(error.scope, crate::fault::Scope::Operation("grenade_guidance.restore"));
+                runtime.borrow_mut().retry_grenade_guidance_fuse_restore(action);
+            }
+        }
     };
 
     assert!(!steering_queued());
@@ -3301,8 +3463,19 @@ fn he_searches_through_cover_reacquires_and_spends_only_the_original_guidance_bu
 
     update(15, 4.5, -10);
     assert!(!steering_queued());
+    unsafe {
+        crate::s2sdk::__s2sdk_SetEntSchemaFloat2 = Some(refuse_restore);
+    }
     resume();
-    assert_eq!(fuse(), 5.25, "resume the 0.75 seconds left at first acquisition");
+    assert_eq!(fuse(), 13.25, "refusal leaves the old hold installed");
+    unsafe {
+        crate::s2sdk::__s2sdk_SetEntSchemaFloat2 = Some(grenade_guidance_runtime_set_fuse);
+    }
+    GRENADE_GUIDANCE_RUNTIME_TIME.store(4.5625f32.to_bits(), Relaxed);
+    runtime.borrow_mut().update_proximity_with_spawned_entities(16, &[]);
+    assert!(!steering_queued());
+    resume();
+    assert_eq!(fuse(), 5.25, "retry must keep the deadline from the first attempt");
 
     update(16, 4.625, -2);
     assert!(!steering_queued());
@@ -3347,8 +3520,8 @@ fn stopping_guidance_at_or_after_fuse_confirmation_resumes_saved_time() {
         if !stop_at_confirmation {
             runtime.borrow_mut().stop_grenade_guidance_for_cleanup();
         }
-        let restore = runtime.borrow_mut().take_grenade_guidance_fuse_restore_actions().pop().unwrap();
-        proximity::execute_guidance_fuse_restore(restore, || runtime.borrow().grenade_guidance_fuse_restore_action_valid(restore)).unwrap();
+        let mut restore = runtime.borrow_mut().take_grenade_guidance_fuse_restore_actions().pop().unwrap();
+        proximity::execute_guidance_fuse_restore(&mut restore, |action| runtime.borrow().grenade_guidance_fuse_restore_action_valid(action)).unwrap();
         runtime.borrow_mut().complete_grenade_guidance_fuse_restore(restore);
         assert_eq!(*GRENADE_GUIDANCE_RUNTIME_FUSE.lock().unwrap(), 7.0);
         assert!(!runtime.borrow().has_guidance_fuse_recovery());
@@ -3478,7 +3651,7 @@ fn interaction_hooks_follow_effective_reload_without_holding_runtime_lock() {
         TAKEOVER_PLAYER_ALIVE.store(false, Ordering::Relaxed);
         TAKEOVER_HEALTH.store(0, Ordering::Relaxed);
         assert_eq!(runtime.take_interaction_hook_requests(), (false, false));
-        runtime.controller.queue_reload(&configured).unwrap();
+        runtime.controller.queue_config(parse_test_config(&configured).unwrap());
         assert_eq!(runtime.take_interaction_hook_requests(), (false, false), "reload is not immediate");
         assert!(runtime.controller.queue_reload("invalid").is_err());
         let round = runtime.controller.round_key(2);
@@ -3532,7 +3705,7 @@ fn interaction_hooks_follow_effective_reload_without_holding_runtime_lock() {
         assert!(!runtime.healthshot_active());
         runtime.controller.set_enabled(true);
         assert_eq!(runtime.healthshot_active(), registration_ok);
-        runtime.controller.queue_reload(PLAIN).unwrap();
+        runtime.controller.queue_config(parse_test_config(PLAIN).unwrap());
         let round = runtime.controller.round_key(3);
         runtime.controller.start_round(round, false, &mut runtime.rng);
         assert!(!runtime.healthshot_active());
@@ -3557,7 +3730,7 @@ fn interaction_hooks_follow_effective_reload_without_holding_runtime_lock() {
 }
 
 fn deferred_warmup_runtime() -> Runtime {
-    use funrounds_core::{Capabilities, CombatLife, Phase, PlayerTask};
+    use funrounds_core::{Capabilities, Phase, PlayerTask};
 
     let source = r#"{
     "warmup": {
@@ -3617,7 +3790,7 @@ fn deferred_warmup_runtime() -> Runtime {
             .controller
             .config()
             .and_then(|config| config.warmup.as_ref())
-            .map(|warmup| runtime.controller.capabilities().missing_for(&warmup.mode))
+            .map(|warmup| v2::missing_for_warmup(runtime.controller.capabilities(), &warmup.mode, runtime.controller.config().unwrap()))
     );
     assert_eq!(runtime.controller.phase(), Phase::Warmup);
     runtime.round = None;
@@ -3632,7 +3805,7 @@ fn deferred_warmup_runtime() -> Runtime {
     runtime.warmup_active = true;
     runtime.warmup_activation_pending = false;
     runtime.effects_ready = true;
-    runtime.equipment = vec!["mp5sd".into()];
+    runtime.refresh_round_demands();
     runtime.suicides.c4_assigned = false;
     DEFERRED_TEST_B_IS_CT.store(true, std::sync::atomic::Ordering::Relaxed);
 
@@ -3645,7 +3818,10 @@ fn deferred_warmup_runtime() -> Runtime {
             round: runtime.controller.generation(),
         };
         let mode = runtime.controller.current_mode().expect("warmup mode is active");
-        runtime.combat.lives.insert(slot, (task, CombatLife::new(mode, 2.0, &mut runtime.rng)));
+        let mut layers = super::player_overlay::LifeLayers::sample(mode, slot == 2, &mut runtime.rng);
+        let state = layers.resolve(&[], &mut runtime.rng);
+        runtime.combat.lives.insert(slot, (task, v2::CombatLife::from_v2(&state, 2.0)));
+        runtime.birth_layers.insert(slot, (task, layers, state));
         runtime.queue(player, 100, super::PendingAction::Loadout);
     }
     runtime
@@ -3656,13 +3832,11 @@ fn apply_test_loadout(runtime: &mut Runtime, action: super::EngineAction) -> (i3
         panic!("expected loadout action")
     };
     let slot = player.slot;
-    let super::PreparedEquipmentEffect {
-        map_epoch, mut effect, mode, ..
-    } = runtime
+    let super::PreparedEquipmentEffect { map_epoch, mut effect, .. } = runtime
         .take_equipment_effect(&action)
         .expect("loadout preparation is valid")
         .expect("current player loadout is prepared");
-    let result = effect.apply(&mode, equipment, || runtime.action_valid(&action));
+    let result = effect.apply(equipment, || runtime.action_valid(&action));
     assert!(result.is_ok(), "loadout transaction failed: {:?}", result.err());
     let pending = effect.has_pending_loadout();
     let _ = runtime.finish_equipment_effect(map_epoch, &action, effect, Ok(result));
@@ -3725,7 +3899,7 @@ fn spawn_transaction_grants_both_configured_grenades() {
     let mut runtime = deferred_warmup_runtime();
     let task = runtime.combat_task(crate::game::LivePlayer::resolve(2).unwrap()).unwrap();
     let player = crate::game::LivePlayer::resolve(2).unwrap();
-    let mode = funrounds_core::Config::parse(
+    let mode = parse_test_config(
         r#"{
             "warmup":{"loadout":{"weapons":{"give":["hegrenade","flashbang"]}}},
             "modes":[{"id":"base","enabled":true,"name":"Base","description":"Base"}]
@@ -3735,7 +3909,7 @@ fn spawn_transaction_grants_both_configured_grenades() {
     .warmup
     .unwrap()
     .mode;
-    let give = mode.select_equipment(&mut runtime.rng).into_iter().map(str::to_owned).collect();
+    let give = v2::sample_weapons_plan(&test_mode_state(&mode).loadout.weapons, &mut runtime.rng);
     let (_, pending) = apply_test_loadout(&mut runtime, super::EngineAction::Loadout(task, player, give));
     assert!(!pending);
     assert_eq!(crate::s2sdk::GetClientWeapons(2).iter().copied().collect::<Vec<_>>(), [304, 305]);
@@ -3747,7 +3921,9 @@ fn negative_damage_heals_only_the_current_victim_life_to_the_spawn_cap() {
     let _lock = crate::NATIVE_IMPORT_TEST.lock().unwrap();
     crate::test_support::init_plugify_strings();
     let _imports = install_deferred_equipment_imports();
-    let runtime = deferred_warmup_runtime();
+    let mut runtime = deferred_warmup_runtime();
+    capture_test_life(&mut runtime, 2);
+    capture_test_life(&mut runtime, 3);
     let victim = crate::game::LivePlayer::resolve(2).unwrap();
     let attacker = crate::game::LivePlayer::resolve(3).unwrap();
     let mut hit = crate::damage::Damage {
@@ -4027,7 +4203,7 @@ fn fault_cleanup_cancels_a_pending_round_lifetime_preservation_reason() {
 #[test]
 fn protected_dodgeball_damage_consumes_once_without_replaying_the_impact() {
     use crate::s2sdk;
-    use funrounds_core::{Capabilities, CombatLife, PlayerTask};
+    use funrounds_core::{Capabilities, PlayerTask};
     use rand::SeedableRng;
     use std::sync::atomic::Ordering;
 
@@ -4100,33 +4276,16 @@ fn protected_dodgeball_damage_consumes_once_without_replaying_the_impact() {
         fast_switch: true,
         ..Capabilities::default()
     };
-    let source = r#"{
-    "modes": [
-        {
-            "id": "protected-dodgeball",
-            "enabled": true,
-            "name": "Protected dodgeball",
-            "description": "A protected decoy hit is consumed once",
-            "abilities": {
-                "dodgeball": true
-            },
-            "loadout": {
-                "weapons": [
-                    "decoy"
-                ]
-            },
-            "combat": {
-                "spawn_protection": true
-            }
-        }
-    ]
-}"#;
-    let parsed = funrounds_core::Config::parse(source).unwrap();
+    let source = r#"{"schema_version":2,"modes":[{
+        "id":"protected-dodgeball","enabled":true,"name":"Dodgeball","description":"Protected decoy contact",
+        "base":{"loadout":{"weapons":{"give":["decoy"]}},"mechanisms":{"dodgeball":true}}
+    }]}"#;
+    let parsed = parse_test_config(source).unwrap();
     let mode = parsed.modes.first().unwrap();
     assert!(
-        capabilities.supports_mode_with_chicken_config(mode, parsed.chicken.is_some()),
+        v2::supports_mode(capabilities, mode, &parsed),
         "missing capabilities: {:?}",
-        capabilities.missing_for_with_chicken_config(mode, parsed.chicken.is_some())
+        v2::missing_for_mode(capabilities, mode, &parsed)
     );
     let mut runtime = running_chicken_runtime_with_capabilities(source, "protected-dodgeball", capabilities);
     let round = runtime.controller.generation();
@@ -4143,8 +4302,11 @@ fn protected_dodgeball_damage_consumes_once_without_replaying_the_impact() {
     };
     let mode = runtime.controller.current_mode().expect("dodgeball mode is running").clone();
     let mut rng = rand::rngs::StdRng::seed_from_u64(7);
-    let life = CombatLife::new(&mode, 0.0, &mut rng);
+    let mut life = test_combat_life(&mode, 0.0, &mut rng);
+    life.protect(0.0);
     assert!(life.protected(0.0));
+    capture_test_life(&mut runtime, 2);
+    capture_test_life(&mut runtime, 5);
     runtime.combat.lives.insert(5, (victim, life));
     runtime.projectiles.track_dodgeball_for_test(600, thrower);
     assert_eq!(s2sdk::GetClientPawn(5), 500);
@@ -4259,6 +4421,8 @@ fn ghost_keeps_identification_client_local_and_restores_only_owned_render_fields
         translucent: true,
         ghost_visibility: true,
         ghost_breath: true,
+        hide_player_identification: true,
+        team_names: true,
         drop_weapons: true,
         drop_grenades: true,
         ..Capabilities::default()
@@ -4267,8 +4431,8 @@ fn ghost_keeps_identification_client_local_and_restores_only_owned_render_fields
     let mut runtime = running_chicken_runtime_with_capabilities(source, "ghost-capability-acceptance", capabilities);
     let mode = runtime.controller.current_mode().expect("Ghost fixture mode selected").clone();
     assert_eq!(mode.id, "ghost-capability-acceptance");
-    assert_eq!(mode.hide_player_identification, None);
-    assert!(mode.ghost.is_some());
+    assert!(test_mode_state(&mode).visual.hud.hide_player_identification != Some(true));
+    assert!(v2::OverlayStack::team_base(&mode, true).resolve(&mut runtime.rng).visual.ghost.is_some());
     assert_eq!(
         unsafe { formal53_buttons(1, 0) },
         0,
@@ -4290,10 +4454,12 @@ fn ghost_keeps_identification_client_local_and_restores_only_owned_render_fields
         pawn_handle: 201,
     };
     runtime.controllers.insert(1, 101);
-    let attributes = mode.sample_attributes(&mut runtime.rng);
-    let effect = crate::effects::Effect::capture(player, identity, round, &mode, attributes).unwrap();
+    let attributes = test_attributes(&mode, &mut runtime.rng);
+    let mut layers = super::player_overlay::LifeLayers::sample(&mode, true, &mut runtime.rng);
+    let state = layers.resolve(&[], &mut runtime.rng);
+    let effect = crate::effects::Effect::capture(player, identity, round, &mode, attributes, state, layers).unwrap();
     runtime.effects.insert(1, effect);
-    runtime.parameters.apply(&mode).unwrap();
+    runtime.parameters.apply(&mode, Default::default()).unwrap();
 
     // The mode leaves the server ConVar untouched. Its T ghost masks only
     // the living CT client; same-team, dead, and observer clients receive no override.
@@ -4302,9 +4468,9 @@ fn ghost_keeps_identification_client_local_and_restores_only_owned_render_fields
     assert_eq!(
         FORMAL53_RENDER_READS.swap(0, Relaxed),
         2,
-        "capture and first write share one mode/color sample"
+        "capture and first write share one mode/color sample per renderable"
     );
-    assert_eq!(FORMAL53_RENDER_MODE.load(Relaxed), 4);
+    assert_eq!(FORMAL53_RENDER_MODE.load(Relaxed), 4, "{}", runtime.faults.reasons());
     assert_eq!(FORMAL53_RENDER_COLOR.load(Relaxed) as u32, 0x0012_3456);
     assert_eq!(*FORMAL53_RADAR_CALLS.lock().unwrap(), [(vec![201], vec![1 << 2])]);
     assert_eq!(
@@ -4319,13 +4485,17 @@ fn ghost_keeps_identification_client_local_and_restores_only_owned_render_fields
     assert_eq!(
         FORMAL53_RENDER_READS.swap(0, Relaxed),
         2,
-        "unchanged alpha does not trigger a second sample"
+        "unchanged alpha does not trigger a second sample per renderable"
     );
     let _movement = unsafe {
         mock_imports! { s2sdk::__s2sdk_GetClientAbsVelocity = takeover_entity_velocity; }
     };
     runtime.refresh_translucent();
-    assert_eq!(FORMAL53_RENDER_READS.swap(0, Relaxed), 2, "revealing a moving ghost uses the same sample");
+    assert_eq!(
+        FORMAL53_RENDER_READS.swap(0, Relaxed),
+        2,
+        "revealing a moving ghost samples each renderable once"
+    );
     assert_eq!(FORMAL53_RENDER_COLOR.load(Relaxed) as u32, 0x7f12_3456);
 
     // Another writer uses our earlier invisible alpha, not the latest 127; leave its entire color alone.
@@ -4343,7 +4513,7 @@ fn ghost_keeps_identification_client_local_and_restores_only_owned_render_fields
 
 #[test]
 fn per_spawn_equipment_is_rolled_independently_while_round_equipment_is_reused() {
-    use super::{EngineAction, PendingAction, Runtime, roll_round_equipment};
+    use super::{EngineAction, PendingAction, Runtime};
     use funrounds_core::{NextMode, PlayerTask};
     use rand::{SeedableRng, rngs::StdRng};
     use std::sync::atomic::Ordering;
@@ -4368,7 +4538,9 @@ fn per_spawn_equipment_is_rolled_independently_while_round_equipment_is_reused()
         assert!(runtime.controller.start_round(key, false, &mut runtime.rng));
         assert!(runtime.controller.freeze_end(key));
         runtime.round = Some(key);
-        runtime.equipment = roll_round_equipment(runtime.controller.current_mode().unwrap(), &mut runtime.rng);
+        runtime.shared_weapon_draws = Default::default();
+        runtime.player_weapon_draws.clear();
+        runtime.refresh_round_demands();
     }
 
     let _imports = crate::NATIVE_IMPORT_TEST.lock().unwrap();
@@ -4389,48 +4561,14 @@ fn per_spawn_equipment_is_rolled_independently_while_round_equipment_is_reused()
         }
     ]
 }"#;
-    let source = r#"{
-    "modes": [
-        {
-            "id": "random-start",
-            "enabled": true,
-            "name": "Random start",
-            "description": "Random primary and secondary at each spawn",
-            "loadout": {
-                "kill_loadout": {},
-                "weapons": {"pick":[{"from":[
-                    "ak47",
-                    "m4a1",
-                    "glock",
-                    "p250",
-                    "hegrenade"
-                ],"per_slot":true}],"per_spawn":true}
-            }
-        },
-        {
-            "id": "glock-default",
-            "enabled": true,
-            "name": "Glock default",
-            "description": "Existing kill-loadout default",
-            "loadout": {
-                "kill_loadout": {"weapons":["ak47","glock","hegrenade"]},
-                "weapons": ["glock"]
-            }
-        },
-        {
-            "id": "ordinary",
-            "enabled": true,
-            "name": "Ordinary",
-            "description": "Existing fixed loadout contract",
-            "loadout": {
-                "weapons": [
-                    "ak47",
-                    "awp"
-                ]
-            }
-        }
-    ]
-}"#;
+    let source = r#"{"schema_version":2,"modes":[
+      {"id":"random-start","enabled":true,"name":"Random start","description":"Independent draw per spawn",
+        "base":{"loadout":{"weapons":{"pick":[{"from":["ak47","m4a1","glock","p250","hegrenade"],"per_slot":true}],"draw":"per_spawn"}}}},
+      {"id":"glock-default","enabled":true,"name":"Glock default","description":"Fixed weapon",
+        "base":{"loadout":{"weapons":{"give":["glock"]}}}},
+      {"id":"ordinary","enabled":true,"name":"Ordinary","description":"Shared rifle draw",
+        "base":{"loadout":{"weapons":{"pick":[{"from":["ak47","awp"],"count":1}],"draw":"shared"}}}}
+    ]}"#;
     let mut runtime = running_chicken_runtime(base, "base");
     let mut capabilities = runtime.controller.capabilities();
     capabilities.equipment = true;
@@ -4438,32 +4576,22 @@ fn per_spawn_equipment_is_rolled_independently_while_round_equipment_is_reused()
     capabilities.give_weapons = true;
     capabilities.kill_loadout = true;
     assert!(runtime.controller.set_capabilities(capabilities));
-    runtime.controller.queue_reload(source).unwrap();
+    runtime.controller.queue_config(parse_test_config(source).unwrap());
 
     start_mode(&mut runtime, "random-start", 2);
     let mode = runtime.controller.current_mode().expect("random start mode selected");
-    assert!(mode.weapons.per_spawn);
+    let plan = test_mode_state(mode).loadout.weapons;
+    assert_eq!(plan.draw, v2::WeaponDrawScope::PerSpawn);
     let seed = (0..256)
         .find(|seed| {
             let mut rng = StdRng::seed_from_u64(*seed);
-            let first = mode.select_equipment(&mut rng).into_iter().map(str::to_owned).collect::<Vec<_>>();
-            let second = mode.select_equipment(&mut rng).into_iter().map(str::to_owned).collect::<Vec<_>>();
-            first != second
+            v2::sample_weapons_plan(&plan, &mut rng) != v2::sample_weapons_plan(&plan, &mut rng)
         })
         .expect("seeded runtime should sample different opening pairs");
     let mut expected_rng = StdRng::seed_from_u64(seed);
-    let expected_first = mode
-        .select_equipment(&mut expected_rng)
-        .into_iter()
-        .map(str::to_owned)
-        .collect::<Vec<_>>();
-    let expected_second = mode
-        .select_equipment(&mut expected_rng)
-        .into_iter()
-        .map(str::to_owned)
-        .collect::<Vec<_>>();
+    let expected_first = v2::sample_weapons_plan(&plan, &mut expected_rng);
+    let expected_second = v2::sample_weapons_plan(&plan, &mut expected_rng);
     runtime.rng = StdRng::seed_from_u64(seed);
-    assert!(runtime.equipment.is_empty());
 
     let first = pending_loadout(&mut runtime, 2);
     assert_eq!(first, expected_first);
@@ -4487,11 +4615,10 @@ fn per_spawn_equipment_is_rolled_independently_while_round_equipment_is_reused()
     assert_eq!(pending_loadout(&mut runtime, 4), ["glock"]);
 
     start_mode(&mut runtime, "ordinary", 4);
-    let round_equipment = runtime.equipment.clone();
+    runtime.players.spawn(2, 4, 200).expect("new life tracked");
+    let round_equipment = pending_loadout(&mut runtime, 5);
     assert_eq!(round_equipment.len(), 1);
     assert!(matches!(round_equipment[0].as_str(), "ak47" | "awp"));
-    runtime.players.spawn(2, 4, 200).expect("new life tracked");
-    assert_eq!(pending_loadout(&mut runtime, 5), round_equipment);
     runtime.players.spawn(2, 5, 200).expect("new life tracked");
     assert_eq!(pending_loadout(&mut runtime, 6), round_equipment);
     unsafe { clear_takeover_imports() };
@@ -4572,6 +4699,7 @@ fn pending_spawn_and_takeover_preserve_health_baseline_and_cancel_purchases() {
     assert_eq!(runtime.chickens.base_health(bound), Ok(237));
     assert!(runtime.chickens.base_health(pending_task).is_err());
 
+    capture_test_life(&mut runtime, 2);
     runtime.healthshot = healthshot::State::active_fixture();
     assert_eq!(runtime.request_healthshot(2), Ok(String::new()));
     let queued = runtime.engine_actions.len();
@@ -4579,11 +4707,15 @@ fn pending_spawn_and_takeover_preserve_health_baseline_and_cancel_purchases() {
     assert_eq!(runtime.engine_actions.len(), queued, "a same-tick duplicate is silent and queues nothing");
     runtime.players.connect(5);
     runtime.controllers.insert(5, 105);
-    runtime.players.spawn(5, 3, 200);
+    TAKEOVER_SECOND_PAWN.store(500, Ordering::Relaxed);
+    runtime.players.spawn(5, 3, 500);
+    capture_test_life(&mut runtime, 5);
     assert!(runtime.request_healthshot(5).is_ok());
+    TAKEOVER_SECOND_PAWN.store(0, Ordering::Relaxed);
     let expected = runtime.players.connection_identity(5).unwrap();
     TAKEOVER_PAWN_CONTROLLER.store(105, Ordering::Relaxed);
     runtime.pending_takeovers.push(PendingTakeover {
+        rollback_only: false,
         slot: 5,
         controller_handle: 105,
         expected,
@@ -4660,6 +4792,7 @@ fn interaction_callbacks_follow_the_pawn_controller_not_the_first_slot() {
         let identity = runtime.players.takeover(expected, 200).unwrap();
         let round = runtime.controller.generation();
         let task = PlayerTask { round, player: identity };
+        capture_test_life(&mut runtime, owner);
         runtime.chickens.observe_life(task, 100);
         runtime.healthshot = healthshot::State::active_fixture();
         runtime.track_chicken(round, 500);
@@ -4719,21 +4852,25 @@ fn public_chat_info_and_help_work_without_a_current_mode_but_not_when_disabled()
 
     for without_toml in [false, true] {
         if without_toml {
-            runtime.controller = funrounds_core::RoundController::new(None, runtime.controller.capabilities()).unwrap();
+            runtime.controller = funrounds_core::v2::RoundController::new(None, runtime.controller.capabilities()).unwrap();
         }
         assert!(runtime.controller.enabled());
         assert!(runtime.chat_commands_enabled());
-        for alias in ["!info", "!frinfo", "!help", "!frhelp"] {
-            let command = crate::commands::parse_chat(&["say".into(), alias.into()], false)
-                .expect("recognized public information alias")
-                .parsed
-                .expect("valid information arguments");
-            let reply = runtime.command(command, 2).unwrap();
-            assert!(reply.contains(if alias.ends_with("info") {
-                "当前模式：普通游戏"
-            } else {
-                "fr_info"
-            }));
+        let info_cmd = crate::commands::parse_chat(&["say".into(), "!info".into()], false)
+            .expect("recognized !info alias")
+            .parsed
+            .expect("valid !info arguments");
+        assert!(runtime.command(info_cmd, 2).unwrap().contains("当前模式：普通游戏"));
+        let menu_cmd = crate::commands::parse_chat(&["say".into(), "!fr".into()], false)
+            .expect("recognized !fr alias")
+            .parsed
+            .expect("valid !fr arguments");
+        assert_eq!(menu_cmd, crate::commands::Command::Menu);
+        for retired in ["!frinfo", "!help", "!frhelp"] {
+            assert!(
+                crate::commands::parse_chat(&["say".into(), retired.into()], false).is_none(),
+                "retired alias {retired} must not parse"
+            );
         }
     }
 
@@ -4817,7 +4954,8 @@ unsafe extern "C" fn eating_damage_reentry(
 
 #[test]
 fn bot_takeover_waits_for_a_real_player_pawn_then_moves_owned_state_and_cancels_old_slot_work() {
-    use funrounds_core::{Capabilities, CombatLife, Config, Phase, PlayerTask, RoundController};
+    use funrounds_core::v2::RoundController;
+    use funrounds_core::{Capabilities, Phase, PlayerTask};
     use rand::{SeedableRng, rngs::StdRng};
     use std::{collections::HashMap, path::PathBuf, sync::atomic::Ordering, thread::current};
 
@@ -4851,7 +4989,7 @@ fn bot_takeover_waits_for_a_real_player_pawn_then_moves_owned_state_and_cancels_
         headshots: true,
         ..Capabilities::default()
     };
-    let config = Config::parse(
+    let config = parse_test_config(
         r#"{
     "modes": [
         {
@@ -4909,10 +5047,25 @@ fn bot_takeover_waits_for_a_real_player_pawn_then_moves_owned_state_and_cancels_
         player: second_bot_identity,
     };
     let respawn_task = players.respawn_task(2, round).unwrap();
-    let mut combat_life = CombatLife::new(&mode, 0.0, &mut rng);
+    let (layers, state) = test_layers(&mode, &mut rng);
+    let mut combat_life = funrounds_core::CombatLife::from_v2(&state, 0.0);
+    combat_life.protect(0.0);
     let old_attributes = combat_life.attributes();
-    let effect = crate::effects::Effect::capture(bot, bot_identity, round, &mode, old_attributes).unwrap();
-    let duplicate = crate::effects::Effect::capture(
+    let mut effect = crate::effects::Effect::capture(bot, bot_identity, round, &mode, old_attributes, state, layers).unwrap();
+    let buff = v2::CapabilityPack {
+        modifier_layers: vec![v2::ModifiersLayer {
+            damage_taken_multiplier: Some(v2::NumericMod {
+                set: Some(v2::DrawValue::Fixed(0.5)),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    effect.layers.set(v2::OverlayPriority::TimedBuff, 9, Some(buff));
+    effect.state = effect.layers.resolve(&[], &mut rng);
+    assert_eq!(effect.state.modifiers.damage_taken_multiplier, 0.5);
+    let duplicate = test_effect(
         crate::game::LivePlayer {
             slot: 7,
             controller_handle: 107,
@@ -4924,12 +5077,18 @@ fn bot_takeover_waits_for_a_real_player_pawn_then_moves_owned_state_and_cancels_
         old_attributes,
     )
     .unwrap();
-    assert!(combat_life.absorb(9.0));
+    assert!(combat_life.absorb_v2(9.0) < 9.0);
     let old_shield = combat_life.shield();
     assert_eq!(old_shield, Some(94));
 
     let mut runtime = Runtime {
         listener_demand: ModeListenerDemand::from_config(controller.config()),
+        round_demands: controller
+            .current_mode()
+            .zip(controller.config())
+            .map_or_else(Vec::new, |(mode, config)| {
+                v2::missing_capabilities_for_mode(v2::Capabilities::default(), mode, config, false)
+            }),
         controller,
         config_path: PathBuf::new(),
         i18n_path: PathBuf::new(),
@@ -4944,6 +5103,7 @@ fn bot_takeover_waits_for_a_real_player_pawn_then_moves_owned_state_and_cancels_
         players,
         controllers: HashMap::from([(2, 102), (5, 105), (7, 107)]),
         pending_takeovers: vec![PendingTakeover {
+            rollback_only: false,
             slot: 2,
             controller_handle: 102,
             expected,
@@ -4961,9 +5121,12 @@ fn bot_takeover_waits_for_a_real_player_pawn_then_moves_owned_state_and_cancels_
         retired_effects: Vec::new(),
         death_presentation: Default::default(),
         third_person_map_detach_pending: false,
-        equipment: Vec::new(),
+        birth_layers: Default::default(),
+        shared_weapon_draws: Default::default(),
+        player_weapon_draws: Default::default(),
         parameters: crate::parameters::Parameters::default(),
         mutators: None,
+        personal_grants: Default::default(),
         healthshot: healthshot::State::default(),
         ground_reverse: crate::ground_reverse::GroundReverse::default(),
         air_strafe: Default::default(),
@@ -4972,6 +5135,7 @@ fn bot_takeover_waits_for_a_real_player_pawn_then_moves_owned_state_and_cancels_
         player_bunnyhop: Default::default(),
         night_vision: crate::night_vision::NightVision::default(),
         ghost: crate::effects::GhostRuntime::default(),
+        silhouette_glow: crate::effects::SilhouetteGlowRuntime::default(),
         identification: crate::identification::Identification::default(),
         team_names: crate::parameters::Parameters::default(),
         last_name: None,
@@ -4983,11 +5147,13 @@ fn bot_takeover_waits_for_a_real_player_pawn_then_moves_owned_state_and_cancels_
         team_match: None,
         football: crate::runtime::football::State::default(),
         chrono: Default::default(),
+        devour: Default::default(),
+        assist: Default::default(),
         weapon_charge: Default::default(),
         rewind: Default::default(),
         fire_rate_cycle_offset: None,
         recipe_hurt: Default::default(),
-        recipes: Default::default(),
+        rules: Default::default(),
         knife_strikes: Default::default(),
         team_conversions: Default::default(),
         target_attack_callback_attempted: false,
@@ -4996,7 +5162,7 @@ fn bot_takeover_waits_for_a_real_player_pawn_then_moves_owned_state_and_cancels_
         leave_chicken: Default::default(),
         c4_access: crate::runtime::c4_access::State::default(),
         periodic_movement: None,
-        money_income: None,
+        money_income: Default::default(),
         respawning: respawn::State {
             dead: vec![(respawn_task, respawn::DeathTarget::WaveController(102), 2, 5.0)],
             round: vec![(bot_task, bot, 2, 5.0)],
@@ -5045,6 +5211,15 @@ fn bot_takeover_waits_for_a_real_player_pawn_then_moves_owned_state_and_cancels_
         round_transition_waiting: false,
         public_properties: public_properties::State::default(),
     };
+    runtime.rules.record_buff(bot_task, 9, 1_000_000.0);
+    let _scale = unsafe {
+        mock_imports! {
+            s2sdk::__s2sdk_GetEntityModelScale = drop_test_scale;
+            s2sdk::__s2sdk_SetEntityModelScale = drop_test_set_scale;
+        }
+    };
+    DROP_SCALE.store(1.0f32.to_bits(), Ordering::Relaxed);
+    runtime.public_properties.set_grant_body_scale(bot_task, Some(1.6)).unwrap();
     let (refill_id, _) = runtime
         .equipment_lifecycle
         .queue(bot_task, bot, crate::effects::equipment::GrenadeKind::He);
@@ -5096,6 +5271,22 @@ fn bot_takeover_waits_for_a_real_player_pawn_then_moves_owned_state_and_cancels_
     assert!(status.contains("recovery=Ready cleanup_pending=false operation_warnings=1"));
     let adopted = runtime.players.identity(2).unwrap();
     let adopted_task = PlayerTask { round, player: adopted };
+    assert!(runtime.rules.is_clean(), "donor expiry must not remain after adoption");
+    assert_eq!(runtime.effects[&2].state.modifiers.damage_taken_multiplier, 1.0);
+    assert_eq!(runtime.birth_layers[&2].2.modifiers.damage_taken_multiplier, 1.0);
+    assert!(!runtime.birth_layers.contains_key(&5));
+    runtime.public_properties.release_body_scale(bot_identity);
+    assert_eq!(
+        f32::from_bits(DROP_SCALE.load(Ordering::Relaxed)),
+        1.6,
+        "donor cleanup must not remove the adopted pawn's scale"
+    );
+    runtime.public_properties.release_body_scale(adopted);
+    assert_eq!(
+        f32::from_bits(DROP_SCALE.load(Ordering::Relaxed)),
+        1.0,
+        "the recipient owns native scale restoration"
+    );
     let human = crate::game::LivePlayer {
         slot: 2,
         controller_handle: 102,
@@ -5177,6 +5368,22 @@ fn bot_takeover_waits_for_a_real_player_pawn_then_moves_owned_state_and_cancels_
 
     // A head hit is filtered before the target's shield. It is still a real
     // player hit, not a miss, whether that target currently has a shield or not.
+    unsafe extern "C" fn target_pawn(slot: i32) -> usize {
+        if slot == 7 { 500 } else { unsafe { takeover_current_pawn(slot) } }
+    }
+    unsafe extern "C" fn target_controller(entity: usize, class: &plugify::Str, field: &plugify::Str, index: i32) -> i32 {
+        if (entity, class.as_str(), field.as_str()) == (500, "CBasePlayerPawn", "m_hController") {
+            107
+        } else {
+            unsafe { takeover_get_schema_entity_handle(entity, class, field, index) }
+        }
+    }
+    let target_imports = unsafe {
+        mock_imports! {
+            s2sdk::__s2sdk_GetClientPawn = target_pawn;
+            s2sdk::__s2sdk_GetEntSchemaEnt2 = target_controller;
+        }
+    };
     let target_identity = runtime.players.spawn(7, 71, 500).unwrap();
     runtime.controllers.insert(7, 107);
     let target = crate::game::LivePlayer {
@@ -5194,9 +5401,10 @@ fn bot_takeover_waits_for_a_real_player_pawn_then_moves_owned_state_and_cancels_
         ..absorbed_bullet
     };
     for shield_present in [true, false] {
-        let mut target_life = funrounds_core::CombatLife::new(&mode, 0.0, &mut <rand::rngs::StdRng as rand::SeedableRng>::seed_from_u64(1));
+        let mut target_life = test_combat_life(&mode, 0.0, &mut <rand::rngs::StdRng as rand::SeedableRng>::seed_from_u64(1));
+        target_life.protect(crate::s2sdk::GetGameTime());
         if !shield_present {
-            assert!(target_life.absorb(1000.0));
+            assert!(target_life.absorb_v2(1000.0) < 1000.0);
             assert_eq!(target_life.shield(), Some(0));
         }
         let shield_before = target_life.shield();
@@ -5229,7 +5437,7 @@ fn bot_takeover_waits_for_a_real_player_pawn_then_moves_owned_state_and_cancels_
     // delayed settlement. None of these changes a real body hit into a miss.
     let mut body_hit = crate::damage::Damage { hit_group: 3, ..head_hit };
     assert!(runtime.combat_protected(&head_players));
-    assert_eq!(body_hit.headshot_policy(funrounds_core::Headshots::Only, true, true).0, 1);
+    assert_eq!(body_hit.headshot_policy(v2::HeadshotsMode::Only, true, true).0, 1);
     for (amount, internal, kind, damage_type, expected_hit) in [
         (17.0, false, 1, crate::damage::DMG_BULLET, true),
         (17.0, false, 1, 0x1000000, true),
@@ -5258,11 +5466,13 @@ fn bot_takeover_waits_for_a_real_player_pawn_then_moves_owned_state_and_cancels_
         );
     }
 
+    drop(target_imports);
     // Connection reuse and a prior-round event cannot rebind the pawn again.
     let stale_connection = runtime.players.connection_identity(2).unwrap();
     runtime.players.disconnect(2);
     assert!(runtime.players.connect(2));
     runtime.pending_takeovers.push(PendingTakeover {
+        rollback_only: false,
         slot: 2,
         controller_handle: 102,
         expected: stale_connection,
@@ -5277,6 +5487,7 @@ fn bot_takeover_waits_for_a_real_player_pawn_then_moves_owned_state_and_cancels_
     let stale_round = RoundController::new(None, Capabilities::default()).unwrap().generation();
     assert_ne!(stale_round, runtime.controller.generation());
     runtime.pending_takeovers.push(PendingTakeover {
+        rollback_only: false,
         slot: 2,
         controller_handle: 102,
         expected: current_connection,
@@ -5288,6 +5499,7 @@ fn bot_takeover_waits_for_a_real_player_pawn_then_moves_owned_state_and_cancels_
     assert!(runtime.players.identity(2).is_none());
 
     // Round-end cleanup restores the pawn's baseline health and leaves only its tagged Finish.
+    TAKEOVER_PAWN_CONTROLLER.store(105, Ordering::Relaxed);
     let finish_source_identity = runtime.players.spawn(5, 51, 200).unwrap();
     let finish_source = crate::game::LivePlayer {
         slot: 5,
@@ -5299,12 +5511,12 @@ fn bot_takeover_waits_for_a_real_player_pawn_then_moves_owned_state_and_cancels_
         round,
     };
     runtime.effects.clear();
-    let finish_effect = crate::effects::Effect::capture(
+    let finish_effect = test_effect(
         finish_source,
         finish_source_identity,
         round,
         &mode,
-        mode.sample_attributes(&mut <rand::rngs::StdRng as rand::SeedableRng>::seed_from_u64(1)),
+        test_attributes(&mode, &mut <rand::rngs::StdRng as rand::SeedableRng>::seed_from_u64(1)),
     )
     .unwrap();
     runtime.effects.insert(finish_source.slot, finish_effect);
@@ -5342,6 +5554,7 @@ fn bot_takeover_waits_for_a_real_player_pawn_then_moves_owned_state_and_cancels_
     TAKEOVER_PAWN.store(0, Ordering::Relaxed);
     let finish_takeover_round = runtime.controller.generation();
     runtime.pending_takeovers.push(PendingTakeover {
+        rollback_only: false,
         slot: 2,
         controller_handle: 102,
         expected: current_connection,
@@ -5349,6 +5562,7 @@ fn bot_takeover_waits_for_a_real_player_pawn_then_moves_owned_state_and_cancels_
         event_tick: 30,
     });
     TAKEOVER_PAWN.store(200, Ordering::Relaxed);
+    TAKEOVER_PAWN_CONTROLLER.store(102, Ordering::Relaxed);
     runtime.apply_pending_takeovers(31);
     let finish_after_takeover = match runtime.suicides.pending.as_slice() {
         [action @ crate::suicide::Action::Finish { after_round_end: true, .. }] => *action,
@@ -5415,6 +5629,7 @@ impl Drop for ComposedImports {
         TAKEOVER_SECOND_PAWN.store(0, std::sync::atomic::Ordering::Relaxed);
         unsafe {
             clear_takeover_imports();
+            crate::s2sdk::__s2sdk_GetEntityMoveType = None;
             crate::s2sdk::__s2sdk_GetClientAbsVelocity = None;
             crate::s2sdk::__s2sdk_GetClientFlags = None;
             crate::s2sdk::__s2sdk_GetClientAbsOrigin = None;
@@ -5446,8 +5661,12 @@ pub(super) fn composed_runtime(source: &str) -> (Runtime, ComposedImports) {
     TAKEOVER_SECOND_PAWN.store(0, Ordering::Relaxed);
     COMPOSED_SPEED.store(0.0f32.to_bits(), Ordering::Relaxed);
     COMPOSED_FLAGS.store(1, Ordering::Relaxed);
+    unsafe extern "C" fn walk(_: i32) -> crate::s2sdk::MoveType {
+        crate::s2sdk::MoveType::Walk
+    }
     unsafe {
         install_takeover_imports();
+        crate::s2sdk::__s2sdk_GetEntityMoveType = Some(walk);
         crate::s2sdk::__s2sdk_GetClientAbsVelocity = Some(composed_velocity);
         crate::s2sdk::__s2sdk_GetClientFlags = Some(composed_flags);
         crate::s2sdk::__s2sdk_GetClientAbsOrigin = Some(takeover_entity_origin);
@@ -5464,6 +5683,7 @@ pub(super) fn composed_runtime(source: &str) -> (Runtime, ComposedImports) {
         weapon_damage: true,
         energy_shield: true,
         delayed_damage: true,
+        health_speed: true,
         bomb_tracking: true,
         health: true,
         armor: true,
@@ -5487,7 +5707,44 @@ pub(super) fn composed_runtime(source: &str) -> (Runtime, ComposedImports) {
         money: true,
         periodic_speed: true,
         periodic_gravity: true,
+        grapple: true,
+        chrono: true,
+        potato_mine: true,
+        taser_charge: true,
+        grenade_launcher: true,
+        native_weapon_shot: true,
         damage_multiplier: true,
+        chicken_pose: true,
+        third_person: true,
+        target_attack_hold: true,
+        target_movement_hold: true,
+        headshots: true,
+        clear_weapons: true,
+        fall_damage_scale: true,
+        personal_hurt: true,
+        personal_hit_bullet: true,
+        personal_movement: true,
+        recipe_on_hurt: true,
+        recipe_on_lethal: true,
+        ordinary_chickens: true,
+        recipe_bullet_impact: true,
+        spatial_transfer: true,
+        leave_chicken: true,
+        temporal_rewind: true,
+        personal_revive_location: true,
+        model_scale: true,
+        health_decay: true,
+        ammo: true,
+        give_weapons: true,
+        kill_loadout: true,
+        equipment: true,
+        fov: true,
+        recipe_on_fire: true,
+        combat_protection: true,
+        hide_radar: true,
+        hide_player_identification: true,
+        personal_kill_heal: true,
+        personal_chain_damage: true,
         regeneration: true,
         chicken_aura: true,
         dont_stop: true,
@@ -5498,20 +5755,28 @@ pub(super) fn composed_runtime(source: &str) -> (Runtime, ComposedImports) {
         translucent: true,
         ghost_visibility: true,
         ghost_breath: true,
+        team_names: true,
         self_damage: true,
         native_self_damage: true,
         big_head: true,
         boss_evolution: true,
         boss_battle: true,
+        temporary_team_conversion: true,
+        allow_full_magazine_reload: true,
+        ground_knives: true,
+        give_knife: true,
+        team_flash: true,
         ..funrounds_core::Capabilities::default()
     };
     let mut runtime = running_chicken_runtime_with_capabilities(source, "composed", caps);
     let player = crate::game::LivePlayer::resolve(2).unwrap();
     let task = runtime.combat_task(player).unwrap();
+    runtime.prepare_birth(task);
     let mode = runtime.controller.current_mode().unwrap();
-    let life = funrounds_core::CombatLife::new(mode, 0.0, &mut runtime.rng);
-    let effect = crate::effects::Effect::capture(player, task.player, task.round, mode, life.attributes()).unwrap();
-    runtime.combat.lives.insert(2, (task, life));
+    let (_, layers, state) = runtime.birth_layers[&2].clone();
+    let attributes = runtime.combat.lives[&2].1.attributes();
+    let effect = crate::effects::Effect::capture(player, task.player, task.round, mode, attributes, state, layers).unwrap();
+    runtime.equipment_lifecycle.commit_birth(task);
     runtime.effects.insert(2, effect);
     (runtime, ComposedImports)
 }
@@ -5521,13 +5786,19 @@ pub(super) fn add_composed_second(runtime: &mut Runtime) {
     runtime.players.connect(5);
     runtime.players.spawn(5, 1, 500).unwrap();
     runtime.controllers.insert(5, 105);
-    let player = LivePlayer::resolve(5).unwrap();
+    capture_test_life(runtime, 5);
+}
+
+fn capture_test_life(runtime: &mut Runtime, slot: i32) {
+    let player = LivePlayer::resolve(slot).unwrap();
     let task = runtime.combat_task(player).unwrap();
+    runtime.prepare_birth(task);
     let mode = runtime.controller.current_mode().unwrap();
-    let life = funrounds_core::CombatLife::new(mode, 0.0, &mut runtime.rng);
-    let effect = crate::effects::Effect::capture(player, task.player, task.round, mode, life.attributes()).unwrap();
-    runtime.combat.lives.insert(5, (task, life));
-    runtime.effects.insert(5, effect);
+    let (_, layers, state) = runtime.birth_layers[&slot].clone();
+    let attributes = runtime.combat.lives[&slot].1.attributes();
+    let effect = crate::effects::Effect::capture(player, task.player, task.round, mode, attributes, state, layers).unwrap();
+    runtime.equipment_lifecycle.commit_birth(task);
+    runtime.effects.insert(slot, effect);
 }
 
 #[test]
@@ -5562,7 +5833,7 @@ fn composed_movement_uses_horizontal_speed_and_grounding_without_catchup_or_stal
     let (mut frozen, _frozen_imports) = composed_runtime(
         r#"{"modes":[{"id":"composed","enabled":true,"name":"C","description":"C","stats":{"health":100},"combat":{"spawn_protection":false},"abilities":{"dont_stop":{},"hot_floor":{}}}]}"#,
     );
-    let mut controller = funrounds_core::RoundController::new(frozen.controller.config().cloned(), frozen.controller.capabilities()).unwrap();
+    let mut controller = funrounds_core::v2::RoundController::new(frozen.controller.config().cloned(), frozen.controller.capabilities()).unwrap();
     controller.force_next(funrounds_core::NextMode::Id("composed".into())).unwrap();
     let round = controller.round_key(10);
     assert!(controller.start_round(round, false, &mut frozen.rng));
@@ -5711,10 +5982,7 @@ fn flash_takeover_preserves_both_pawns_for_cleanup() {
     let (mut runtime, _imports) = composed_runtime(
         r#"{"modes":[{"id":"composed","enabled":true,"name":"C","description":"C","stats":{"health":100},"combat":{"spawn_protection":false},"abilities":{"long_flash":{}}}]}"#,
     );
-    TAKEOVER_SECOND_PAWN.store(500, Ordering::Relaxed);
-    runtime.players.connect(5);
-    runtime.players.spawn(5, 1, 500).unwrap();
-    runtime.controllers.insert(5, 105);
+    add_composed_second(&mut runtime);
     for field in [
         &COMPOSED_FLASH_UNTIL,
         &COMPOSED_FLASH_DURATION,
@@ -5767,6 +6035,15 @@ fn composed_weapon_change_waits_for_the_next_tick_and_never_falls_back_from_swit
     let (mut runtime, _imports) = composed_runtime(
         r#"{"modes":[{"id":"composed","enabled":true,"name":"C","description":"C","stats":{"health":100},"combat":{"spawn_protection":false,"self_damage":{"kind":"miss_penalty"}},"abilities":{"weapon_on_fire":{"chance":1.0,"switch_weight":0,"drop_weight":1}}}]}"#,
     );
+    unsafe extern "C" fn eyes(_: i32) -> plugify::Vec3 {
+        plugify::Vec3::from([10.0, 20.0, 90.0])
+    }
+    let _fire_imports = unsafe {
+        mock_imports! {
+            s2sdk::__s2sdk_IsFakeClient = formal53_fake_client;
+            s2sdk::__s2sdk_GetClientEyePosition = eyes;
+        }
+    };
     COMPOSED_DROPPED.store(-1, Ordering::Relaxed);
     unsafe {
         crate::s2sdk::__s2sdk_DropWeapon = Some(composed_drop);
@@ -5786,8 +6063,23 @@ fn composed_weapon_change_waits_for_the_next_tick_and_never_falls_back_from_swit
     assert!(runtime.engine_actions.is_empty(), "knife swings cannot queue weapon-on-fire actions");
     TAKEOVER_HEALTH.store(90, Ordering::Relaxed);
     let player = crate::game::LivePlayer::resolve(2).unwrap();
-    runtime.queue_weapon_on_fire(player, "revolver");
-    runtime.queue_weapon_on_fire(player, "revolver");
+    let fired = super::fired_weapon(player, "weapon_revolver").expect("mock held firearm");
+    runtime.capture_fire_recipe(2, "weapon_revolver");
+    let fires = runtime.take_fire_recipes(tick + 1);
+    let [fire] = fires.as_slice() else {
+        panic!("expected one confirmed discharge")
+    };
+    let receipts = super::rules::RuleReceipts {
+        fire: Some(*fire),
+        ..Default::default()
+    };
+    assert!(runtime.queue_rule_event(player, None, v2::RuleEvent::Fire, receipts));
+    assert!(
+        !runtime.queue_rule_event(player, None, v2::RuleEvent::Fire, receipts),
+        "same-life rule cooldown"
+    );
+    assert!(matches!(runtime.engine_actions.pop(), Some(EngineAction::Rules(_))));
+    runtime.queue_rule_weapon_action(runtime.combat_task(player).unwrap(), fired.clone(), 0, 1);
     runtime.update_composed(0.0, tick);
     assert!(
         runtime.engine_actions.is_empty(),
@@ -5805,7 +6097,7 @@ fn composed_weapon_change_waits_for_the_next_tick_and_never_falls_back_from_swit
     assert_eq!(COMPOSED_DROPPED.load(Ordering::Relaxed), 123, "drops the original complete entity handle");
     let source = r#"{"modes":[{"id":"composed","enabled":true,"name":"C","description":"C","stats":{"health":100},"combat":{"spawn_protection":false},"abilities":{"weapon_on_fire":{"chance":1.0,"switch_weight":4294967295,"drop_weight":0}}}]}"#;
     let (mut switch_only, _second_imports) = composed_runtime(source);
-    switch_only.queue_weapon_on_fire(player, "revolver");
+    switch_only.queue_rule_weapon_action(switch_only.combat_task(player).unwrap(), fired.clone(), u32::MAX, 0);
     switch_only.update_composed(0.0, tick + 1);
     assert!(
         switch_only.engine_actions.is_empty(),
@@ -5815,7 +6107,7 @@ fn composed_weapon_change_waits_for_the_next_tick_and_never_falls_back_from_swit
     let (mut large_weights, _third_imports) = composed_runtime(
         r#"{"modes":[{"id":"composed","enabled":true,"name":"C","description":"C","stats":{"health":100},"combat":{"spawn_protection":false},"abilities":{"weapon_on_fire":{"chance":1.0,"switch_weight":4294967295,"drop_weight":4294967295}}}]}"#,
     );
-    large_weights.queue_weapon_on_fire(player, "revolver");
+    large_weights.queue_rule_weapon_action(large_weights.combat_task(player).unwrap(), fired, u32::MAX, u32::MAX);
 }
 static COMPOSED_HEAD_SUPPORTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 unsafe extern "C" fn composed_head_supported() -> bool {
@@ -5872,7 +6164,7 @@ fn inherited_always_on_big_head_keeps_its_snapshot_through_freeze_end_and_respaw
     COMPOSED_HEAD_SUPPORTED.store(true, Ordering::Relaxed);
     COMPOSED_KILLS.store(1, Ordering::Relaxed);
     COMPOSED_HEAD_WRITES.store(0, Ordering::Relaxed);
-    let mut controller = funrounds_core::RoundController::new(runtime.controller.config().cloned(), runtime.controller.capabilities()).unwrap();
+    let mut controller = funrounds_core::v2::RoundController::new(runtime.controller.config().cloned(), runtime.controller.capabilities()).unwrap();
     controller.force_next(funrounds_core::NextMode::Id("composed".into())).unwrap();
     let round = controller.round_key(10);
     assert!(controller.start_round(round, false, &mut runtime.rng));
@@ -5893,6 +6185,7 @@ fn inherited_always_on_big_head_keeps_its_snapshot_through_freeze_end_and_respaw
     runtime.clear_composed_life(old);
     runtime.players.death(2);
     runtime.players.spawn(2, 12, 200).unwrap();
+    capture_test_life(&mut runtime, 2);
     runtime.update_composed(0.2, 12);
     assert_eq!(
         f32::from_bits(COMPOSED_HEAD_SCALE.load(Ordering::Relaxed)),
@@ -5951,6 +6244,8 @@ fn big_head_roll_waits_for_round_start_and_reuses_the_result_until_the_next_roun
     runtime.prestarted_round = None;
     let no_draw = |_| panic!("this update must not draw");
     assert!(runtime.controller.start_warmup());
+    capture_test_life(&mut runtime, 2);
+    capture_test_life(&mut runtime, 5);
     runtime.update_big_heads(no_draw);
     assert_eq!(COMPOSED_HEAD_WRITES.load(Ordering::Relaxed), 2, "warmup remains always on");
 
@@ -5978,6 +6273,8 @@ fn big_head_roll_waits_for_round_start_and_reuses_the_result_until_the_next_roun
         }
         // Model the confirmed start, then send the duplicate through the fallback event path.
         runtime.round = Some(key);
+        capture_test_life(&mut runtime, 2);
+        capture_test_life(&mut runtime, 5);
         let mut draws = 0;
         runtime.update_big_heads(|chance| {
             assert_eq!(chance, 0.25);
@@ -6019,7 +6316,8 @@ fn solo_big_head_follows_one_connection_without_reassigning_its_pawn() {
     runtime.players.connect(5);
     runtime.players.spawn(5, 1, 500).unwrap();
     runtime.controllers.insert(5, 105);
-    runtime.effects.clear();
+    capture_test_life(&mut runtime, 2);
+    capture_test_life(&mut runtime, 5);
     let round = runtime.round.take().unwrap();
     let no_draw = |_| panic!("a pending or already decided round must not draw again");
     runtime.update_big_heads(no_draw);
@@ -6045,6 +6343,7 @@ fn solo_big_head_follows_one_connection_without_reassigning_its_pawn() {
     assert_eq!(scale.load(Ordering::Relaxed), 0, "death releases the previous life");
     let respawned = runtime.players.spawn(slot, 2, pawn).unwrap();
     assert!(selected.same_connection(respawned) && selected != respawned);
+    capture_test_life(&mut runtime, slot);
     runtime.update_big_heads(no_draw);
     assert_eq!(scale.load(Ordering::Relaxed), 2.5_f32.to_bits());
     assert_eq!(COMPOSED_HEAD_WRITES.load(Ordering::Relaxed), 2);
@@ -6121,6 +6420,7 @@ fn shooting_impacts_keep_the_captured_source_and_per_life_cooldown() {
         assert!(runtime.engine_actions.is_empty());
         runtime.players.death(2);
         runtime.players.spawn(2, 101, 200).unwrap();
+        capture_test_life(&mut runtime, 2);
         assert!(!runtime.action_valid(&action), "same handle after respawn cannot inherit a queued blast");
         runtime.capture_shot(player.slot, "revolver");
         runtime.bullet_impact(0);
@@ -6128,14 +6428,22 @@ fn shooting_impacts_keep_the_captured_source_and_per_life_cooldown() {
     }
 }
 
+unsafe extern "C" fn third_player_pawn(slot: i32) -> usize {
+    if slot == 7 { 700 } else { unsafe { takeover_current_pawn(slot) } }
+}
+
+unsafe extern "C" fn third_player_reverse_controller(entity: usize, class: &plugify::Str, field: &plugify::Str, index: i32) -> i32 {
+    if (entity, class.as_str(), field.as_str()) == (700, "CBasePlayerPawn", "m_hController") {
+        107
+    } else {
+        unsafe { takeover_get_schema_entity_handle(entity, class, field, index) }
+    }
+}
+
 #[test]
 fn shooting_heal_aggregates_each_shot_before_rounding_and_cancels_changed_lives() {
     use crate::s2sdk;
     use std::sync::atomic::Ordering;
-
-    unsafe extern "C" fn pawn(slot: i32) -> usize {
-        if slot == 7 { 700 } else { unsafe { takeover_current_pawn(slot) } }
-    }
     unsafe extern "C" fn valid(handle: i32) -> bool {
         handle == 700 || unsafe { takeover_valid(handle) }
     }
@@ -6164,7 +6472,8 @@ fn shooting_heal_aggregates_each_shot_before_rounding_and_cancels_changed_lives(
     }
     let _recipients = unsafe {
         mock_imports! {
-            s2sdk::__s2sdk_GetClientPawn = pawn;
+            s2sdk::__s2sdk_GetClientPawn = third_player_pawn;
+            s2sdk::__s2sdk_GetEntSchemaEnt2 = third_player_reverse_controller;
             s2sdk::__s2sdk_IsValidEntHandle = valid;
             s2sdk::__s2sdk_GetClientHealth = health;
             s2sdk::__s2sdk_SetClientHealth = heal;
@@ -6180,10 +6489,10 @@ fn shooting_heal_aggregates_each_shot_before_rounding_and_cancels_changed_lives(
     let identity = runtime.players.spawn(7, 200, 700).unwrap();
     runtime.controllers.insert(7, 107);
     let mode = runtime.controller.current_mode().unwrap();
-    let life = funrounds_core::CombatLife::new(mode, 0.0, &mut runtime.rng);
+    let life = test_combat_life(mode, 0.0, &mut runtime.rng);
     runtime.effects.insert(
         7,
-        crate::effects::Effect::capture(recipient, identity, runtime.controller.generation(), mode, life.attributes()).unwrap(),
+        test_effect(recipient, identity, runtime.controller.generation(), mode, life.attributes()).unwrap(),
     );
     let attacker = crate::game::LivePlayer::resolve(2).unwrap();
     let players = crate::game::DamagePlayers {
@@ -6400,7 +6709,7 @@ unsafe extern "C" fn proximity_clear(
     *hit = true;
     if PROXIMITY_FLASH.load(std::sync::atomic::Ordering::Relaxed) {
         let flash_target_ray =
-            matches!(ignore, 200 | 500) && (start.x, start.y, start.z) == (0.0, 0.0, 64.0) && (end.x, end.y, end.z) == (10.0, 20.0, 30.0);
+            matches!(ignore, 200 | 500 | 700) && (start.x, start.y, start.z) == (0.0, 0.0, 64.0) && (end.x, end.y, end.z) == (10.0, 20.0, 30.0);
         *hit = flash_target_ray;
         *entity = if flash_target_ray {
             PROXIMITY_HANDLE.load(std::sync::atomic::Ordering::Relaxed)
@@ -6561,6 +6870,16 @@ fn proximity_respects_ffa_and_keeps_dead_but_not_respawned_throw_sources() {
 #[test]
 fn proximity_delay_restarts_when_facing_or_target_life_changes() {
     use std::sync::atomic::Ordering;
+    unsafe extern "C" fn valid(handle: i32) -> bool {
+        handle == 700 || unsafe { proximity_valid(handle) }
+    }
+    unsafe extern "C" fn handle(entity: usize, class: &plugify::Str, field: &plugify::Str, index: i32) -> i32 {
+        if entity == 700 {
+            unsafe { third_player_reverse_controller(entity, class, field, index) }
+        } else {
+            unsafe { proximity_thrower(entity, class, field, index) }
+        }
+    }
     let _lock = crate::NATIVE_IMPORT_TEST.lock().unwrap();
     let (mut runtime, _imports) = composed_runtime(
         r#"{"modes":[{"id":"composed","enabled":true,"name":"C","description":"C","stats":{"health":100},"combat":{"spawn_protection":false},"abilities":{"proximity_fuse":{"radius":200.0,"delay_seconds":0.1,"grenades":["flashbang"]}}}]}"#,
@@ -6569,9 +6888,10 @@ fn proximity_delay_restarts_when_facing_or_target_life_changes() {
     unsafe {
         crate::s2sdk::__s2sdk_GetFirstActiveEntity = Some(proximity_first);
         crate::s2sdk::__s2sdk_GetNextActiveEntity = Some(proximity_next);
-        crate::s2sdk::__s2sdk_IsValidEntHandle = Some(proximity_valid);
+        crate::s2sdk::__s2sdk_IsValidEntHandle = Some(valid);
         crate::s2sdk::__s2sdk_GetEntityClassname = Some(proximity_class);
-        crate::s2sdk::__s2sdk_GetEntSchemaEnt2 = Some(proximity_thrower);
+        crate::s2sdk::__s2sdk_GetEntSchemaEnt2 = Some(handle);
+        crate::s2sdk::__s2sdk_GetClientPawn = Some(third_player_pawn);
         crate::s2sdk::__s2sdk_GetClientAbsOrigin = Some(takeover_entity_origin);
         crate::s2sdk::__s2sdk_GetEntityAbsOrigin = Some(takeover_entity_origin);
         crate::s2sdk::__s2sdk_GetClientEyePosition = Some(proximity_eye);
@@ -6598,7 +6918,7 @@ fn proximity_delay_restarts_when_facing_or_target_life_changes() {
     runtime.players.spawn(5, 599, 500).unwrap();
     runtime.controllers.insert(5, 105);
     runtime.players.connect(7);
-    runtime.players.spawn(7, 599, 200).unwrap();
+    runtime.players.spawn(7, 599, 700).unwrap();
     runtime.controllers.insert(7, 107);
     runtime.update_proximity(600); // Initialize this round before grenade discovery.
     PROXIMITY_VISIBLE.store(true, Ordering::Relaxed);
@@ -6623,7 +6943,7 @@ fn proximity_delay_restarts_when_facing_or_target_life_changes() {
     // Slot 7's respawn has the same pawn handle but a different PlayerTask;
     // the replacement life must wait again rather than inherit the timer.
     runtime.players.death(7);
-    runtime.players.spawn(7, 605, 200).unwrap();
+    runtime.players.spawn(7, 605, 700).unwrap();
     PROXIMITY_TIME.store(10.2f32.to_bits(), Ordering::Relaxed);
     runtime.update_proximity(604);
     assert!(runtime.engine_actions.is_empty(), "replacement life starts a fresh delay");
@@ -6908,7 +7228,7 @@ fn wall_hang_native_capability_is_retried_before_warmup_activation() {
     assert!(
         runtime.warmup_activation_available(),
         "{:?}",
-        runtime.controller.capabilities().missing_for(warmup)
+        v2::missing_for_warmup(runtime.controller.capabilities(), warmup, runtime.controller.config().unwrap())
     );
     assert_eq!(runtime.controller.phase(), Phase::Warmup);
     assert!(runtime.wall_hang_active());
@@ -7059,8 +7379,8 @@ fn wave_dispatches_staggered_deaths_with_the_current_pawn_at_one_deadline() {
     runtime.players.connect(5);
     runtime.players.spawn(5, 1, 500).unwrap();
     runtime.controllers.insert(5, 105);
-    let settings = runtime.controller.current_mode().unwrap().respawn.unwrap();
-    runtime.respawning.start_wave(Some(settings));
+    let settings = test_mode_state(runtime.controller.current_mode().unwrap()).mechanisms.respawn.unwrap();
+    runtime.respawning.start_wave();
     for (when, slot) in [(101.0f32, 2), (104.0, 5)] {
         TAKEOVER_GAME_TIME.store(when.to_bits(), Ordering::Relaxed);
         assert!(runtime.players.death(slot));
@@ -7165,8 +7485,8 @@ fn boss_fight_ending_before_the_wave_cancels_respawns_through_ffa() {
         }
     ]
 }"#;
-    let mode = funrounds_core::Config::parse(source).unwrap().modes.remove(0);
-    assert_eq!(caps.missing_for(&mode), Vec::<&str>::new());
+    let mode = parse_test_config(source).unwrap().modes.remove(0);
+    assert!(v2::missing_for_mode(caps, &mode, &parse_test_config(source).unwrap()).is_empty());
     let mut runtime = running_chicken_runtime_with_capabilities(source, "battle", caps);
     let old_time = TAKEOVER_GAME_TIME.swap(100.0f32.to_bits(), Ordering::Relaxed);
     let old_pawn = TAKEOVER_PAWN.swap(200, Ordering::Relaxed);
@@ -7196,11 +7516,17 @@ fn boss_fight_ending_before_the_wave_cancels_respawns_through_ffa() {
     let b = runtime.players.spawn(5, 1, 500).unwrap();
     runtime.controllers.insert(5, 105);
     let mode = runtime.controller.current_mode().unwrap();
-    let settings = mode.respawn.unwrap();
-    let roles = BossBattleRound::select(mode.boss_battle.unwrap(), &[a.pawn_handle, b.pawn_handle], &mut runtime.rng).unwrap();
+    let settings = mode.world.boss_battle.as_ref().unwrap().ct_respawn.unwrap();
+    let roles = BossBattleRound::select_roles(
+        mode.world.boss_battle.as_ref().unwrap().count,
+        mode.world.boss_battle.as_ref().unwrap().post_boss_outcome,
+        &[a.pawn_handle, b.pawn_handle],
+        &mut runtime.rng,
+    )
+    .unwrap();
     let (boss, defender) = if roles.is_boss(a.pawn_handle) { (a, b) } else { (b, a) };
     runtime.seed_boss_fight_fixture(roles);
-    runtime.respawning.start_wave(Some(settings));
+    runtime.respawning.start_wave();
     TAKEOVER_GAME_TIME.store(101.0f32.to_bits(), Ordering::Relaxed);
     assert!(runtime.players.death(defender.slot));
     runtime.queue_respawn(defender.slot, settings);
@@ -7251,7 +7577,7 @@ fn native_he_impulse_and_damage_scale_are_independent() {
         player: identity,
         round: runtime.controller.generation(),
     };
-    let target_life = funrounds_core::CombatLife::new(runtime.controller.current_mode().unwrap(), 0.0, &mut runtime.rng);
+    let target_life = test_combat_life(runtime.controller.current_mode().unwrap(), 0.0, &mut runtime.rng);
     let shield = target_life.shield();
     assert!(shield.is_some_and(|shield| shield > 0));
     runtime.combat.lives.insert(5, (target, target_life));
@@ -7344,8 +7670,8 @@ unsafe extern "C" fn teamkill_test_damage(
     victim: i32,
     inflictor: i32,
     attacker: i32,
-    _: &plugify::Vec3,
-    _: &plugify::Vec3,
+    force: &plugify::Vec3,
+    position: &plugify::Vec3,
     amount: f32,
     kind: i32,
     weapon: i32,
@@ -7353,6 +7679,8 @@ unsafe extern "C" fn teamkill_test_damage(
 ) -> i32 {
     use std::sync::atomic::Ordering;
     assert_eq!((victim, inflictor, attacker), (200, 200, 200));
+    assert_eq!(*force, plugify::Vec3::default());
+    assert_eq!(*position, plugify::Vec3::default());
     assert_eq!(weapon, -1);
     assert!(skip);
     assert!(amount > 10_000.0);
@@ -7381,11 +7709,9 @@ unsafe extern "C" fn teamkill_test_damage(
     1
 }
 #[test]
-fn teamkill_visual_failure_does_not_prevent_or_replay_native_punishment() {
+fn teamkill_without_entity_origin_admits_and_applies_punishment_once() {
+    use crate::s2sdk;
     use std::sync::atomic::Ordering;
-    unsafe extern "C" fn denied_particle(_: &plugify::Str) -> i32 {
-        -1
-    }
     let _callbacks = crate::CALLBACK_TEST.lock().unwrap();
     let _lock = crate::NATIVE_IMPORT_TEST.lock().unwrap();
     let (mut runtime, _imports) = composed_runtime(
@@ -7405,15 +7731,43 @@ fn teamkill_visual_failure_does_not_prevent_or_replay_native_punishment() {
         crate::imomoe_native_base::__imomoe_native_base_TakeEntityDamageWithWeapon = Some(teamkill_test_damage);
         crate::imomoe_native_base::__imomoe_native_base_GetCurrentDamageFrameToken = Some(teamkill_test_frame);
     }
-    let _particle = unsafe {
+    let _team = unsafe {
         mock_imports! {
-            s2sdk::__s2sdk_CreateEntityByName = denied_particle;
             s2sdk::__s2sdk_GetClientTeam = takeover_team;
             s2sdk::__s2sdk_FindConVar = shooting_convar;
             s2sdk::__s2sdk_GetConVarValue = shooting_convar_value;
         }
     };
+    let origin_import = unsafe { std::ptr::replace(&raw mut s2sdk::__s2sdk_GetEntityAbsOrigin, None) };
+    let manifest = crate::RESOURCE_MANIFEST_CALLBACK_REGISTERED.swap(true, Ordering::AcqRel);
     SHOOTING_FFA.store(false, Ordering::Relaxed);
+    let events = super::EventCapabilities {
+        combat_events: true,
+        damage: true,
+        grenade_thrown: false,
+        smoke_events: false,
+        spawn_listener_available: false,
+        weapon_fire: false,
+        item_equip: false,
+        weapon_reload: false,
+        bullet_impact: false,
+        player_hurt: false,
+        player_blind: false,
+        chicken_damage: false,
+        chicken_follow_block_support: false,
+        temporary_team_events: false,
+        bot_takeover: Default::default(),
+        round_prestart: false,
+        bombs: Default::default(),
+        grapple_bomb_use: false,
+        bomb_plant_tracking: Default::default(),
+        moving_blast: Default::default(),
+        healthshot: false,
+    };
+    let mut caps = funrounds_core::Capabilities::default();
+    let mut reasons = Vec::new();
+    super::teamkill::probe(&events, &mut caps, &mut reasons);
+    assert!(caps.teamkill_punishment, "{reasons:?}");
     add_composed_second(&mut runtime);
     TAKEOVER_HEALTH.store(10_000, Ordering::Relaxed);
     runtime.count_teamkill(5, 2);
@@ -7431,6 +7785,8 @@ fn teamkill_visual_failure_does_not_prevent_or_replay_native_punishment() {
     let runtime = crate::RUNTIME.lock().unwrap().take().unwrap();
     crate::ACTIVE.store(active, Ordering::Release);
     crate::PANIC_PENDING.store(panic, Ordering::Release);
+    crate::RESOURCE_MANIFEST_CALLBACK_REGISTERED.store(manifest, Ordering::Release);
+    unsafe { s2sdk::__s2sdk_GetEntityAbsOrigin = origin_import };
     assert_eq!(
         TAKEOVER_HEALTH.load(Ordering::Relaxed),
         10_000,
@@ -7439,187 +7795,92 @@ fn teamkill_visual_failure_does_not_prevent_or_replay_native_punishment() {
     assert!(runtime.controller.capabilities().teamkill_punishment);
     assert_eq!(runtime.controller.generation(), round);
     assert_eq!(runtime.controller.phase(), funrounds_core::Phase::Running);
-    assert_eq!(runtime.faults.operation_warning_count(), 1);
+    assert_eq!(runtime.faults.operation_warning_count(), 0);
 }
 
 #[test]
-fn solo_mutators_wait_for_confirmation_follow_the_life_and_clear_on_disable() {
-    use funrounds_core::{Mutator, NextMode};
+fn v2_world_draw_exposes_player_preset_layers_and_occupied_keys() {
     use std::sync::atomic::Ordering::Relaxed;
     let _lock = crate::NATIVE_IMPORT_TEST.lock().unwrap();
-    let (mut runtime, _imports) =
-        composed_runtime(r#"{"modes":[{"id":"composed","enabled":true,"name":"Solo","description":"C","mutators":{"solo":{"count":2}}}]}"#);
-    unsafe {
-        crate::s2sdk::__s2sdk_GetClientTeam = Some(takeover_team);
-        crate::imomoe_native_base::__imomoe_native_base_HasBigHeadScaleSupport = Some(composed_head_supported);
-        crate::imomoe_native_base::__imomoe_native_base_SetBigHeadScaleTarget = Some(composed_head_set);
-        crate::imomoe_native_base::__imomoe_native_base_ClearBigHeadScaleTarget = Some(composed_head_clear);
-    }
-    let _fake_clients = unsafe {
-        mock_imports! { s2sdk::__s2sdk_IsFakeClient = takeover_in_game; }
-    };
-    let mut preferences = crate::preferences::Preferences::test_empty();
-    preferences.set(2, None, Some(crate::preferences::Knock::Off)).unwrap().unwrap();
-    runtime.preferences = Some(preferences);
-    COMPOSED_HEAD_SUPPORTED.store(true, Relaxed);
-    COMPOSED_HEAD_SCALE.store(0, Relaxed);
-    runtime.effects.clear();
+    let (mut runtime, _imports) = composed_runtime(
+        r#"{
+            "schema_version": 2,
+            "presets": {
+                "quick": { "mutator_key": "speed", "modifiers": { "speed": { "mul": 0.8 } } }
+            },
+            "modes": [{
+                "id": "composed", "enabled": true, "name": "V2", "description": "World draw",
+                "world": { "mutators": { "chance": 1.0, "entries": ["quick"] } }
+            }]
+        }"#,
+    );
     runtime.prestarted_round = None;
-    let mut caps = runtime.controller.capabilities();
-    caps.self_push = true;
-    runtime.controller.set_capabilities(caps);
-    runtime.controller.force_next(NextMode::Id("composed".into())).unwrap();
     let key = runtime.controller.round_key(101);
-    assert!(runtime.prepare_round(key, false));
-
-    if let Some(state) = runtime.prepare_mutators().unwrap() {
-        runtime.publish_mutators(state);
-    }
-    assert_eq!(runtime.mutator_status(), "mutators.all=inactive mutators.solo=inactive");
+    assert!(runtime.controller.start_round(key, false, &mut runtime.rng));
     runtime.round = Some(key);
-    if let Some(state) = runtime.prepare_mutators().unwrap() {
-        runtime.publish_mutators(state);
-    }
-    assert!(runtime.mutator_status().contains("mutators.solo=[big_head@slot2,self_push@slot2]"));
-
-    let no_roll = |_| panic!("an overlay head already has a round selection");
-    runtime.update_big_heads(no_roll);
-    assert_eq!(f32::from_bits(COMPOSED_HEAD_SCALE.load(Relaxed)), 1.5);
-    let live = LivePlayer::resolve(2).unwrap();
-    let identity = runtime.players.identity(2).unwrap();
-    assert!(runtime.mutator_self_push(live, Some(identity)));
-
-    runtime.clear_composed_life(identity);
-    assert!(runtime.players.death(2));
+    let state = runtime.prepare_v2_world_mutators().unwrap().expect("v2 draw in preparing phase");
+    assert!(state.player_layers().iter().any(|pack| !pack.modifier_layers.is_empty()));
+    assert!(state.occupied_world_keys().contains(&v2::MutatorKey::Speed));
+    assert!(state.indeterminate_world_keys().is_empty());
     assert_eq!(COMPOSED_HEAD_SCALE.load(Relaxed), 0);
-    let respawned = runtime.players.spawn(2, 102, 200).unwrap();
-    runtime.update_big_heads(no_roll);
-    assert_eq!(f32::from_bits(COMPOSED_HEAD_SCALE.load(Relaxed)), 1.5);
-    assert!(runtime.mutator_self_push(live, Some(respawned)));
-
-    runtime.forget_player(2);
-    assert_eq!(COMPOSED_HEAD_SCALE.load(Relaxed), 0);
-    assert!(runtime.players.connect(2));
-    runtime.controllers.insert(2, 102);
-    let replacement = runtime.players.spawn(2, 103, 200).unwrap();
-    if let Some(state) = runtime.prepare_mutators().unwrap() {
-        runtime.publish_mutators(state);
-    } // Still the same confirmed round.
-    runtime.update_big_heads(no_roll);
-    assert_eq!(COMPOSED_HEAD_SCALE.load(Relaxed), 0);
-    assert!(!runtime.mutator_self_push(live, Some(replacement)));
-
-    let mode = runtime.controller.current_mode().unwrap();
-    assert_eq!(Mutator::SelfPush.availability(mode, caps), Ok(()));
-    runtime.command(crate::commands::Command::Enable(false), -1).unwrap();
-    assert_eq!(runtime.mutator_status(), "mutators.all=inactive mutators.solo=inactive");
 }
 
-fn drawn_head_overlay_round() -> (Runtime, ComposedImports) {
-    use std::sync::atomic::Ordering::Relaxed;
+fn v2_big_head_runtime() -> (Runtime, ComposedImports) {
     let (mut runtime, imports) = composed_runtime(
         r#"{
-        "mutator_pools":{"heads":["big_head"]},
-        "modes":[{"id":"composed","enabled":true,"name":"Test","description":"C",
-            "mutators":{"all":{"pool":"heads"},"solo":{"count":2}}}]
-    }"#,
+            "schema_version": 2,
+            "presets": {
+                "big": { "modifiers": { "head_scale": { "set": 1.5 } } }
+            },
+            "modes": [{
+                "id": "composed", "enabled": true, "name": "V2", "description": "Big head",
+                "base": { "include": ["big"] }
+            }]
+        }"#,
     );
-    let _fake_clients = unsafe {
-        mock_imports! { s2sdk::__s2sdk_IsFakeClient = takeover_in_game; }
-    };
     unsafe {
-        crate::s2sdk::__s2sdk_GetClientTeam = Some(takeover_team);
         crate::s2sdk::__s2sdk_GetClientKills = Some(composed_kills);
         crate::s2sdk::__s2sdk_GetClientDeaths = Some(composed_deaths);
         crate::imomoe_native_base::__imomoe_native_base_HasBigHeadScaleSupport = Some(composed_head_supported);
         crate::imomoe_native_base::__imomoe_native_base_SetBigHeadScaleTarget = Some(composed_head_set);
         crate::imomoe_native_base::__imomoe_native_base_ClearBigHeadScaleTarget = Some(composed_head_clear);
     }
-    COMPOSED_HEAD_SUPPORTED.store(true, Relaxed);
-    COMPOSED_HEAD_SCALE.store(0, Relaxed);
-    COMPOSED_SECOND_HEAD_SCALE.store(0, Relaxed);
-    runtime.preferences = Some(crate::preferences::Preferences::test_empty());
-    let mut caps = runtime.controller.capabilities();
-    caps.self_push = true;
-    runtime.faults = crate::fault::Faults::new(caps);
-    runtime.publish_capabilities();
-    runtime.effects.clear();
+    COMPOSED_HEAD_SUPPORTED.store(true, std::sync::atomic::Ordering::Relaxed);
+    COMPOSED_HEAD_SCALE.store(0, std::sync::atomic::Ordering::Relaxed);
+    COMPOSED_SECOND_HEAD_SCALE.store(0, std::sync::atomic::Ordering::Relaxed);
+    COMPOSED_HEAD_WRITES.store(0, std::sync::atomic::Ordering::Relaxed);
+    add_composed_second(&mut runtime);
+    runtime.prestarted_round = None;
     let key = runtime.controller.round_key(101);
-    assert!(runtime.prepare_round(key, false));
+    assert!(runtime.controller.start_round(key, false, &mut runtime.rng));
     runtime.round = Some(key);
-    if let Some(state) = runtime.prepare_mutators().unwrap() {
-        runtime.publish_mutators(state);
-    }
-    assert!(runtime.controller.freeze_end(key));
-    let draw = runtime.mutator_status();
-    assert!(
-        draw.contains("mutators.all=[big_head]") && draw.contains("mutators.solo=[self_push@slot2]"),
-        "{draw}"
-    );
+    capture_test_life(&mut runtime, 2);
+    capture_test_life(&mut runtime, 5);
     (runtime, imports)
 }
 
 #[test]
-fn drawn_big_head_isolates_a_rejected_pawn_then_a_lost_provider() {
+fn v2_base_big_head_rejection_does_not_block_peer() {
     use std::sync::atomic::Ordering::Relaxed;
     unsafe extern "C" fn reject_first(pawn: i32, scale: f32) -> bool {
         pawn != 200 && unsafe { composed_head_set(pawn, scale) }
     }
     let _lock = crate::NATIVE_IMPORT_TEST.lock().unwrap();
-    let (mut runtime, _imports) = drawn_head_overlay_round();
-    let draw = runtime.mutator_status();
+    let (mut runtime, _imports) = v2_big_head_runtime();
     unsafe { crate::imomoe_native_base::__imomoe_native_base_SetBigHeadScaleTarget = Some(reject_first) };
-    let generation = runtime.controller.generation();
-    let player = LivePlayer::resolve(2).unwrap();
-    let identity = runtime.players.identity(2).unwrap();
-    TAKEOVER_SECOND_PAWN.store(500, Relaxed);
-    runtime.players.connect(5);
-    runtime.players.spawn(5, 1, 500).unwrap();
-    runtime.controllers.insert(5, 105);
-
-    let no_draw = |_| panic!("an apply failure must not reroll");
-    runtime.update_big_heads(no_draw);
-    assert_eq!(runtime.controller.generation(), generation);
-    assert_eq!(runtime.controller.phase(), funrounds_core::Phase::Running);
-    assert_eq!(runtime.controller.current_mode().unwrap().id, "composed");
-    assert_eq!(COMPOSED_HEAD_SCALE.load(Relaxed), 0);
-    assert_ne!(COMPOSED_SECOND_HEAD_SCALE.load(Relaxed), 0, "later pawn still receives the draw");
+    runtime.update_big_heads(|_| panic!("explicit v2 base scale must not roll"));
+    assert_eq!(COMPOSED_HEAD_SCALE.load(Relaxed), 0, "rejected pawn stays unscaled");
+    assert_eq!(
+        COMPOSED_SECOND_HEAD_SCALE.load(Relaxed),
+        1.5_f32.to_bits(),
+        "peer still receives the v2 base scale"
+    );
+    assert_eq!(runtime.faults.recovery, crate::fault::Recovery::Ready);
     assert!(runtime.controller.capabilities().big_head);
-    assert!(runtime.mutator_self_push(player, Some(identity)));
-    assert_eq!(runtime.faults.recovery, crate::fault::Recovery::Ready);
-    runtime.clear_composed_life(identity);
-    runtime.players.death(2);
-    let identity = runtime.players.spawn(2, 102, 200).unwrap();
-    let writes = COMPOSED_HEAD_WRITES.load(Relaxed);
-    runtime.update_big_heads(no_draw);
-    assert_ne!(COMPOSED_SECOND_HEAD_SCALE.load(Relaxed), 0, "existing target keeps its native lease");
-    assert_eq!(COMPOSED_HEAD_WRITES.load(Relaxed), writes);
-    unsafe { crate::imomoe_native_base::__imomoe_native_base_SetBigHeadScaleTarget = Some(composed_head_set) };
-    runtime.update_big_heads(no_draw);
-    assert_eq!(COMPOSED_HEAD_SCALE.load(Relaxed), 0, "do not retry the rejected life every frame");
-    runtime.clear_composed_life(identity);
-    runtime.players.death(2);
-    let respawned = runtime.players.spawn(2, 103, 200).unwrap();
-    runtime.update_big_heads(no_draw);
-    assert_ne!(COMPOSED_HEAD_SCALE.load(Relaxed), 0);
-
-    COMPOSED_HEAD_SUPPORTED.store(false, Relaxed);
-    runtime.update_big_heads(no_draw);
-    assert_eq!(COMPOSED_HEAD_SCALE.load(Relaxed), 0);
-    assert_eq!(COMPOSED_SECOND_HEAD_SCALE.load(Relaxed), 0);
-    assert!(!runtime.controller.capabilities().big_head);
-    assert_eq!(runtime.faults.recovery, crate::fault::Recovery::Ready);
-    assert_eq!(runtime.controller.generation(), generation);
-    assert_eq!(runtime.controller.phase(), funrounds_core::Phase::Running);
-    assert_eq!(runtime.mutator_status(), draw);
-    assert!(runtime.mutator_self_push(player, Some(respawned)));
-    COMPOSED_HEAD_SUPPORTED.store(true, Relaxed);
-    runtime.update_big_heads(no_draw);
-    assert_eq!(COMPOSED_HEAD_SCALE.load(Relaxed), 0, "a quarantined overlay stays inactive");
 }
 
 #[test]
-fn rejected_overlay_write_with_unreleased_native_state_gates_recovery() {
+fn v2_base_big_head_unrestorable_write_gates_recovery() {
     use std::sync::atomic::Ordering::Relaxed;
     unsafe extern "C" fn partial_write(pawn: i32, scale: f32) -> bool {
         unsafe { composed_head_set(pawn, scale) };
@@ -7630,12 +7891,12 @@ fn rejected_overlay_write_with_unreleased_native_state_gates_recovery() {
         false
     }
     let _lock = crate::NATIVE_IMPORT_TEST.lock().unwrap();
-    let (mut runtime, _imports) = drawn_head_overlay_round();
+    let (mut runtime, _imports) = v2_big_head_runtime();
     unsafe {
         crate::imomoe_native_base::__imomoe_native_base_SetBigHeadScaleTarget = Some(partial_write);
         crate::imomoe_native_base::__imomoe_native_base_ClearBigHeadScaleTarget = Some(cannot_restore);
     }
-    runtime.update_big_heads(|_| panic!("already drawn"));
+    runtime.update_big_heads(|_| panic!("explicit v2 base scale must not roll"));
     assert_eq!(runtime.controller.phase(), funrounds_core::Phase::Idle);
     assert_eq!(runtime.faults.recovery, crate::fault::Recovery::Recovering);
     assert_ne!(COMPOSED_HEAD_SCALE.load(Relaxed), 0);
@@ -7646,6 +7907,64 @@ fn rejected_overlay_write_with_unreleased_native_state_gates_recovery() {
     assert_eq!(COMPOSED_HEAD_SCALE.load(Relaxed), 0);
     assert_eq!(runtime.faults.recovery, crate::fault::Recovery::Ready);
     assert!(!runtime.controller.capabilities().big_head);
+}
+
+#[test]
+fn chicken_pose_skips_big_head_target_without_fault() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let _lock = crate::NATIVE_IMPORT_TEST.lock().unwrap();
+    let (mut runtime, _imports) = v2_big_head_runtime();
+    if let Some(effect) = runtime.effects.get_mut(&2) {
+        effect.state.mechanisms.chicken_pose = Some(Default::default());
+    }
+    runtime.update_big_heads(|_| panic!("explicit v2 base scale must not roll"));
+    assert_eq!(COMPOSED_HEAD_SCALE.load(Relaxed), 0, "chicken pose pawn must not receive big head scale");
+    assert_eq!(
+        COMPOSED_SECOND_HEAD_SCALE.load(Relaxed),
+        1.5_f32.to_bits(),
+        "non-chicken peer still receives the v2 base scale"
+    );
+    assert_eq!(runtime.faults.recovery, crate::fault::Recovery::Ready);
+    assert!(runtime.controller.capabilities().big_head);
+}
+
+#[test]
+fn nvg_command_and_status_capability_summary_report_clear_outcomes() {
+    let _lock = crate::NATIVE_IMPORT_TEST.lock().unwrap();
+    let (mut unconfigured, _imports) =
+        composed_runtime(r#"{"schema_version": 2, "modes": [{"id": "composed", "enabled": true, "name": "C", "description": "C"}]}"#);
+    unconfigured.texts = funrounds_core::TextBundle::embedded("en").unwrap();
+    assert_eq!(
+        crate::i18n::plain_text(&unconfigured.command(crate::commands::Command::NightVision, 2).unwrap()),
+        "Night vision is not configured."
+    );
+
+    unconfigured.controller.set_enabled(false);
+    assert_eq!(
+        crate::i18n::plain_text(&unconfigured.command(crate::commands::Command::NightVision, 2).unwrap()),
+        "Night vision is currently unavailable."
+    );
+
+    let (mut configured, _cfg_imports) = composed_runtime(
+        r#"{"schema_version": 2, "night_vision": {}, "modes": [{"id": "composed", "enabled": true, "name": "C", "description": "C"}]}"#,
+    );
+    configured.texts = funrounds_core::TextBundle::embedded("en").unwrap();
+    assert_eq!(
+        crate::i18n::plain_text(&configured.command(crate::commands::Command::NightVision, 2).unwrap()),
+        "Night vision is currently unavailable."
+    );
+
+    let empty = super::format_capabilities(funrounds_core::Capabilities::default());
+    assert!(empty.starts_with("0/") && empty.contains("missing=[equipment"), "{empty}");
+
+    let partial = funrounds_core::Capabilities {
+        equipment: true,
+        grenade_rain: funrounds_core::GrenadeSet::HE,
+        ..Default::default()
+    };
+    let partial_summary = super::format_capabilities(partial);
+    assert!(partial_summary.starts_with("2/"), "{partial_summary}");
+    assert!(!partial_summary.contains("missing=[equipment"));
 }
 
 mod mode_loss_audit;

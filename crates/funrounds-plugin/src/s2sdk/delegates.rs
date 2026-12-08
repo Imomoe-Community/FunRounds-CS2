@@ -35,3 +35,6 @@ pub type OnMapEndCallback = unsafe extern "C" fn();
 /// Called when an entity is spawned.
 #[allow(unused)]
 pub type OnEntitySpawnedCallback = unsafe extern "C" fn(i32);
+
+#[allow(unused)]
+pub type MenuHandlerCallback = unsafe extern "C" fn(MenuId, MenuAction, i32, i32);

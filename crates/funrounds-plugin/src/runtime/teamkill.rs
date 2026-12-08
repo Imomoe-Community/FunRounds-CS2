@@ -19,7 +19,6 @@ struct Entry {
 #[derive(Clone, Copy)]
 pub(crate) struct Action {
     pub player: LivePlayer,
-    pub origin: Vec3,
     task: PlayerTask,
     team: i32,
     victim: PlayerIdentity,
@@ -31,13 +30,12 @@ impl Action {
 }
 
 pub(super) fn probe(events: &EventCapabilities, caps: &mut funrounds_core::Capabilities, reasons: &mut Vec<String>) {
-    let mut probe = crate::suicide::resource_probe();
+    let mut probe = crate::capability::Probe::default();
     probe.require(events.combat_events && events.damage, "events:combat/damage/lifecycle");
     probe.require(crate::damage::damage_frame_token_available(), "native:damage_frame");
     probe.require(crate::damage::reflection_available(), "native:TakeEntityDamageWithWeapon");
     crate::capability::imports!(probe; __s2sdk_GetClientTeam, __s2sdk_GetClientHealth, __s2sdk_GetClientArmor,
-        __s2sdk_GetEntityAbsOrigin, __s2sdk_FindConVar, __s2sdk_GetConVarValue, __s2sdk_CreateEntityByName,
-        __s2sdk_DispatchSpawn2, __s2sdk_AcceptEntityInput, __s2sdk_TeleportEntity, __s2sdk_RemoveEntity);
+        __s2sdk_FindConVar, __s2sdk_GetConVarValue);
     probe.require(
         shooting::teammates_are_friendly().is_ok(),
         "convar:mp_teammates_are_enemies (readable boolean)",
@@ -73,7 +71,7 @@ impl Runtime {
         if !self.classic_round() || !active_combat_phase(self.controller.phase()) || victim == attacker {
             return;
         }
-        let Some(limit) = self.controller.current_mode().and_then(|mode| mode.teamkill_limit) else {
+        let Some(limit) = self.life_state(attacker).and_then(|state| state.mechanisms.teamkill_limit) else {
             return;
         };
         let Some(player) = LivePlayer::resolve(attacker) else { return };
@@ -115,7 +113,6 @@ impl Runtime {
                 task,
                 team,
                 victim: victim_identity,
-                origin: s2sdk::GetEntityAbsOrigin(player.pawn_handle),
             }));
         }
     }
@@ -128,7 +125,9 @@ impl Runtime {
         if !self.classic_round() || !active_combat_phase(self.controller.phase()) {
             return Ok(false);
         }
-        if !self.controller.current_mode().is_some_and(|mode| mode.teamkill_limit.is_some())
+        if !self
+            .player_state(action.player)
+            .is_some_and(|state| state.mechanisms.teamkill_limit.is_some())
             || self.combat_task(action.player) != Some(action.task)
             || LivePlayer::resolve(action.player.slot) != Some(action.player)
             || action.player.pawn_controller().is_none()
@@ -254,8 +253,9 @@ pub(crate) fn punish(player: LivePlayer) -> Result<(), Fault> {
         },
     )?;
     if LivePlayer::resolve(player.slot) == Some(player) {
-        return Err(Fault::mechanism(
-            Mechanism::TeamkillPunishment,
+        return Err(Fault::operation_for_slot(
+            "teamkill.punish",
+            player.slot,
             "teamkill offender survived native punishment",
         ));
     }

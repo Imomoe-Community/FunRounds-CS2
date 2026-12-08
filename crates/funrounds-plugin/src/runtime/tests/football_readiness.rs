@@ -185,8 +185,8 @@ fn install() -> impl Drop {
 
 fn fixture(modes: &str) -> (Runtime, ComposedImports) {
     let (mut rt, base) = composed_runtime(r#"{"modes":[{"id":"composed","enabled":true,"name":"C","description":"C"}]}"#);
-    rt.controller = funrounds_core::RoundController::new(
-        Some(funrounds_core::Config::parse(modes).unwrap()),
+    rt.controller = funrounds_core::v2::RoundController::new(
+        Some(super::parse_test_config(modes).unwrap()),
         funrounds_core::Capabilities {
             football: true,
             ..rt.controller.capabilities()
@@ -214,13 +214,13 @@ fn config(modes: &[(&str, Option<&str>)]) -> String {
         .iter()
         .map(|(id, strategy)| {
             let football = strategy.map_or_else(String::new, |strategy| {
-                format!(r#","abilities":{{"football":{{"auto":"{strategy}","goal_grace_seconds":0}}}}"#)
+                format!(r#","world":{{"football":{{"auto":"{strategy}","goal_grace_seconds":0}}}}"#)
             });
             format!(r#"{{"id":"{id}","enabled":true,"name":"{id}","description":"D"{football}}}"#)
         })
         .collect::<Vec<_>>()
         .join(",");
-    format!(r#"{{"modes":[{modes}]}}"#)
+    format!(r#"{{"schema_version":2,"modes":[{modes}]}}"#)
 }
 
 fn warm(rt: &mut Runtime) {
@@ -410,7 +410,7 @@ fn queued_and_failed_reload_keep_the_expected_football_demand_and_manual_overrid
     world(|w| w.spawns = false);
     std::fs::write(
         &rt.config_path,
-        r#"{"modes":[{"id":"manual","enabled":true,"name":"M","description":"D","abilities":{
+        r#"{"schema_version":2,"modes":[{"id":"manual","enabled":true,"name":"M","description":"D","world":{
         "football":{"auto":"a","maps":{"DE_PITCH":{"kickoff":[600,0,14],
         "ct_goal":{"min":[-48,-48,0],"max":[48,48,72]},"t_goal":{"min":[1152,-48,0],"max":[1248,48,72]}}}}}}]}"#,
     )

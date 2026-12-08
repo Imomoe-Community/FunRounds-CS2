@@ -1,0 +1,126 @@
+/* Imomoe UI Public Default Theme: Tactical Smoked Glass (Top Round Banner)
+ * Non-captured top banner visible to alive, dead, and spectators below the scoreboard.
+ */
+
+.rb-screen
+{
+	width: 100%;
+	height: 100%;
+}
+
+.rb-card
+{
+	width: 540px;
+	max-width: 620px;
+	flow-children: down;
+	horizontal-align: center;
+	vertical-align: top;
+	margin-top: 96px;
+	border: 1px solid #C8D8F036;
+	border-radius: 14px;
+	background-color: gradient( linear, 0% 0%, 100% 100%, from( #18202CEB ), color-stop( 0.52, #111620F0 ), to( #0A0D13F6 ) );
+	background-blur: gaussian( 7, 7, 1 );
+	box-shadow: #04060ACC 0px 18px 44px 0px;
+	font-family: 'Noto Sans', Stratum2;
+	transition-property: opacity, transform;
+	transition-duration: 0.16s;
+	transition-timing-function: ease-out;
+}
+
+.rb-accent
+{
+	width: 100%;
+	height: 3px;
+	background-color: gradient( linear, 0% 0%, 100% 0%, from( #F08AA8FF ), to( #C96A8CFF ) );
+}
+
+.rb-body
+{
+	width: 100%;
+	flow-children: down;
+	padding: 13px 18px 14px 18px;
+}
+
+.rb-top
+{
+	width: 100%;
+	flow-children: right;
+	vertical-align: center;
+}
+
+.rb-badge
+{
+	padding: 2px 10px;
+	margin-right: 10px;
+	vertical-align: center;
+	border-radius: 5px;
+	border: 1px solid #F08AA852;
+	background-color: #F08AA826;
+	color: #FFC8D8FF;
+	font-size: 12px;
+	font-weight: bold;
+	letter-spacing: 0.4px;
+}
+
+.rb-meta
+{
+	width: fill-parent-flow( 1.0 );
+	vertical-align: center;
+	color: #96A5B8FF;
+	font-size: 12.5px;
+	text-align: right;
+	white-space: normal;
+}
+
+.rb-title
+{
+	width: 100%;
+	margin-top: 7px;
+	color: #F5F8FCFF;
+	font-size: 20px;
+	font-weight: bold;
+	letter-spacing: 0.3px;
+	white-space: normal;
+}
+
+.rb-desc
+{
+	width: 100%;
+	margin-top: 4px;
+	color: #DCE5F0FF;
+	font-size: 14px;
+	line-height: 19px;
+	white-space: normal;
+}
+
+.rb-grant
+{
+	width: 100%;
+	margin-top: 8px;
+	padding: 6px 10px;
+	border-radius: 8px;
+	border: 1px solid #48D1BE52;
+	background-color: #48D1BE20;
+	color: #8FF2E3FF;
+	font-size: 13px;
+	font-weight: bold;
+	white-space: normal;
+}
+
+.rb-hint
+{
+	width: 100%;
+	margin-top: 7px;
+	color: #96A5B8FF;
+	font-size: 12px;
+	white-space: normal;
+}
+
+.rb-card.hidden,
+.rb-meta.hidden,
+.rb-desc.hidden,
+.rb-grant.hidden,
+.rb-hint.hidden
+{
+	visibility: collapse;
+}

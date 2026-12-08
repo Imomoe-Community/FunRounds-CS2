@@ -10,7 +10,8 @@ use std::sync::{
 };
 
 const PLAIN_HEALTHSHOT: &str = r#"{
-    "healthshot": {},
+    "schema_version":2,
+    "defaults":{"base":{"mechanisms":{"healthshot":{"heal_base_fraction":0.5,"cap_base_multiple":5}}}},
     "modes": [{"id": "plain", "enabled": true, "name": "Plain", "description": "Healthshot fault isolation"}]
 }"#;
 
@@ -26,7 +27,7 @@ fn status(runtime: &mut Runtime, expected: Capabilities) -> String {
     assert!(reply.contains("phase=Running current=plain"), "{reply}");
     assert_eq!(
         reply.lines().find(|line| line.starts_with("capabilities=")).unwrap(),
-        format!("capabilities={expected:?}")
+        format!("capabilities={}", super::super::format_capabilities(expected))
     );
     reply
 }
@@ -67,7 +68,9 @@ fn two_healthshot_users_both_receive_their_heals() {
     let round = runtime.controller.generation();
     for slot in [2, 3] {
         let player = LivePlayer::resolve(slot).unwrap();
-        runtime.chickens.observe_life(runtime.combat_task(player).unwrap(), 100);
+        let task = runtime.combat_task(player).unwrap();
+        capture_test_life(&mut runtime, slot);
+        runtime.chickens.observe_life(task, 100);
         runtime.queue_healthshot_use(player.pawn_handle, 300 + slot);
     }
     let actions = std::mem::take(&mut runtime.engine_actions);
@@ -217,4 +220,127 @@ fn healthshot_parameter_failure_preserves_active_round_and_retries_restore() {
     assert_eq!(runtime.controller.generation(), round);
     assert!(!runtime.healthshot_active());
     assert!(status(&mut runtime, expected).contains("recovery=Ready"));
+}
+
+#[test]
+fn forced_round_prestart_from_healthshot_mode_selects_queued_mode_immediately() {
+    use funrounds_core::Phase;
+
+    const MODES: &str = r#"{
+        "schema_version": 2,
+        "modes": [
+            {
+                "id": "hs_mode",
+                "enabled": true,
+                "name": "Healthshot",
+                "description": "Active healthshot round",
+                "base": {"mechanisms": {"healthshot": {"heal_base_fraction": 0.5, "cap_base_multiple": 5}}}
+            },
+            {
+                "id": "plain_mode",
+                "enabled": true,
+                "name": "Plain",
+                "description": "Plain follow-up round"
+            }
+        ]
+    }"#;
+
+    let _callbacks = crate::CALLBACK_TEST.lock().unwrap();
+    let _imports = crate::NATIVE_IMPORT_TEST.lock().unwrap();
+    crate::test_support::init_plugify_strings();
+    crate::test_support::init_plugify_int32_vectors();
+    TAKEOVER_TICK.store(100, Ordering::Relaxed);
+    TAKEOVER_HEALTHSHOT_HEALTH.store(100.0f32.to_bits(), Ordering::Relaxed);
+    TAKEOVER_HEALTHSHOT_ALLOW_AT_FULL.store(0, Ordering::Relaxed);
+    TAKEOVER_FAIL_HEALTHSHOT_HEALTH_RESTORE.store(false, Ordering::Relaxed);
+    unsafe { install_takeover_imports() };
+    let _parameters = unsafe {
+        mock_imports! {
+            s2sdk::__s2sdk_FindConVar = takeover_find_convar;
+            s2sdk::__s2sdk_GetConVarValue = takeover_get_convar;
+            s2sdk::__s2sdk_SetConVarValue = takeover_set_convar;
+        }
+    };
+
+    let mut runtime = running_chicken_runtime(MODES, "hs_mode");
+    runtime.players.clear();
+    runtime.controllers.clear();
+    runtime.prestarted_round = None;
+    runtime.healthshot_hook_ready();
+    runtime.update_healthshot();
+    assert!(runtime.healthshot.settled(true));
+    assert_eq!(f32::from_bits(TAKEOVER_HEALTHSHOT_HEALTH.load(Ordering::Relaxed)), 0.0);
+    assert_eq!(TAKEOVER_HEALTHSHOT_ALLOW_AT_FULL.load(Ordering::Relaxed), 1);
+
+    runtime
+        .command(Command::Next(funrounds_core::NextMode::Id("plain_mode".into())), -1)
+        .unwrap();
+    TAKEOVER_TICK.store(101, Ordering::Relaxed);
+    // Forced restarts omit round_end, so cleanup_before_new_round and prestart selection share one event.
+    runtime.event("round_prestart", 0);
+    let context = runtime.take_prestart_context().expect("round_prestart captures selection context");
+    runtime.finish_round_prestart(context);
+
+    assert_eq!(runtime.controller.phase(), Phase::Preparing);
+    assert_eq!(runtime.controller.current_mode().map(|mode| mode.id.as_str()), Some("plain_mode"));
+    assert!(runtime.healthshot.settled(false));
+    assert_eq!(f32::from_bits(TAKEOVER_HEALTHSHOT_HEALTH.load(Ordering::Relaxed)), 100.0);
+    assert_eq!(TAKEOVER_HEALTHSHOT_ALLOW_AT_FULL.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn help_rows_filter_healthshot_by_current_round_demand() {
+    let _callbacks = crate::CALLBACK_TEST.lock().unwrap();
+    let _imports = crate::NATIVE_IMPORT_TEST.lock().unwrap();
+    crate::test_support::init_plugify_strings();
+    crate::test_support::init_plugify_int32_vectors();
+    TAKEOVER_TICK.store(100, Ordering::Relaxed);
+    TAKEOVER_HEALTHSHOT_HEALTH.store(100.0f32.to_bits(), Ordering::Relaxed);
+    TAKEOVER_HEALTHSHOT_ALLOW_AT_FULL.store(0, Ordering::Relaxed);
+    TAKEOVER_FAIL_HEALTHSHOT_HEALTH_RESTORE.store(false, Ordering::Relaxed);
+    unsafe { install_takeover_imports() };
+    let _parameters = unsafe {
+        mock_imports! {
+            s2sdk::__s2sdk_FindConVar = takeover_find_convar;
+            s2sdk::__s2sdk_GetConVarValue = takeover_get_convar;
+            s2sdk::__s2sdk_SetConVarValue = takeover_set_convar;
+        }
+    };
+
+    const MODES: &str = r#"{
+        "schema_version": 2,
+        "modes": [
+            {
+                "id": "hs_mode",
+                "enabled": true,
+                "name": "Healthshot",
+                "description": "Active healthshot round",
+                "base": {"mechanisms": {"healthshot": {"heal_base_fraction": 0.5, "cap_base_multiple": 5}}}
+            },
+            {
+                "id": "plain_mode",
+                "enabled": true,
+                "name": "Plain",
+                "description": "Plain follow-up round"
+            }
+        ]
+    }"#;
+
+    let mut runtime = running_chicken_runtime(MODES, "hs_mode");
+    runtime.texts = funrounds_core::TextBundle::embedded("en").unwrap();
+    runtime.healthshot_hook_ready();
+    runtime.update_healthshot();
+    let hs_help = runtime.menu_snapshot(2, None, false, false).help_rows;
+    assert!(hs_help.iter().any(|row| row.contains("!healthshot")), "{hs_help:?}");
+
+    runtime
+        .command(Command::Next(funrounds_core::NextMode::Id("plain_mode".into())), -1)
+        .unwrap();
+    TAKEOVER_TICK.store(101, Ordering::Relaxed);
+    runtime.event("round_prestart", 0);
+    let context = runtime.take_prestart_context().expect("round_prestart captures selection context");
+    runtime.finish_round_prestart(context);
+
+    let plain_help = runtime.menu_snapshot(2, None, false, false).help_rows;
+    assert!(!plain_help.iter().any(|row| row.contains("!healthshot")), "{plain_help:?}");
 }

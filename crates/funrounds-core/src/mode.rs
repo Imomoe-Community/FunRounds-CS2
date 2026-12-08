@@ -1,12 +1,12 @@
 // Copyright (C) 2026 Mai Ooizumi
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+#[cfg(feature = "legacy-v1-migrate")]
 use crate::*;
 use serde::Deserialize;
 use std::collections::BTreeMap;
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum Headshots {
     #[default]
@@ -15,14 +15,14 @@ pub enum Headshots {
     Disabled,
 }
 
+#[cfg(feature = "legacy-v1-migrate")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema), schemars(rename_all = "snake_case"))]
 pub enum SelfPush {
     Forced,
-    #[cfg_attr(feature = "schema", schemars(untagged))]
     Preference(bool),
 }
 
+#[cfg(feature = "legacy-v1-migrate")]
 impl<'de> Deserialize<'de> for SelfPush {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         #[derive(Deserialize)]
@@ -39,12 +39,7 @@ impl<'de> Deserialize<'de> for SelfPush {
     }
 }
 
-impl SelfPush {
-    pub fn enabled(self) -> bool {
-        self != Self::Preference(false)
-    }
-}
-
+#[cfg(feature = "legacy-v1-migrate")]
 impl Default for SelfPush {
     fn default() -> Self {
         Self::Preference(false)
@@ -71,7 +66,6 @@ pub enum SelfDamage {
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(transparent)]
 pub struct WeaponDamage(pub(crate) BTreeMap<String, f32>);
 
@@ -84,10 +78,7 @@ impl WeaponDamage {
         self.0.get(id).copied()
     }
 
-    pub fn multiplier(&self, id: &str) -> f32 {
-        self.configured(id).unwrap_or(1.0)
-    }
-
+    #[cfg(feature = "legacy-v1-migrate")]
     pub(crate) fn validate(&self) -> Result<(), String> {
         for (id, multiplier) in &self.0 {
             if let Some(bare) = id.strip_prefix("weapon_") {
@@ -192,7 +183,6 @@ mod carrier_death_tests {
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct CarrierChickenSettings {
     pub on_carrier_death: CarrierDeathPolicy,
@@ -216,7 +206,6 @@ impl Default for DamageSettings {
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum PlantTime {
     Random,
@@ -224,25 +213,7 @@ pub enum PlantTime {
     Seconds(f32),
 }
 
-impl PlantTime {
-    pub fn sample(self, rng: &mut impl rand::Rng) -> f32 {
-        use rand::RngExt;
-        match self {
-            Self::Seconds(seconds) => seconds,
-            Self::Random => {
-                let range = match rng.random_range(0..=100) {
-                    0..=70 => 2.0..=5.0,
-                    71..=85 => 0.0..=3.0,
-                    _ => 3.0..=30.0,
-                };
-                rng.random_range(range)
-            }
-        }
-    }
-}
-
 #[derive(Clone, Debug, Deserialize, PartialEq)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct BombSettings {
     pub kind: BombKind,
@@ -303,21 +274,17 @@ pub enum TeamFilter {
 
 /// A player roots as a mine by inspecting a knife during live play.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct PotatoMine {
     pub team: TeamFilter,
     /// Seconds after rooting before contact can trigger the blast.
-    #[cfg_attr(feature = "schema", schemars(range(min = 0)))]
     pub arm_seconds: f32,
     /// Allow friendly players to trigger the mine on contact.
     #[serde(default)]
     pub trigger_teammates: bool,
     /// Radius of the blast in game units.
-    #[cfg_attr(feature = "schema", schemars(range(min = 1)))]
     pub radius: f32,
     /// Point-blank damage, falling to zero at the radius.
-    #[cfg_attr(feature = "schema", schemars(range(min = 1)))]
     pub damage: f32,
 }
 
@@ -620,14 +587,11 @@ impl<'de> Deserialize<'de> for GrenadeKind {
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct KnifeFan {
     /// Number of evenly spaced knives in the ring; the targeted knife is additional.
-    #[cfg_attr(feature = "schema", schemars(range(min = 1, max = 16)))]
     pub knives: u8,
     /// Seconds before a new right-button press can fire another fan.
-    #[cfg_attr(feature = "schema", schemars(range(min = 0)))]
     pub cooldown_seconds: f32,
 }
 
@@ -699,13 +663,13 @@ impl RespawnTiming {
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct MoneyIncome {
     pub interval: f32,
     pub amount: u32,
 }
 
+#[cfg(feature = "legacy-v1-migrate")]
 #[derive(Clone, Debug, PartialEq)]
 pub struct Mode {
     pub id: String,
@@ -765,6 +729,8 @@ pub struct Mode {
     pub boss_evolution: Option<BossEvolutionSettings>,
     pub boss_battle: Option<BossBattleSettings>,
     pub boss_abilities: Option<BossAbilities>,
+    pub vip: Option<VipSettings>,
+    pub skill_pick: Option<SkillPickSettings>,
     pub kill_loadout: Option<crate::KillLoadout>,
     pub lifesteal: bool,
     pub reflect_damage: Option<f32>,
@@ -850,19 +816,8 @@ pub struct Mode {
     pub mutators: crate::Mutators,
 }
 
+#[cfg(feature = "legacy-v1-migrate")]
 impl Mode {
-    pub fn recoil_impulse_factor(&self) -> Option<f32> {
-        self.recoil_impulse.filter(|&scale| scale != 1.0)
-    }
-
-    pub fn recipe_inspect_needs_enemy(&self) -> bool {
-        self.triggers
-            .inspect
-            .as_ref()
-            .and_then(|trigger| self.recipes.get(&trigger.recipe))
-            .is_some_and(|branches| branches.iter().flat_map(|branch| &branch.steps).any(|step| step.needs_enemy()))
-    }
-
     pub fn recipe_abilities(&self) -> impl Iterator<Item = AbilityStep> + '_ {
         self.triggers
             .recipe_ids()
@@ -875,10 +830,6 @@ impl Mode {
         self.recipe_abilities().any(|step| matches!(step, AbilityStep::TeamConversion(_)))
     }
 
-    pub fn uses_knife_strike(&self) -> bool {
-        self.recipe_abilities().any(|step| matches!(step, AbilityStep::ArmKnifeStrike(_)))
-    }
-
     pub fn uses_target_chicken(&self) -> bool {
         self.recipe_abilities().any(|step| matches!(step, AbilityStep::Chicken(_)))
     }
@@ -887,63 +838,26 @@ impl Mode {
         self.chicken_pose || self.bomb.as_ref().is_some_and(|bomb| bomb.carrier_chicken.is_some()) || self.uses_target_chicken()
     }
 
-    pub fn uses_launcher_ice(&self) -> bool {
-        self.grenade_launcher
-            .as_ref()
-            .is_some_and(|launcher| launcher.payloads.iter().any(|payload| matches!(payload, LauncherPayload::Ice { .. })))
-    }
-
-    pub fn uses_target_attack_hold(&self) -> bool {
-        self.recipe_abilities()
-            .any(|step| matches!(step, AbilityStep::Hold(Hold { fire: true, .. })))
-    }
-
     pub fn grants(&self, test: impl Fn(PlayerCapabilities) -> bool) -> bool {
-        self.boss_abilities.as_ref().is_some_and(|pool| pool.groups().any(test))
-    }
-
-    pub fn uses_medical_smoke(&self) -> bool {
-        self.medical_smoke && self.teammates_as_enemies != Some(true)
-    }
-
-    pub fn allows_chicken_eating(&self, eating: ChickenEatingConfig) -> bool {
-        !self.chicken_pose && eating.enabled_for_mode(self.chicken_eating)
-    }
-
-    pub fn localized_name(&self, bundle: &TextBundle, language: &str) -> Result<String, String> {
-        if !self.name.is_empty() {
-            return Ok(self.name.clone());
-        }
-        self.name_key
-            .as_deref()
-            .map_or_else(|| Ok(self.name.clone()), |key| bundle.render(language, key, &[]))
-    }
-
-    pub fn localized_description(&self, bundle: &TextBundle, language: &str) -> Result<String, String> {
-        if !self.description.is_empty() {
-            return Ok(self.description.clone());
-        }
-        self.description_key
-            .as_deref()
-            .map_or_else(|| Ok(self.description.clone()), |key| bundle.render(language, key, &[]))
-    }
-
-    pub fn localized_chat(&self, bundle: &TextBundle, language: &str) -> Result<[String; 5], String> {
-        let id = bundle.render(language, "mode.chat.id", &[("id", self.id.as_str())])?;
-        Ok([
-            " \u{4}----------------------------------------".into(),
-            format!(" \u{4}{}", self.localized_name(bundle, language)?),
-            format!(" \u{4}{id}"),
-            format!(" \u{4}{}", self.localized_description(bundle, language)?),
-            " \u{4}----------------------------------------".into(),
-        ])
-    }
-
-    pub fn localized_console(&self, bundle: &TextBundle, language: &str) -> Result<String, String> {
-        bundle.render(
-            language,
-            "mode.console",
-            &[("name", &self.localized_name(bundle, language)?), ("id", &self.id)],
-        )
+        self.boss_abilities
+            .iter()
+            .flat_map(|pool| pool.groups.iter().map(|group| group.abilities))
+            .chain(
+                self.vip
+                    .iter()
+                    .flat_map(|vip| vip.roles.iter().chain(vip.team_buff_pool.iter()))
+                    .map(|group| group.abilities),
+            )
+            .chain(self.skill_pick.iter().flat_map(|pick| pick.pool.iter()).map(|group| group.abilities))
+            .chain(
+                self.mutators
+                    .solo
+                    .iter()
+                    .filter(|rule| rule.chance > 0.0)
+                    .filter_map(|rule| rule.presets.as_ref())
+                    .flat_map(|pool| pool.iter())
+                    .map(|group| group.abilities),
+            )
+            .any(test)
     }
 }
