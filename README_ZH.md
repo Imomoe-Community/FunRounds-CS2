@@ -3,8 +3,8 @@
 # FunRounds-CS2
 
 [![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL--3.0-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/Version-0.7.0--beta.test.1-informational.svg)](Cargo.toml)
-[![Rust Version](https://img.shields.io/badge/Rust-1.100.0-orange.svg)](rust-toolchain.toml)
+[![Version](https://img.shields.io/badge/Version-0.8.3--beta.test.1.1-informational.svg)](Cargo.toml)
+[![Rust Version](https://img.shields.io/badge/Rust-1.100.1-orange.svg)](rust-toolchain.toml)
 ![Platform: Windows and Linux x64](https://img.shields.io/badge/Platform-Windows%20%7C%20Linux%20x64-lightgrey.svg)
 [![Framework](https://img.shields.io/badge/Framework-Plugify%20%2B%20S2SDK-success.svg)](https://github.com/untrustedmodders/plugify)
 
@@ -18,7 +18,9 @@
 
 ### 项目简介
 
-**FunRounds-CS2** 是基于 [Plugify](https://github.com/untrustedmodders/plugify) 的 Rust 服务端插件。把配装、移速、伤害或回合目标组合成模式后，插件会在开局选择可用模式，管理员也可以指定下一回合。发布包提供一个通用示例，服务器可以在此基础上配置自己的玩法。
+**FunRounds-CS2** 是基于 [Plugify](https://github.com/untrustedmodders/plugify) 的 Rust 服务端插件。用 JSONC v2 把配装、移速、伤害或回合目标组合成模式。插件会在开局选择可用模式，管理员也可以指定下一回合。发布包提供一个通用示例。
+
+0.8.3-Beta Test 1.1 搭配 Rust 语言模块 `1.3.0`、NativeBase `0.8.0` 和 S2SDK `3.5.2`。下载和安装顺序见[快速开始](docs/quickstart.md)。
 
 ---
 
@@ -26,8 +28,9 @@
 
 | 指南 | 适合什么时候看 |
 | --- | --- |
-| [快速开始](docs/quickstart.md) | 安装并跑第一个回合；也可直接看[从 0.4 升级](docs/quickstart.md#upgrade)或[常见排错](docs/quickstart.md#troubleshooting)。 |
-| [配置指南](docs/configuration.md) | 自定义配装和规则、拆分模式、添加翻译并校验配置。 |
+| [快速开始](docs/quickstart.md) | 安装依赖、跑第一个回合和排查常见问题。 |
+| [升级指南](docs/migration.md) | 把 JSONC v1 或旧 TOML 迁到 v2，再切换服务器。 |
+| [配置指南](docs/configuration.md) | 用 JSONC v2 改配装、按队叠加设置、复用预设和校验配置。 |
 | [贡献指南](CONTRIBUTING.md) | 报告问题、修改代码和提交 PR。 |
 
 ---
@@ -48,10 +51,10 @@
 <details>
 <summary><b>展开查看操作和配置细节</b></summary>
 
-- 在启用该能力的模式中，按住开火可以蓄力（`abilities.weapon_charge`）；下挂发射器（`abilities.grenade_launcher`）用检视键切换模式。
+- 在启用该能力的模式里，按住开火可以蓄力；用检视键切换下挂发射器。两项设置都在 `base.mechanisms`。
 - 自动连跳、空中辅助转向和自推可独立组合。挂墙时按住跳跃；抓钩时瞄准场景表面并按住使用键。
-- 手雷追踪用 `abilities.grenade_guidance`，默认适用于高爆手雷；可用 `loadout.replenish` 补充已配发的手雷。
-- 可用 `triggers` 和 `recipes` 把事件和效果组合起来，例如在一次实际开火后触发配置中的动作。
+- 用 `world.grenade_guidance` 配置手雷追踪，用 `base.loadout.replenish` 补充已配发的手雷。
+- 用 `base.rules` 把事件和效果连起来，或用 `grants` 给选中的玩家发放能力。
 
 </details>
 
@@ -68,8 +71,11 @@ configs/
 crates/
 ├── funrounds-core/
 └── funrounds-plugin/
+docs/
 packaging/
+runtime/               # 运行时版本
 scripts/
+ui-addon/              # 可选的 HUD 源文件
 ```
 
 <details>
@@ -100,17 +106,19 @@ scripts/
 
 | 控制台 | 聊天 | 参数 | 作用 |
 | --- | --- | --- | --- |
-| `fr_info` | `!info` / `!frinfo` | — | 查看当前模式和玩法说明。 |
-| `fr_help` | `!help` / `!frhelp` | — | 查看玩家指令。 |
+| `fr_info` | `!info` | — | 查看当前模式和玩法说明。 |
+| `fr_menu` | `!fr` | — | 打开 FunRounds 图形菜单，需要额外的 HUD 资源。 |
+| `fr_pick` | `!pick` | `[1–4 \| random]` | 查看或选择当前提供的能力；如果允许随机，可用 `random`。 |
 | `fr_knock` | `!knock` | `[0\|1\|2]` | 设置开火自推偏好：`0` 关闭，`1` 地面和空中，`2` 仅空中（默认）；不带参数时轮换。模式可以强制开启自推。 |
 | `fr_c4` | `!c4` | — | 模式允许时，T 队可用游戏现金购买 C4。 |
 | `fr_suicide` | `!suicide` | — | 模式允许时启动 C4 自爆。 |
 | `fr_chicken` | `!chicken` | — | 条件满足时购买一只普通小鸡。 |
 | `fr_healthshot` | `!healthshot` | — | 条件满足时购买一支医疗针。 |
 | `fr_nvg` | `!nvg` | — | 切换夜视仪。 |
-| `fr_wire` | `!wire` | `<color>` | 选择安包或拆包时操作的引线颜色：`blue`、`yellow`、`red` 或 `green`。 |
 
 ---
+
+<a name="build-from-source"></a>
 
 ### 源码编译
 
