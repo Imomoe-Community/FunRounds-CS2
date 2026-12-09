@@ -5,21 +5,17 @@ use crate::{
     capability::{Probe, imports},
     fault::{Fault, Mechanism},
     game::LivePlayer,
-    parameters::{self, Parameters},
-    s2sdk,
+    parameters, s2sdk,
 };
 use plugify::Str;
 use std::collections::BTreeMap;
 
 const PLAYER_ID: &str = "mp_playerid";
 const TEAM_OVERHEAD: &str = "sv_teamid_overhead";
+const RADAR: &str = "sv_disable_radar";
 
 pub(crate) fn owns(name: &str) -> bool {
-    matches!(name, PLAYER_ID | TEAM_OVERHEAD)
-}
-
-pub(crate) fn global_probe() -> Probe {
-    parameters::convar_probe([PLAYER_ID, TEAM_OVERHEAD])
+    matches!(name, PLAYER_ID | TEAM_OVERHEAD | RADAR)
 }
 
 pub(crate) fn opponent_probe() -> Probe {
@@ -31,17 +27,11 @@ pub(crate) fn opponent_probe() -> Probe {
 /// One owner for the replicated server rules and the stricter per-client rules.
 #[derive(Default)]
 pub(crate) struct Identification {
-    server: Parameters,
     identification: IdentificationLease,
+    radar: RadarLease,
 }
 
 impl Identification {
-    pub(crate) fn apply(&mut self, hide: Option<bool>) -> Result<(), Fault> {
-        let Some(hide) = hide else { return self.clear() };
-        self.server.set_number(PLAYER_ID, if hide { 2.0 } else { 0.0 })?;
-        self.server.set_number(TEAM_OVERHEAD, if hide { 0.0 } else { 1.0 })
-    }
-
     pub(crate) fn discard_map_state(&mut self) {
         // Controllers can be replaced during map load; the connection can persist.
         // Disconnect/connection replacement clears the old lease via remove_player.
@@ -49,33 +39,53 @@ impl Identification {
     }
 
     pub(crate) fn remove_player(&mut self, slot: i32) -> Result<(), Fault> {
-        if !self.identification.owned.contains_key(&slot) {
+        if !self.identification.owned.contains_key(&slot) && !self.radar.owned.contains_key(&slot) {
             return Ok(());
         }
-        let handle = player_id_handle()?;
-        let value = s2sdk::GetConVarValue(handle);
-        self.identification
-            .remove_player(slot, handle, value.as_str(), current_client_fingerprint(slot).map(|(_, client)| client))
+        let current = current_client_fingerprint(slot).map(|(_, client)| client);
+        if self.identification.owned.contains_key(&slot) {
+            let handle = player_id_handle()?;
+            let value = s2sdk::GetConVarValue(handle);
+            self.identification.remove_player(slot, handle, value.as_str(), current)?;
+        }
+        if self.radar.owned.contains_key(&slot) {
+            let handle = radar_handle()?;
+            let value = s2sdk::GetConVarValue(handle);
+            self.radar.remove_player(slot, handle, value.as_str(), current)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn on_disconnect(&mut self, slot: i32) {
         self.identification.owned.remove(&slot);
+        self.radar.owned.remove(&slot);
     }
 
     pub(crate) fn clear(&mut self) -> Result<(), Fault> {
-        // Replicate the released global policy first, then restore each matched recipient to it.
-        self.server
-            .restore()
-            .map_err(|error| Fault::mechanism(Mechanism::HidePlayerIdentification, error))?;
-        self.sync_opponents(&[])
+        self.sync_opponents(&[], &[])?;
+        self.sync_radar(&[])
     }
 
     pub(crate) fn is_clean(&self) -> bool {
-        self.server.is_restored() && self.identification.is_empty()
+        self.identification.is_empty() && self.radar.is_empty()
     }
 
-    pub(crate) fn sync_opponents(&mut self, sources: &[LivePlayer]) -> Result<(), Fault> {
-        if self.identification.is_empty() && sources.is_empty() {
+    pub(crate) fn sync_radar(&mut self, desired: &[(LivePlayer, bool)]) -> Result<(), Fault> {
+        if self.radar.is_empty() && desired.is_empty() {
+            return Ok(());
+        }
+        let handle = radar_handle()?;
+        let server_value = s2sdk::GetConVarValue(handle).to_string();
+        let clients = desired
+            .iter()
+            .filter(|(player, _)| LivePlayer::resolve(player.slot) == Some(*player))
+            .map(|(player, hide)| (player.slot, (*player, if *hide { "1" } else { "0" })))
+            .collect::<BTreeMap<_, _>>();
+        self.radar.sync(handle, &server_value, &clients)
+    }
+
+    pub(crate) fn sync_opponents(&mut self, sources: &[LivePlayer], player_id_policy: &[(LivePlayer, bool)]) -> Result<(), Fault> {
+        if self.identification.is_empty() && sources.is_empty() && player_id_policy.is_empty() {
             return Ok(());
         }
         let handle = player_id_handle()?;
@@ -88,8 +98,13 @@ impl Identification {
                 matches!(team, 2 | 3).then_some((source.slot, team))
             })
             .collect::<Vec<_>>();
+        let policy = player_id_policy
+            .iter()
+            .filter(|(player, _)| LivePlayer::resolve(player.slot) == Some(*player))
+            .map(|(player, hide)| (player.slot, *hide))
+            .collect::<BTreeMap<_, _>>();
         let players = (0..s2sdk::GetMaxClients())
-            .filter(|slot| !ghosts.is_empty() && s2sdk::IsClientInGame(*slot) && !s2sdk::IsFakeClient(*slot))
+            .filter(|slot| (!ghosts.is_empty() || policy.contains_key(slot)) && s2sdk::IsClientInGame(*slot) && !s2sdk::IsFakeClient(*slot))
             .filter_map(|slot| {
                 let steam_id = s2sdk::GetClientSteamID64(slot);
                 if steam_id == 0 {
@@ -103,13 +118,13 @@ impl Identification {
         let present = (0..s2sdk::GetMaxClients())
             .filter_map(current_client_fingerprint)
             .collect::<BTreeMap<_, _>>();
-        self.identification.sync(
-            handle,
-            &server_value,
+        self.identification.sync_with_policy(
+            (handle, &server_value),
             &ghosts,
             &players,
             &present,
             !ghosts.is_empty() && teammates_are_enemies()?,
+            &policy,
         )
     }
 }
@@ -118,6 +133,14 @@ fn player_id_handle() -> Result<u64, Fault> {
     let handle = s2sdk::FindConVar(&Str::from_str(PLAYER_ID));
     if !parameters::valid_handle(handle) {
         return Err(Fault::mechanism(Mechanism::GhostVisibility, "mp_playerid ConVar is unavailable"));
+    }
+    Ok(handle)
+}
+
+fn radar_handle() -> Result<u64, Fault> {
+    let handle = s2sdk::FindConVar(&Str::from_str(RADAR));
+    if !parameters::valid_handle(handle) {
+        return Err(Fault::mechanism(Mechanism::HideRadar, "sv_disable_radar ConVar is unavailable"));
     }
     Ok(handle)
 }
@@ -132,8 +155,12 @@ fn current_client_fingerprint(slot: i32) -> Option<(i32, ClientFingerprint)> {
 }
 
 fn send_player_id_value(slot: i32, handle: u64, value: &str) -> Result<(), Fault> {
+    send_client_convar(slot, handle, value, Mechanism::GhostVisibility)
+}
+
+fn send_client_convar(slot: i32, handle: u64, value: &str, mechanism: Mechanism) -> Result<(), Fault> {
     let Some(send) = (unsafe { std::ptr::addr_of!(s2sdk::__s2sdk_SendConVarValue).read() }) else {
-        return Err(Fault::mechanism(Mechanism::GhostVisibility, "SendConVarValue import is unavailable"));
+        return Err(Fault::mechanism(mechanism, "SendConVarValue import is unavailable"));
     };
     unsafe { send(slot, handle, &Str::from_str(value)) };
     Ok(())
@@ -159,6 +186,89 @@ struct OwnedIdentification {
     server_value: &'static str,
 }
 
+#[derive(Default)]
+struct RadarLease {
+    owned: BTreeMap<i32, OwnedRadar>,
+}
+
+#[derive(Clone)]
+struct OwnedRadar {
+    player: LivePlayer,
+    steam_id: u64,
+    desired: &'static str,
+    server_value: String,
+}
+
+impl RadarLease {
+    fn is_empty(&self) -> bool {
+        self.owned.is_empty()
+    }
+
+    fn remove_player(&mut self, slot: i32, handle: u64, server_value: &str, current: Option<ClientFingerprint>) -> Result<(), Fault> {
+        if let Some(owner) = self.owned.get(&slot)
+            && current.is_some_and(|client| client.steam_id == owner.steam_id && client.controller == owner.player.controller_handle)
+        {
+            send_client_convar(slot, handle, server_value, Mechanism::HideRadar)?;
+        }
+        self.owned.remove(&slot);
+        Ok(())
+    }
+
+    fn sync(&mut self, handle: u64, server_value: &str, desired: &BTreeMap<i32, (LivePlayer, &'static str)>) -> Result<(), Fault> {
+        for (&slot, owner) in &self.owned {
+            let Some((player, target)) = desired.get(&slot) else {
+                let current = current_client_fingerprint(slot).map(|(_, client)| client);
+                if current.is_some_and(|client| client.steam_id == owner.steam_id && client.controller == owner.player.controller_handle) {
+                    send_client_convar(slot, handle, server_value, Mechanism::HideRadar)?;
+                }
+                continue;
+            };
+            let steam_id = s2sdk::GetClientSteamID64(slot);
+            if steam_id != owner.steam_id || player.controller_handle != owner.player.controller_handle {
+                continue;
+            }
+            if *target != owner.desired || owner.server_value != server_value {
+                send_client_convar(slot, handle, target, Mechanism::HideRadar)?;
+            }
+        }
+
+        let mut next = BTreeMap::new();
+        for (&slot, &(player, target)) in desired {
+            let steam_id = s2sdk::GetClientSteamID64(slot);
+            if steam_id == 0 {
+                continue;
+            }
+            if let Some(owner) = self.owned.get(&slot)
+                && owner.steam_id == steam_id
+                && owner.player.controller_handle == player.controller_handle
+            {
+                next.insert(
+                    slot,
+                    OwnedRadar {
+                        player,
+                        steam_id,
+                        desired: target,
+                        server_value: server_value.to_owned(),
+                    },
+                );
+            } else {
+                send_client_convar(slot, handle, target, Mechanism::HideRadar)?;
+                next.insert(
+                    slot,
+                    OwnedRadar {
+                        player,
+                        steam_id,
+                        desired: target,
+                        server_value: server_value.to_owned(),
+                    },
+                );
+            }
+        }
+        self.owned = next;
+        Ok(())
+    }
+}
+
 impl IdentificationLease {
     fn is_empty(&self) -> bool {
         self.owned.is_empty()
@@ -182,6 +292,7 @@ impl IdentificationLease {
         Ok(())
     }
 
+    #[cfg(test)]
     fn sync(
         &mut self,
         handle: u64,
@@ -191,11 +302,34 @@ impl IdentificationLease {
         present: &BTreeMap<i32, ClientFingerprint>,
         ffa: bool,
     ) -> Result<(), Fault> {
-        let desired = desired_identification_values(ghosts, players, ffa, server_value);
+        self.sync_with_policy((handle, server_value), ghosts, players, present, ffa, &BTreeMap::new())
+    }
+
+    fn sync_with_policy(
+        &mut self,
+        channel: (u64, &str),
+        ghosts: &[(i32, i32)],
+        players: &[(i32, i32, LivePlayer, u64)],
+        present: &BTreeMap<i32, ClientFingerprint>,
+        ffa: bool,
+        policy: &BTreeMap<i32, bool>,
+    ) -> Result<(), Fault> {
+        let (handle, server_value) = channel;
+        let baseline = server_value.trim();
         let players_by_slot = players
             .iter()
             .map(|&(slot, _, player, steam_id)| (slot, (player, steam_id)))
             .collect::<BTreeMap<_, _>>();
+        let mut desired = desired_identification_values(ghosts, players, ffa, server_value);
+        for (&slot, &hide) in policy {
+            if hide {
+                if matches!(baseline, "0" | "1") && players_by_slot.get(&slot).is_some_and(|&(_, steam_id)| steam_id != 0) {
+                    desired.insert(slot, "2");
+                }
+            } else {
+                desired.remove(&slot);
+            }
+        }
         let mut next = BTreeMap::new();
         for (&slot, &owned) in &self.owned {
             let current = present.get(&slot).copied();
@@ -209,13 +343,11 @@ impl IdentificationLease {
                         next.insert(slot, owned);
                     }
                 }
-            } else if desired.contains_key(&slot)
-                && players_by_slot
-                    .get(&slot)
-                    .is_some_and(|(player, steam_id)| player.controller_handle == owned.player.controller_handle && *steam_id == owned.steam_id)
+            } else if let (Some(&target), Some(&(player, steam_id))) = (desired.get(&slot), players_by_slot.get(&slot))
+                && player.controller_handle == owned.player.controller_handle
+                && steam_id == owned.steam_id
             {
-                let (player, steam_id) = players_by_slot[&slot];
-                if desired.get(&slot) == Some(&owned.value) && owned.server_value == server_value.trim() {
+                if target == owned.value && owned.server_value == baseline {
                     next.insert(slot, OwnedIdentification { player, steam_id, ..owned });
                 }
                 // A changed restriction is replaced directly, without briefly restoring 0.
@@ -224,7 +356,9 @@ impl IdentificationLease {
             }
         }
         for (slot, value) in desired {
-            let (player, steam_id) = players_by_slot[&slot];
+            let Some(&(player, steam_id)) = players_by_slot.get(&slot) else {
+                continue;
+            };
             if next.get(&slot).is_some_and(|owned| owned.player == player && owned.steam_id == steam_id) {
                 continue;
             }
@@ -236,7 +370,7 @@ impl IdentificationLease {
                     steam_id,
                     needs_restore: false,
                     value,
-                    server_value: if server_value.trim() == "0" { "0" } else { "1" },
+                    server_value: if baseline == "0" { "0" } else { "1" },
                 },
             );
         }
@@ -297,7 +431,7 @@ mod tests {
     static GLOBALS: Mutex<[i32; 2]> = Mutex::new([0, 0]);
 
     #[test]
-    fn global_identification_hides_shows_and_restores_only_owned_values() {
+    fn world_overhead_leaves_player_id_to_the_recipient_policy() {
         unsafe extern "C" fn find(name: &Str) -> u64 {
             match name.as_str() {
                 PLAYER_ID => 0,
@@ -338,25 +472,15 @@ mod tests {
         };
 
         MOCK_PLAYER_ID_CALLS.lock().unwrap().clear();
-        let mut owner = Identification::default();
+        let mut owner = crate::parameters::Parameters::default();
         *GLOBALS.lock().unwrap() = [1, 1];
-        owner.apply(Some(true)).unwrap();
-        assert_eq!(*GLOBALS.lock().unwrap(), [2, 0]);
-        GLOBALS.lock().unwrap()[0] = 0; // external write while hidden
-        owner.clear().unwrap();
-        assert_eq!(*GLOBALS.lock().unwrap(), [0, 1]);
-        assert_eq!(
-            *MOCK_PLAYER_ID_CALLS.lock().unwrap(),
-            [(0, 0, "2".into()), (0, 1, "0".into()), (0, 1, "1".into())]
-        );
-        assert!(owner.is_clean());
-
-        *GLOBALS.lock().unwrap() = [2, 0];
-        owner.apply(Some(false)).unwrap();
-        assert_eq!(*GLOBALS.lock().unwrap(), [0, 1]);
-        owner.apply(None).unwrap();
-        assert_eq!(*GLOBALS.lock().unwrap(), [2, 0]);
-        assert!(owner.is_clean());
+        owner.set_number(TEAM_OVERHEAD, 0.0).unwrap();
+        assert_eq!(*GLOBALS.lock().unwrap(), [1, 0]);
+        GLOBALS.lock().unwrap()[0] = 2;
+        owner.restore().unwrap();
+        assert_eq!(*GLOBALS.lock().unwrap(), [2, 1]);
+        assert_eq!(*MOCK_PLAYER_ID_CALLS.lock().unwrap(), [(0, 1, "0".into()), (0, 1, "1".into())]);
+        assert!(owner.is_restored());
         unsafe {
             (
                 s2sdk::__s2sdk_FindConVar,
@@ -495,6 +619,30 @@ mod tests {
     }
 
     #[test]
+    fn explicit_false_policy_clears_only_that_clients_opponent_suppression() {
+        let _imports = crate::NATIVE_IMPORT_TEST.lock().unwrap();
+        install_mock_imports();
+        let _reset = ResetGhostImports;
+        let mut lease = IdentificationLease::default();
+        let t = participant(1);
+        let ct = participant(2);
+        let players = [(1, 2, t, 1001), (2, 3, ct, 1002)];
+        let present = current_clients(&[t, ct]);
+        let no_override = BTreeMap::new();
+        let clear_ct = BTreeMap::from([(2, false)]);
+
+        lease
+            .sync_with_policy((73, "0"), &[(1, 2)], &players, &present, false, &no_override)
+            .unwrap();
+        assert_eq!(*MOCK_PLAYER_ID_CALLS.lock().unwrap(), [(2, 73, "1".to_owned())]);
+        lease
+            .sync_with_policy((73, "0"), &[(1, 2)], &players, &present, false, &clear_ct)
+            .unwrap();
+        assert_eq!(*MOCK_PLAYER_ID_CALLS.lock().unwrap(), [(2, 73, "1".to_owned()), (2, 73, "0".to_owned())]);
+        assert!(lease.is_empty());
+    }
+
+    #[test]
     fn client_identification_override_restores_server_value_and_never_widens_value_two() {
         let _imports = crate::NATIVE_IMPORT_TEST.lock().unwrap();
         install_mock_imports();
@@ -607,5 +755,30 @@ mod tests {
         lease.remove_player(2, 73, "0", present.get(&2).copied()).unwrap();
         assert_eq!(*MOCK_PLAYER_ID_CALLS.lock().unwrap(), [(2, 73, "1".into()), (2, 73, "0".into())]);
         assert!(lease.is_empty());
+    }
+
+    #[test]
+    fn hide_policy_skips_bots_unidentified_clients_and_already_strict_server_policy() {
+        let _imports = crate::NATIVE_IMPORT_TEST.lock().unwrap();
+        install_mock_imports();
+        let _reset = ResetGhostImports;
+        let mut lease = IdentificationLease::default();
+        let human = participant(1);
+        let unidentified = participant(2);
+        let players = [(1, 2, human, 1001), (2, 3, unidentified, 0)];
+        let present = current_clients(&[human]);
+        // Slot 0 represents a bot excluded from `players`; slot 2 has steam_id == 0.
+        let policy = BTreeMap::from([(0, true), (1, true), (2, true)]);
+
+        lease.sync_with_policy((73, "0"), &[], &players, &present, false, &policy).unwrap();
+        assert_eq!(*MOCK_PLAYER_ID_CALLS.lock().unwrap(), [(1, 73, "2".to_owned())]);
+        assert_eq!(lease.owned.len(), 1);
+
+        // Moving to server baseline "2" restores "2" once, empties the lease, and stays silent afterward.
+        lease.sync_with_policy((73, "2"), &[], &players, &present, false, &policy).unwrap();
+        assert_eq!(*MOCK_PLAYER_ID_CALLS.lock().unwrap(), [(1, 73, "2".to_owned()), (1, 73, "2".to_owned())]);
+        assert!(lease.is_empty());
+        lease.sync_with_policy((73, "2"), &[], &players, &present, false, &policy).unwrap();
+        assert_eq!(MOCK_PLAYER_ID_CALLS.lock().unwrap().len(), 2);
     }
 }

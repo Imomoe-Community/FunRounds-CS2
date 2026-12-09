@@ -10,39 +10,26 @@ use std::collections::BTreeMap;
 pub(super) type MutatorPools = BTreeMap<String, Vec<Mutator>>;
 
 #[derive(Debug, Default, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(default, deny_unknown_fields)]
 pub(super) struct MutatorsInput {
     pub(super) all: Leaf<OptionalOverride<RuleInput>>,
-    #[cfg_attr(feature = "schema", schemars(transform = solo_schema))]
     pub(super) solo: Leaf<OptionalOverride<RuleInput>>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(default, deny_unknown_fields)]
 pub(super) struct RuleInput {
-    #[cfg_attr(feature = "schema", schemars(range(min = 0, max = 1)))]
     chance: Leaf<f64>,
-    #[cfg_attr(feature = "schema", schemars(range(min = 1)))]
     count: Leaf<u32>,
     pool: Leaf<String>,
+    presets: Leaf<Vec<String>>,
+    choice_count: Leaf<u8>,
+    /// Seconds to pick a solo preset; defaults to 25 when choice_count is set.
+    timeout_seconds: Leaf<f32>,
     speed: Leaf<DrawValue>,
     gravity: Leaf<DrawValue>,
     /// Absolute server ground friction; all-player rules only.
     friction: Leaf<DrawValue>,
-}
-
-#[cfg(feature = "schema")]
-fn solo_schema(schema: &mut schemars::Schema) {
-    schema.insert("not".into(), serde_json::json!({"type":"object","required":["friction"]}));
-}
-
-#[cfg(feature = "schema")]
-pub(super) fn pool_schema(schema: &mut schemars::Schema) {
-    if let Some(pool) = schema.get_mut("additionalProperties").and_then(serde_json::Value::as_object_mut) {
-        pool.insert("uniqueItems".into(), true.into());
-    }
 }
 
 #[derive(Clone, Debug)]
@@ -82,12 +69,18 @@ impl Rules {
 }
 
 impl MutatorsInput {
-    pub(super) fn resolve(self, base: Option<&Rules>, pools: &MutatorPools) -> Result<Rules, String> {
+    pub(super) fn resolve(
+        self,
+        base: Option<&Rules>,
+        pools: &MutatorPools,
+        presets: &BTreeMap<String, crate::AbilityGroup>,
+    ) -> Result<Rules, String> {
         fn rule(
             input: Leaf<OptionalOverride<RuleInput>>,
             base: Option<&ConfiguredRule>,
             pools: &MutatorPools,
             scope: MutatorScope,
+            presets: &BTreeMap<String, crate::AbilityGroup>,
         ) -> Result<Option<ConfiguredRule>, String> {
             let input = match input.0 {
                 None => return Ok(base.cloned()),
@@ -106,7 +99,42 @@ impl MutatorsInput {
             if count == 0 {
                 return Err(format!("{prefix}.count must be positive"));
             }
+            if scope == MutatorScope::All && (input.presets.0.is_some() || input.choice_count.0.is_some()) {
+                return Err("mutators.all cannot select personal presets".into());
+            }
+            let choice_count = input.choice_count.0.or(base.and_then(|base| base.rule.choice_count));
+            if choice_count.is_some_and(|count| !(2..=4).contains(&count)) {
+                return Err(format!("{prefix}.choice_count must be between 2 and 4"));
+            }
+            if let Some(timeout) = input.timeout_seconds.0 {
+                if choice_count.is_none() {
+                    return Err(format!("{prefix}.timeout_seconds requires mutators.solo.choice_count"));
+                }
+                if !(0.1..=120.0).contains(&timeout) {
+                    return Err(format!("{prefix}.timeout_seconds must be in 0.1..=120"));
+                }
+            }
+            let timeout_seconds = input
+                .timeout_seconds
+                .0
+                .or(base.map(|base| base.rule.timeout_seconds))
+                .unwrap_or_else(crate::choice_timeout);
+            let chosen_presets = match input.presets.0 {
+                Some(ids) => Some(
+                    crate::PresetPool::resolve(ids, presets, usize::from(choice_count.unwrap_or(1)))
+                        .map_err(|error| format!("{prefix}.presets: {error}"))?,
+                ),
+                None => base.and_then(|base| base.rule.presets.clone()),
+            };
+            if let Some(count) = choice_count
+                && chosen_presets.as_ref().map_or(0, |pool| pool.iter().count()) < usize::from(count)
+            {
+                return Err(format!("{prefix}.choice_count needs at least {count} presets with positive weight"));
+            }
             let pool_name = input.pool.0.or_else(|| base.and_then(|base| base.pool.clone()));
+            if chosen_presets.is_some() && (pool_name.is_some() || count != 1) {
+                return Err(format!("{prefix}.presets cannot be combined with a legacy pool or a count other than 1"));
+            }
             let candidates = match &pool_name {
                 Some(name) => {
                     let pool = pools.get(name).ok_or_else(|| format!("{prefix}.pool references unknown pool {name:?}"))?;
@@ -115,6 +143,7 @@ impl MutatorsInput {
                     }
                     pool.clone()
                 }
+                None if chosen_presets.is_some() => Vec::new(),
                 None => scope.catalog().to_vec(),
             };
             let speed = input.speed.0.or_else(|| base.and_then(|base| base.rule.speed.clone()));
@@ -134,6 +163,9 @@ impl MutatorsInput {
                     chance,
                     count,
                     candidates,
+                    presets: chosen_presets,
+                    choice_count,
+                    timeout_seconds,
                     speed,
                     gravity,
                     friction,
@@ -142,8 +174,8 @@ impl MutatorsInput {
         }
 
         Ok(Rules {
-            all: rule(self.all, base.and_then(|base| base.all.as_ref()), pools, MutatorScope::All)?,
-            solo: rule(self.solo, base.and_then(|base| base.solo.as_ref()), pools, MutatorScope::Solo)?,
+            all: rule(self.all, base.and_then(|base| base.all.as_ref()), pools, MutatorScope::All, presets)?,
+            solo: rule(self.solo, base.and_then(|base| base.solo.as_ref()), pools, MutatorScope::Solo, presets)?,
         })
     }
 }

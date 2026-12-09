@@ -14,7 +14,8 @@ use crate::{
     game::{LivePlayer, live_entity_pointer},
     imomoe_native_base as native, s2sdk, suicide,
 };
-use funrounds_core::{Phase, PlayerTask, PotatoMine};
+use funrounds_core::v2::PotatoMineSettings;
+use funrounds_core::{Phase, PlayerTask};
 use plugify::{Str, Vec3};
 use std::collections::HashMap;
 
@@ -53,7 +54,7 @@ pub(super) fn probe() -> crate::capability::Probe {
     crate::capability::imports!(probe;
         __s2sdk_TraceLine, __s2sdk_GetGameTickCount, __s2sdk_GetEntityModelScale, __s2sdk_SetEntityModelScale,
         __s2sdk_GetClientActiveWeapon, __s2sdk_GetEntityClassname, __s2sdk_GetEntityOwner,
-        __s2sdk_GetEntityMoveType, __s2sdk_SetEntityMoveType, __s2sdk_GetEntityAbsVelocity, __s2sdk_SetEntityAbsVelocity,
+        __s2sdk_GetEntityMoveType, __s2sdk_SetEntityMoveType, __s2sdk_SetEntityAbsVelocity,
     );
     probe
 }
@@ -105,11 +106,11 @@ impl Movement {
     pub(crate) fn freeze(&mut self, pawn: i32) -> Result<(), Fault> {
         self.0 = Some(pawn);
         s2sdk::SetEntityMoveType(pawn, s2sdk::MoveType::None);
-        let zero = Vec3::default();
-        s2sdk::SetEntityAbsVelocity(pawn, &zero);
-        if s2sdk::GetEntityMoveType(pawn) != s2sdk::MoveType::None || s2sdk::GetEntityAbsVelocity(pawn) != zero {
-            return Err(Fault::mechanism(Mechanism::PotatoMine, "could not immobilize the mine pawn"));
+        if s2sdk::GetEntityMoveType(pawn) != s2sdk::MoveType::None {
+            self.0 = None;
+            return Err(Fault::operation("potato_mine.freeze", format!("could not immobilize mine pawn={pawn}")));
         }
+        s2sdk::SetEntityAbsVelocity(pawn, &Vec3::default());
         Ok(())
     }
 
@@ -140,18 +141,34 @@ struct Sample {
 }
 
 #[derive(Default)]
-pub(super) struct Samples {
+pub(super) struct State {
     tick: Option<i32>,
     time: f32,
     by_slot: HashMap<i32, Sample>,
+    next_blast: u64,
+    // A claimed blast can finish after its pawn dies, but not after its grant is revoked.
+    pending_blasts: HashMap<i32, (PlayerTask, u64)>,
+}
+
+impl State {
+    pub(super) fn cancel_blast(&mut self, task: PlayerTask) {
+        if self.pending_blasts.get(&task.player.slot).is_some_and(|(owner, _)| *owner == task) {
+            self.pending_blasts.remove(&task.player.slot);
+        }
+    }
+
+    fn blast_current(&self, blast: Blast) -> bool {
+        self.pending_blasts.get(&blast.source.slot) == Some(&(blast.task, blast.instance))
+    }
 }
 
 #[derive(Clone, Copy)]
 pub(crate) struct Blast {
     pub(super) source: LivePlayer,
     task: PlayerTask,
+    instance: u64,
     origin: Vec3,
-    settings: PotatoMine,
+    settings: PotatoMineSettings,
 }
 
 impl Blast {
@@ -165,9 +182,9 @@ impl Blast {
 
 impl Runtime {
     pub(super) fn update_potato_mines(&mut self, tick: i32, now: f32) -> Vec<EngineAction> {
-        let Some(settings) = self.controller.current_mode().and_then(|mode| mode.potato_mine) else {
+        if !self.demands("potato_mine") {
             return Vec::new();
-        };
+        }
         let phase = self.controller.phase();
         if tick < 0 || self.potato_mines.tick == Some(tick) || !self.classic_round() || !matches!(phase, Phase::Preparing | Phase::Running) {
             return Vec::new();
@@ -181,6 +198,7 @@ impl Runtime {
                 continue;
             };
             let Some(task) = self.combat_task(player) else { continue };
+            let mut settings = self.player_state(player).and_then(|state| state.mechanisms.potato_mine);
             let mut mine = false;
             let mut active_press = false;
             if let Some(effect) = self
@@ -189,16 +207,19 @@ impl Runtime {
                 .filter(|effect| effect.identity == task.player && effect.round == task.round && !effect.has_pending_loadout())
             {
                 mine = effect.mine_rooted();
-                let armed_at = effect.potato_mine.and_then(Fuse::armed_at);
+                if effect.mine_retiring() {
+                    settings = None;
+                }
+                let armed_at = settings.and(effect.potato_mine).and_then(Fuse::armed_at);
                 let armed_now = armed_at.is_some_and(|at| now >= at);
                 has_armed |= armed_now;
-                if armed_at.is_some() || (effect.potato_mine.is_none() && settings.team.matches(s2sdk::GetClientTeam(slot) as i32)) {
+                if armed_at.is_some() || (effect.potato_mine.is_none() && settings.is_some()) {
                     let input = native::GetLookAtWeaponButtonState(player.pawn_handle);
                     if effect.sample_mine_inspect(input) && phase == Phase::Running {
                         if mine {
                             active_press = armed_now;
                             has_active_press |= active_press;
-                        } else if effect.request_mine() {
+                        } else if !self.public_properties.scale_lease_active(player.pawn_handle) && effect.request_mine() {
                             actions.push(EngineAction::Presentation(task, player));
                         }
                     }
@@ -219,12 +240,13 @@ impl Runtime {
                 },
                 mine,
                 active_press,
+                settings,
             ));
         }
         if phase != Phase::Running {
             return actions;
         }
-        let teammates_friendly = if has_active_press || (has_armed && !settings.trigger_teammates) {
+        let teammates_friendly = if has_active_press || has_armed {
             match super::shooting::teammates_are_friendly() {
                 Ok(value) => value,
                 Err(error) => {
@@ -244,13 +266,11 @@ impl Runtime {
         } else {
             Some(!teammates_friendly)
         };
-        let previous = &self.potato_mines;
         let diagnostics = self.diagnostics();
+        let previous = &mut self.potato_mines;
         let mut armed = Vec::new();
-        for &(player, sample, mine, active_press) in &live {
-            if !mine {
-                continue;
-            }
+        for &(player, sample, mine, active_press, settings) in &live {
+            let Some(settings) = settings.filter(|_| mine) else { continue };
             let fuse = self
                 .effects
                 .get_mut(&player.slot)
@@ -286,6 +306,7 @@ impl Runtime {
             let mut blast = Blast {
                 source: player,
                 task: sample.task,
+                instance: previous.next_blast,
                 origin,
                 settings,
             };
@@ -307,6 +328,8 @@ impl Runtime {
             };
             if let Some((kind, other)) = trigger {
                 fuse.claim();
+                previous.next_blast = previous.next_blast.wrapping_add(1);
+                previous.pending_blasts.insert(player.slot, (blast.task, blast.instance));
                 actions.push(EngineAction::PotatoMine(blast));
                 if diagnostics {
                     crate::logging::emit!(
@@ -320,11 +343,9 @@ impl Runtime {
                 }
             }
         }
-        self.potato_mines = Samples {
-            tick: Some(tick),
-            time: now,
-            by_slot: live.into_iter().map(|(player, sample, ..)| (player.slot, sample)).collect(),
-        };
+        previous.tick = Some(tick);
+        previous.time = now;
+        previous.by_slot = live.into_iter().map(|(player, sample, ..)| (player.slot, sample)).collect();
         for slot in armed {
             self.say(slot, "potato_mine.armed", &[]);
         }
@@ -334,6 +355,7 @@ impl Runtime {
     pub(super) fn potato_blast_current(&self, blast: Blast) -> bool {
         let source = blast.source;
         self.classic_round()
+            && self.potato_mines.blast_current(blast)
             && self.controller.phase() == Phase::Running
             && self.controller.generation() == blast.task.round
             && self.players.validates_connection(blast.task.player)
@@ -406,12 +428,21 @@ pub(crate) fn execute(blast: Blast) {
     if !engine_action_current(&action) {
         return;
     }
+    execute_claimed(blast, &action);
+    if let Some(runtime) = RUNTIME.lock().unwrap_or_else(|p| p.into_inner()).as_mut()
+        && runtime.potato_mines.blast_current(blast)
+    {
+        runtime.potato_mines.cancel_blast(blast.task);
+    }
+}
+
+fn execute_claimed(blast: Blast, action: &EngineAction) {
     let source = blast.source;
     let origin = blast.origin;
     match suicide::spawn_feedback_at(source.pawn_handle, origin, suicide::EXPLOSION_PARTICLE) {
         Ok(handle) => {
             let tracked = RUNTIME.lock().unwrap_or_else(|p| p.into_inner()).as_mut().is_some_and(|runtime| {
-                callbacks_active() && runtime.action_valid(&action) && runtime.track_suicide_feedback(handle, s2sdk::GetGameTime())
+                callbacks_active() && runtime.action_valid(action) && runtime.track_suicide_feedback(handle, s2sdk::GetGameTime())
             });
             if tracked {
                 suicide::play_explosion_sound(handle);
@@ -428,7 +459,7 @@ pub(crate) fn execute(blast: Blast) {
         ),
     }
     for slot in 0..s2sdk::GetMaxClients() {
-        if !engine_action_current(&action) {
+        if !engine_action_current(action) {
             return;
         }
         let Some(target) = LivePlayer::resolve(slot).filter(|target| *target != source) else {
@@ -438,7 +469,7 @@ pub(crate) fn execute(blast: Blast) {
             hit(source, target, amount, false);
         }
     }
-    if engine_action_current(&action) && LivePlayer::resolve(source.slot) == Some(source) {
+    if engine_action_current(action) && LivePlayer::resolve(source.slot) == Some(source) {
         hit(source, source, (s2sdk::GetClientHealth(source.slot).max(1) as f32) * 10.0, true);
     }
 }
@@ -464,7 +495,7 @@ mod tests {
         let mut players = funrounds_core::PlayerTracker::default();
         players.connect(0);
         let task = PlayerTask {
-            round: funrounds_core::RoundController::new(None, Default::default()).unwrap().generation(),
+            round: funrounds_core::v2::RoundController::new(None, Default::default()).unwrap().generation(),
             player: players.spawn(0, 0, 1).unwrap(),
         };
         let mine = Sample {

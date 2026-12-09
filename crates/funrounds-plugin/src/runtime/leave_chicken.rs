@@ -22,13 +22,13 @@ pub(super) fn capability(reasons: &mut Vec<String>) -> bool {
 pub(super) struct State {
     owned: Vec<i32>,
     retired: Vec<i32>,
-    timed: Vec<(i32, f32)>,
+    timed: Vec<(PlayerTask, i32, f32)>,
 }
 
 impl State {
     pub(super) fn retire(&mut self) {
         self.retired.append(&mut self.owned);
-        self.retired.extend(self.timed.drain(..).map(|(handle, _)| handle));
+        self.retired.extend(self.timed.drain(..).map(|(_, handle, _)| handle));
     }
 
     pub(super) fn is_clean(&self) -> bool {
@@ -40,19 +40,13 @@ impl State {
     }
 
     pub(super) fn expire(&mut self, now: f32) {
-        for (handle, until) in self
+        for (_, handle, until) in self
             .timed
-            .extract_if(.., |(handle, until)| !s2sdk::IsValidEntHandle(*handle) || now >= *until)
+            .extract_if(.., |(_, handle, until)| !s2sdk::IsValidEntHandle(*handle) || now >= *until)
         {
             if now >= until {
                 self.retired.push(handle);
             }
-        }
-    }
-
-    pub(super) fn cancel_timed(&mut self, handle: i32) {
-        if let Some((handle, _)) = self.timed.extract_if(.., |(owned, _)| *owned == handle).next() {
-            self.retired.push(handle);
         }
     }
 }
@@ -72,25 +66,58 @@ fn world_chickens() -> Vec<i32> {
     handles
 }
 
-pub(super) fn nearby(state: &State, anchor: LivePlayer, config: WorldChicken, phase: f32) -> Option<Vec3> {
-    let chickens = world_chickens();
-    let owned = state.timed.iter().filter(|(handle, _)| chickens.binary_search(handle).is_ok()).count();
-    if owned >= config.max_owned.get() as usize || chickens.len() >= config.max_total_world.get() as usize {
-        return None;
+impl State {
+    fn has_budget(&self, owner: PlayerTask, config: WorldChicken, chickens: &[i32]) -> bool {
+        let owned = self
+            .timed
+            .iter()
+            .filter(|(task, handle, _)| {
+                task.round == owner.round && task.player.same_connection(owner.player) && chickens.binary_search(handle).is_ok()
+            })
+            .count();
+        owned < config.max_owned.get() as usize && chickens.len() < config.max_total_world.get() as usize
     }
-    spatial_transfer::chicken_ring(anchor, config.placement, phase, &chickens)
+
+    pub(super) fn placement(
+        &self,
+        owner: PlayerTask,
+        anchor: LivePlayer,
+        corpse_origin: Option<Vec3>,
+        config: WorldChicken,
+        phase: f32,
+    ) -> Option<Vec3> {
+        let chickens = world_chickens();
+        if !self.has_budget(owner, config, &chickens) {
+            return None;
+        }
+        spatial_transfer::chicken_ring(anchor, corpse_origin, config.placement, phase, &chickens)
+    }
 }
 
-pub(super) fn spawn_near(anchor: LivePlayer, at: Vec3, config: WorldChicken, current: impl Fn(&super::Runtime) -> bool) -> Result<i32, String> {
-    let chickens = world_chickens();
-    if chickens.len() >= config.max_total_world.get() as usize {
-        return Err("world chicken budget exhausted".into());
+pub(super) fn spawn_near(
+    owner: PlayerTask,
+    anchor: LivePlayer,
+    corpse_origin: Option<Vec3>,
+    config: WorldChicken,
+    phase: f32,
+    current: impl Fn(&super::Runtime) -> bool,
+) -> Result<i32, String> {
+    let at = {
+        let lock = RUNTIME.lock().unwrap_or_else(|p| p.into_inner());
+        lock.as_ref()
+            .filter(|rt| current(rt))
+            .and_then(|rt| rt.leave_chicken.placement(owner, anchor, corpse_origin, config, phase))
     }
-    spatial_transfer::chicken_anchor(anchor, at, &chickens)?;
+    .ok_or("world chicken budget, participant or placement unavailable")?;
     let handle = chicken_entities::spawn(at)?;
     let mut lock = RUNTIME.lock().unwrap_or_else(|p| p.into_inner());
-    if let Some(rt) = lock.as_mut().filter(|rt| current(rt)) {
-        rt.leave_chicken.timed.push((handle, s2sdk::GetGameTime() + config.ttl_seconds));
+    let mut chickens = world_chickens();
+    chickens.retain(|&existing| existing != handle);
+    if let Some(rt) = lock
+        .as_mut()
+        .filter(|rt| current(rt) && rt.leave_chicken.has_budget(owner, config, &chickens))
+    {
+        rt.leave_chicken.timed.push((owner, handle, s2sdk::GetGameTime() + config.ttl_seconds));
         if rt.diagnostics() {
             let at: [f32; 3] = at.into();
             crate::logging::emit!(Debug, "chicken", "world_chicken near={} handle={handle} origin={at:?}", anchor.slot);
@@ -99,7 +126,7 @@ pub(super) fn spawn_near(anchor: LivePlayer, at: Vec3, config: WorldChicken, cur
     } else {
         drop(lock);
         chicken_entities::remove(handle);
-        Err("world chicken participant changed during spawn".into())
+        Err("world chicken participant or budget changed during spawn".into())
     }
 }
 

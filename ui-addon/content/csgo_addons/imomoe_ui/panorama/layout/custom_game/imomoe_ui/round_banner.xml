@@ -1,0 +1,20 @@
+<root>
+	<styles>
+		<include src="s2r://panorama/styles/custom_game/imomoe_ui/round_banner.vcss_c" />
+	</styles>
+	<Panel class="rb-screen" hittest="false">
+		<Panel id="BannerRoot" class="rb-card hidden" hittest="false">
+			<Panel class="rb-accent" hittest="false" />
+			<Panel class="rb-body" hittest="false">
+				<Panel class="rb-top" hittest="false">
+					<Label id="BannerBadge" class="rb-badge" hittest="false" text="{s:banner_badge}" />
+					<Label id="BannerMeta" class="rb-meta hidden" hittest="false" text="{s:banner_meta}" />
+				</Panel>
+				<Label id="BannerTitle" class="rb-title" hittest="false" text="{s:banner_title}" />
+				<Label id="BannerDesc" class="rb-desc hidden" hittest="false" text="{s:banner_desc}" />
+				<Label id="BannerGrant" class="rb-grant hidden" hittest="false" text="{s:banner_grant}" />
+				<Label id="BannerHint" class="rb-hint hidden" hittest="false" text="{s:banner_hint}" />
+			</Panel>
+		</Panel>
+	</Panel>
+</root>

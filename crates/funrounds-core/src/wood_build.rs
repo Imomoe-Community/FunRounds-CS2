@@ -5,7 +5,6 @@ use serde::Deserialize;
 use std::num::NonZeroU16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct WoodBuild {
     /// Successful placements available to each player per round or warmup, shared across respawns.

@@ -99,7 +99,13 @@ fn boss_battle_strengthening_writes_computed_health_and_only_native_armor() {
         PLAYER_TEST_ARMOR[0].store(100, Relaxed);
         PLAYER_TEST_ARMOR[1].store(100, Relaxed);
         let mode = runtime.controller.current_mode().unwrap();
-        let roles = BossBattleRound::select(mode.boss_battle.unwrap(), &[200, 500], &mut runtime.rng).unwrap();
+        let roles = BossBattleRound::select_roles(
+            mode.world.boss_battle.as_ref().unwrap().count,
+            mode.world.boss_battle.as_ref().unwrap().post_boss_outcome,
+            &[200, 500],
+            &mut runtime.rng,
+        )
+        .unwrap();
         let boss = if roles.is_boss(200) { 2 } else { 5 };
         runtime.seed_boss_fight_fixture(roles);
         let generation = runtime.controller.generation();
@@ -176,6 +182,17 @@ fn aura_and_regeneration_heal_both_players_once_per_interval() {
             runtime.settle_regeneration(1.1);
         }
         assert_eq!((s2sdk::GetClientHealth(2), s2sdk::GetClientHealth(5)), (95, 95));
+        if !run {
+            TAKEOVER_HEALTH.store(90, Relaxed);
+            PEER_HEALTH.store(90, Relaxed);
+            TAKEOVER_PAWN_CONTROLLER.store(107, Relaxed);
+            assert_eq!(LivePlayer::resolve(2).unwrap().pawn_handle, 200);
+            runtime.settle_regeneration(2.0);
+            assert_eq!((s2sdk::GetClientHealth(2), s2sdk::GetClientHealth(5)), (90, 95));
+            TAKEOVER_PAWN_CONTROLLER.store(102, Relaxed);
+            runtime.settle_regeneration(2.1);
+            assert_eq!((s2sdk::GetClientHealth(2), s2sdk::GetClientHealth(5)), (95, 95));
+        }
         assert_eq!(runtime.faults.capabilities(), original);
         assert_active(&runtime, round);
     }
@@ -205,13 +222,14 @@ fn hit_rewards_settle_once_for_each_attacker_and_reset_on_round_change() {
     }
     let _lock = crate::NATIVE_IMPORT_TEST.lock().unwrap();
     for (combat, lifesteal) in [
-        (r#""lifesteal":true"#, true),
+        (r#""mechanisms":{"lifesteal":true}"#, true),
         (
-            r#""damage":{"random":{"tiers":[{"weight":1,"kind":"attacker_heal","min":1,"max":1}]}}"#,
+            r#""modifiers":{"random_damage":{"tiers":[{"weight":1,"kind":"attacker_heal","min":1,"max":1}]}}"#,
             false,
         ),
     ] {
-        let source = format!(r#"{{"modes":[{{"id":"composed","enabled":true,"name":"C","description":"C","combat":{{{combat}}}}}]}}"#);
+        let source =
+            format!(r#"{{"schema_version":2,"modes":[{{"id":"composed","enabled":true,"name":"C","description":"C","base":{{{combat}}}}}]}}"#);
         let (mut rt, _imports) = composed_runtime(&source);
         add_composed_second(&mut rt);
         let _sdk = unsafe {
@@ -241,7 +259,13 @@ fn hit_rewards_settle_once_for_each_attacker_and_reset_on_round_change() {
                     settled
                 })
             };
-            assert_eq!(settled, Some(attacker));
+            assert_eq!(
+                settled,
+                Some(attacker),
+                "lifesteal={lifesteal}, state={:?}, faults={}",
+                rt.life_state(attacker).map(|state| state.mechanisms.lifesteal),
+                rt.faults.reasons()
+            );
             assert_active(&rt, round);
         }
         assert_eq!((s2sdk::GetClientHealth(2), s2sdk::GetClientHealth(5)), (52, 97));
@@ -331,7 +355,23 @@ fn cash_batches_skip_one_missing_account_and_reject_an_unreadable_shared_limit()
     PEER_CASH.store(1000, Relaxed);
     BAD_LIMIT.store(false, Relaxed);
     let round = runtime.controller.generation();
-    runtime.money_income = Some((round, runtime.controller.current_mode().unwrap().money_income.unwrap(), 1.0));
+    let settings = super::test_mode_state(runtime.controller.current_mode().unwrap())
+        .mechanisms
+        .money_income
+        .unwrap();
+    for slot in [2, 5] {
+        runtime.money_income.insert(
+            slot,
+            (
+                funrounds_core::PlayerTask {
+                    round,
+                    player: runtime.players.identity(slot).unwrap(),
+                },
+                settings,
+                1.0,
+            ),
+        );
+    }
     TIME.store(1f32.to_bits(), Relaxed);
     runtime.update_money_income();
     runtime.update_money_income();
@@ -348,6 +388,11 @@ fn cash_batches_skip_one_missing_account_and_reject_an_unreadable_shared_limit()
 
     TAKEOVER_PAWN.store(200, Relaxed);
     TAKEOVER_SECOND_PAWN.store(500, Relaxed);
+    capture_test_life(&mut runtime, 2);
+    capture_test_life(&mut runtime, 5);
+    for (_, _, deadline) in runtime.money_income.values_mut() {
+        *deadline = 6.0;
+    }
     BAD_LIMIT.store(true, Relaxed);
     TIME.store(6f32.to_bits(), Relaxed);
     runtime.update_money_income();
@@ -429,7 +474,6 @@ fn temporary_chicken_rejects_ghost_targets_not_non_ghost_teammates() {
                 s2sdk::__s2sdk_GetClientTeam = takeover_team;
             }
         };
-        let mode = runtime.controller.current_mode().unwrap();
-        assert_eq!(runtime.effects[&2].can_become_timed_chicken(mode), permitted, "{team}");
+        assert_eq!(runtime.effects[&2].can_become_timed_chicken(false), permitted, "{team}");
     }
 }

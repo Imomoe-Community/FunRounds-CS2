@@ -85,16 +85,23 @@ impl Config {
                     ));
                 }
             }
-            if mode
-                .boss_abilities
-                .as_ref()
-                .is_some_and(|pool| pool.groups().any(|group| group.ghost.is_some()))
-                && mode.translucent
-            {
+            if mode.grants(|group| group.ghost.is_some()) && mode.translucent {
                 return Err(format!(
                     "{}: the Ghost skill group shares player render ownership with translucent and chicken_pose",
                     mode.id
                 ));
+            }
+            if mode.grants(|group| group.body_scale.is_some()) && mode.potato_mine.is_some() {
+                return Err(format!("{}: body_scale and potato_mine share the same pawn model scale", mode.id));
+            }
+            if mode.grants(|group| group.silent_footsteps) && mode.can_turn_players_into_chickens() {
+                return Err(format!(
+                    "{}: silent_footsteps and chicken form share the same native footsteps target",
+                    mode.id
+                ));
+            }
+            if mode.grants(|group| group.revive_once.is_some()) && mode.boss_battle.is_some() {
+                return Err(format!("{}: revive_once cannot override boss_battle elimination", mode.id));
             }
             if mode.inferno_damage.is_some_and(|damage| !damage.is_finite() || damage < 0.0) {
                 return Err(format!("{}: inferno_damage must be finite and nonnegative", mode.id));
@@ -241,7 +248,7 @@ impl Config {
                     return Err(format!("{}: ghost and translucent cannot be combined", mode.id));
                 }
             }
-            if !crate::recipes::valid_id(&mode.id) {
+            if !valid_ascii_id(&mode.id) {
                 return Err("mode id must contain ASCII letters, digits, '_' or '-'".into());
             }
             if (mode.name.trim().is_empty() && mode.name_key.is_none()) || (mode.description.trim().is_empty() && mode.description_key.is_none()) {

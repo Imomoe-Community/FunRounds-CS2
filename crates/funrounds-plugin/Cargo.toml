@@ -11,8 +11,11 @@ crate-type = ["cdylib"]
 
 [dependencies]
 chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
-funrounds-core = { path = "../funrounds-core" }
+funrounds-core = { path = "../funrounds-core", default-features = false }
 plugify.workspace = true
-rand.workspace = true
+rand = { workspace = true, features = ["sys_rng"] }
 serde.workspace = true
 serde_json.workspace = true
+
+[dev-dependencies]
+funrounds-core = { path = "../funrounds-core", features = ["legacy-v1-migrate"] }

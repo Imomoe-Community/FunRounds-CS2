@@ -1,4 +1,7 @@
 # TextMsg award and score keys matched against the first param string.
+# Compare these exact values against TextMsg's first repeated string argument.
+# SourceMod names that field "params"; the pinned CS2 protobuf field is "param".
+# These are award/score notices only; no purchase-failure key was found in this source.
 #Player_Cash_Award_Bomb_Defused
 #Player_Cash_Award_Bomb_Planted
 #Player_Cash_Award_Damage_Hostage

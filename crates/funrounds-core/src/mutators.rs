@@ -1,7 +1,8 @@
 // Copyright (C) 2026 Mai Ooizumi
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-use crate::{Capabilities, Mode};
+use crate::{Capabilities, Mode, SelfPush};
+#[cfg(test)]
 use rand::{
     Rng, RngExt,
     seq::{IndexedRandom, SliceRandom},
@@ -10,7 +11,6 @@ use serde::Deserialize;
 use std::fmt;
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum Mutator {
     BigHead,
@@ -61,12 +61,14 @@ pub enum MutatorSkip {
 }
 
 /// Skipping one candidate continues the draw; an unsafe shared state ends it immediately.
+#[cfg(test)]
 #[derive(Debug)]
 pub enum MutatorFailure<E> {
     Skip(MutatorSkip),
     Abort(E),
 }
 
+#[cfg(test)]
 impl<E> From<MutatorSkip> for MutatorFailure<E> {
     fn from(reason: MutatorSkip) -> Self {
         Self::Skip(reason)
@@ -94,7 +96,10 @@ impl Mutator {
         let (conflict, available) = match self {
             Self::BigHead => (mode.big_head.is_some() || mode.can_turn_players_into_chickens(), caps.big_head),
             Self::SelfPush => (
-                mode.self_push.enabled() || mode.wall_hang || mode.grapple.is_some() || mode.grants(|group| group.grapple.is_some()),
+                mode.self_push != SelfPush::Preference(false)
+                    || mode.wall_hang
+                    || mode.grapple.is_some()
+                    || mode.grants(|group| group.grapple.is_some()),
                 caps.self_push,
             ),
             Self::GroundAcceleration => (
@@ -127,26 +132,25 @@ pub struct MutatorRule {
     pub chance: f64,
     pub count: u32,
     pub candidates: Vec<Mutator>,
+    pub presets: Option<crate::PresetPool>,
+    pub choice_count: Option<u8>,
+    pub timeout_seconds: f32,
     pub(crate) speed: Option<DrawValue>,
     pub(crate) gravity: Option<DrawValue>,
     pub(crate) friction: Option<DrawValue>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(untagged)]
 pub(crate) enum DrawValue {
-    Fixed(#[cfg_attr(feature = "schema", schemars(range(min = 0)))] f32),
-    Ranges(#[cfg_attr(feature = "schema", schemars(length(min = 1)))] Vec<WeightedRange>),
+    Fixed(f32),
+    Ranges(Vec<WeightedRange>),
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub(crate) struct WeightedRange {
-    #[cfg_attr(feature = "schema", schemars(range(min = 0)))]
     min: f32,
-    #[cfg_attr(feature = "schema", schemars(range(min = 0)))]
     max: f32,
     #[serde(default = "unit_weight")]
     weight: u32,
@@ -172,6 +176,7 @@ impl DrawValue {
         }
     }
 
+    #[cfg(test)]
     fn sample(&self, rng: &mut impl Rng) -> f32 {
         match self {
             Self::Fixed(value) => *value,
@@ -187,6 +192,7 @@ impl DrawValue {
     }
 }
 
+#[cfg(test)]
 #[derive(Debug, PartialEq, Eq)]
 pub enum MutatorDraw<T> {
     Disabled,
@@ -198,15 +204,7 @@ pub enum MutatorDraw<T> {
     },
 }
 
-impl<T> MutatorDraw<T> {
-    pub fn picked(&self, candidate: Mutator) -> Option<&T> {
-        match self {
-            Self::Rolled { picked, .. } => picked.iter().find(|(ability, _)| *ability == candidate).map(|(_, value)| value),
-            _ => None,
-        }
-    }
-}
-
+#[cfg(test)]
 impl MutatorRule {
     /// Friction is an absolute server coefficient; speed and gravity are player multipliers.
     pub fn sample_value(&self, candidate: Mutator, rng: &mut impl Rng) -> Option<f32> {
@@ -275,6 +273,9 @@ mod tests {
     fn draw_stops_on_miss_and_fills_only_with_distinct_admitted_candidates() {
         let mut rng = StdRng::seed_from_u64(7);
         let mut rule = MutatorRule {
+            presets: None,
+            choice_count: None,
+            timeout_seconds: crate::choice_timeout(),
             chance: 0.0,
             count: 2,
             candidates: vec![BigHead, GroundAcceleration],

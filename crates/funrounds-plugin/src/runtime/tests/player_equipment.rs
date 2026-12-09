@@ -2,10 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 use super::*;
-use crate::{
-    commands::Command,
-    effects::{Effect, equipment},
-};
+use crate::{commands::Command, effects::equipment};
 use funrounds_core::{Capabilities, NextMode, RoundGeneration};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering::Relaxed};
 
@@ -115,8 +112,8 @@ fn refill_rejection_across_two_players_and_a_missing_shared_listener() {
             let player = LivePlayer::resolve(slot).unwrap();
             let task = rt.combat_task(player).unwrap();
             let mode = rt.controller.current_mode().unwrap();
-            let life = funrounds_core::CombatLife::new(mode, 0.0, &mut rt.rng);
-            let effect = Effect::capture(player, task.player, task.round, mode, life.attributes()).unwrap();
+            let life = super::test_combat_life(mode, 0.0, &mut rt.rng);
+            let effect = super::test_effect(player, task.player, task.round, mode, life.attributes()).unwrap();
             rt.effects.insert(slot, effect);
             rt.combat.lives.insert(slot, (task, life));
             let (id, _) = rt.equipment_lifecycle.queue(task, player, equipment::GrenadeKind::Flash);
@@ -185,7 +182,7 @@ fn refill_rejection_across_two_players_and_a_missing_shared_listener() {
             .unwrap_err()
             .contains("grenade_replenishment")
     );
-    assert!(rt.command(Command::Status, -1).unwrap().contains("grenade_replenishment: false"));
+    assert!(rt.command(Command::Status, -1).unwrap().contains("grenade_replenishment"));
     assert_next(&mut rt, "plain");
 }
 
@@ -199,8 +196,7 @@ fn births(rt: &mut Runtime, equipment: &[&str]) -> [EngineAction; 2] {
         rt.controllers.insert(slot, player.controller_handle);
         rt.players.spawn(slot, 2, player.pawn_handle as u32).unwrap();
         let task = rt.combat_task(player).unwrap();
-        let life = funrounds_core::CombatLife::new(rt.controller.current_mode().unwrap(), 0.0, &mut rt.rng);
-        rt.combat.lives.insert(slot, (task, life));
+        rt.prepare_birth(task);
         EngineAction::Loadout(task, player, equipment.iter().map(|name| (*name).to_owned()).collect())
     })
 }
@@ -462,11 +458,15 @@ fn kill_upgrade_selection_failure_keeps_peer_upgrade_and_restores_only_its_own_w
             };
             let mode = rt.controller.current_mode().unwrap();
             let attributes = rt.combat.lives[&player.slot].1.attributes();
-            rt.effects
-                .insert(player.slot, Effect::capture(player, task.player, task.round, mode, attributes).unwrap());
+            rt.effects.insert(
+                player.slot,
+                super::test_effect(player, task.player, task.round, mode, attributes).unwrap(),
+            );
         }
-        rt.kill_loadout(2, 3, "glock", None);
-        rt.kill_loadout(3, 2, "glock", None);
+        let task = rt.combat_task(LivePlayer::resolve(2).unwrap()).unwrap();
+        rt.queue_rule_weapon_upgrade(task, super::test_upgrade_plan(rt.controller.current_mode().unwrap()), None, false);
+        let task = rt.combat_task(LivePlayer::resolve(3).unwrap()).unwrap();
+        rt.queue_rule_weapon_upgrade(task, super::test_upgrade_plan(rt.controller.current_mode().unwrap()), None, false);
         let actions = std::mem::take(&mut rt.engine_actions);
         assert_eq!(actions.len(), 2);
         *crate::RUNTIME.lock().unwrap() = Some(rt);
@@ -505,10 +505,7 @@ fn kill_upgrade_selection_failure_keeps_peer_upgrade_and_restores_only_its_own_w
 
 #[test]
 fn committed_births_survive_one_players_camera_creation_failure() {
-    use crate::{
-        runtime::leases::{InputKey, Resource},
-        s2sdk,
-    };
+    use crate::{runtime::leases::Resource, s2sdk};
     use std::sync::Mutex;
 
     #[derive(Default)]
@@ -710,9 +707,8 @@ fn committed_births_survive_one_players_camera_creation_failure() {
             continue;
         }
 
-        let source = r#"{"modes":[{"id":"chicken","enabled":true,"name":"C","description":"C",
-            "loadout":{"give_weapons":"none","give_knife":"none"},"stats":{"health":100,"armor":100},
-            "abilities":{"chicken_pose":true}}]}"#;
+        let source = r#"{"schema_version":2,"modes":[{"id":"chicken","enabled":true,"name":"C","description":"C",
+            "base":{"modifiers":{"health":100,"armor":100},"mechanisms":{"chicken_pose":true}}}]}"#;
         let mut rt = running_chicken_runtime_with_capabilities(source, "chicken", Capabilities { chicken_pose: true, ..caps });
         let generation = rt.controller.generation();
         let [a, _] = births(&mut rt, &[]);
@@ -721,7 +717,13 @@ fn committed_births_survive_one_players_camera_creation_failure() {
         *crate::RUNTIME.lock().unwrap() = Some(rt);
         crate::process_loadout_action(a);
         let mut rt = crate::RUNTIME.lock().unwrap().take().unwrap();
-        assert_eq!(CREATE_ATTEMPTS.load(Relaxed), attempts + 1);
+        assert_eq!(
+            CREATE_ATTEMPTS.load(Relaxed),
+            attempts + 1,
+            "state={:?} faults={}",
+            rt.effects[&2].state.mechanisms.chicken_pose,
+            rt.faults.reasons()
+        );
         assert!(rt.effects[&2].equipment_restored());
         assert!(rt.effects[&2].recipe_resource_free(Resource::Camera));
         assert!(rt.effects[&2].recipe_resource_free(Resource::RenderTransmit));
@@ -746,10 +748,7 @@ fn committed_births_survive_one_players_camera_creation_failure() {
         let [EngineAction::Loadout(task, player, _), _] = births(&mut rt, &[]) else {
             unreachable!()
         };
-        let mode = rt.controller.current_mode().unwrap();
-        let attributes = rt.combat.lives[&2].1.attributes();
-        let effect = Effect::capture(player, task.player, generation, mode, attributes).unwrap();
-        rt.effects.insert(2, effect);
+        super::capture_test_life(&mut rt, player.slot);
 
         // A new input may try again, but both failure variants give back only the leases they did not use.
         for partial in [false, true] {
@@ -765,12 +764,7 @@ fn committed_births_survive_one_players_camera_creation_failure() {
             assert_eq!(VIEW_A.load(Relaxed), -1);
             assert_eq!(CREATE_ATTEMPTS.load(Relaxed), attempts + 1);
             assert_eq!(effect.recipe_resource_free(Resource::Camera), !partial);
-            for resource in [
-                Resource::InputKey(InputKey::Inspect),
-                Resource::RenderTransmit,
-                Resource::FireGate,
-                Resource::Movement,
-            ] {
+            for resource in [Resource::InspectKey, Resource::RenderTransmit, Resource::FireGate, Resource::Movement] {
                 assert!(effect.recipe_resource_free(resource), "{resource:?} was never used");
             }
             assert!(!rt.target_attack_callback_attempted);

@@ -93,7 +93,7 @@ fn capture_mine_effect(runtime: &mut Runtime, slot: i32) -> crate::effects::Effe
     let mode = runtime.controller.current_mode().unwrap().clone();
     let player = LivePlayer::resolve(slot).unwrap();
     let task = runtime.combat_task(player).unwrap();
-    crate::effects::Effect::capture(player, task.player, task.round, &mode, mode.sample_attributes(&mut runtime.rng)).unwrap()
+    super::test_effect(player, task.player, task.round, &mode, super::test_attributes(&mode, &mut runtime.rng)).unwrap()
 }
 
 #[test]
@@ -210,7 +210,7 @@ fn potato_mine_uses_fresh_knife_inspect_and_releases_movement_and_weapon_on_exit
     TAKEOVER_CONTROLLER_HANDLE.store(102, Relaxed);
     TAKEOVER_PAWN_CONTROLLER.store(102, Relaxed);
 
-    for exit in ["death", "round end", "disconnect", "clear", "partial write fault"] {
+    for exit in ["death", "round end", "disconnect", "clear", "overlay revocation", "velocity refusal"] {
         TAKEOVER_PLAYER_ALIVE.store(true, Relaxed);
         TAKEOVER_LIFE_STATE.store(0, Relaxed);
         TAKEOVER_HEALTH.store(100, Relaxed);
@@ -218,7 +218,13 @@ fn potato_mine_uses_fresh_knife_inspect_and_releases_movement_and_weapon_on_exit
         *DEADLINES.lock().unwrap() = [[90, 92], [100, 104]];
         *VELOCITY.lock().unwrap() = plugify::Vec3 { x: 10.0, y: 20.0, z: 30.0 };
         let mut runtime = mine_runtime(false);
-        assert!(!runtime.controller.current_mode().unwrap().potato_mine.unwrap().trigger_teammates);
+        assert!(
+            !super::test_mode_state(runtime.controller.current_mode().unwrap())
+                .mechanisms
+                .potato_mine
+                .unwrap()
+                .trigger_teammates
+        );
         let key = runtime.controller.round_key(2);
         assert!(runtime.controller.start_round(key, false, &mut runtime.rng));
         let effect = capture_mine_effect(&mut runtime, 2);
@@ -251,37 +257,47 @@ fn potato_mine_uses_fresh_knife_inspect_and_releases_movement_and_weapon_on_exit
         INSPECT.store(1, Relaxed);
         assert!(matches!(runtime.update_potato_mines(9, 9.0).as_slice(), [EngineAction::Presentation(_, player)] if player.slot == 2));
 
-        ACCEPT_VELOCITY.store(exit != "partial write fault", Relaxed);
-        let result = runtime.effects.get_mut(&2).unwrap().root_mine_movement_fixture(9.0, 1.0);
+        ACCEPT_VELOCITY.store(exit != "velocity refusal", Relaxed);
+        runtime.effects.get_mut(&2).unwrap().root_mine_movement_fixture(9.0, 1.0).unwrap();
         assert!(FROZEN.load(Relaxed), "{exit}");
-        if exit == "partial write fault" {
-            runtime.handle_fault(result.unwrap_err());
-        } else {
-            result.unwrap();
-            assert_eq!(*VELOCITY.lock().unwrap(), plugify::Vec3::default());
-            assert!(runtime.blocks_target_attack(200));
-            let mode = runtime.controller.current_mode().unwrap().clone();
-            let round = runtime.controller.generation();
-            let effect = runtime.effects.get_mut(&2).unwrap();
-            effect.update_view(&mode, 9.5, round).unwrap();
-            let blocked = i64::from(unsafe { takeover_tick() }) + 256;
-            assert_eq!(DEADLINES.lock().unwrap()[0], [blocked; 2]);
-            WEAPON.store(124, Relaxed);
-            effect.release_inactive_weapon_gates(Some(&mode), round, 9.5).unwrap();
-            effect.update_view(&mode, 9.5, round).unwrap();
-            assert_eq!(*DEADLINES.lock().unwrap(), [[90, 92], [blocked; 2]]);
-            match exit {
-                "death" => {
-                    TAKEOVER_PLAYER_ALIVE.store(false, Relaxed);
-                    TAKEOVER_LIFE_STATE.store(2, Relaxed);
-                    runtime.track_player_death(2);
-                    runtime.retire_effect(2);
-                }
-                "round end" => runtime.cleanup_round_effects(true),
-                "disconnect" => runtime.forget_player(2),
-                "clear" => runtime.cleanup_effects(false),
-                _ => unreachable!(),
+        let expected = if exit == "velocity refusal" { [10.0, 20.0, 30.0] } else { [0.0; 3] };
+        assert_eq!(*VELOCITY.lock().unwrap(), plugify::Vec3::from(expected));
+        assert!(runtime.blocks_target_attack(200));
+        let round = runtime.controller.generation();
+        let effect = runtime.effects.get_mut(&2).unwrap();
+        effect.update_view(9.5, round).unwrap();
+        let blocked = i64::from(unsafe { takeover_tick() }) + 256;
+        assert_eq!(DEADLINES.lock().unwrap()[0], [blocked; 2]);
+        WEAPON.store(124, Relaxed);
+        effect.release_inactive_weapon_gates(round, 9.5).unwrap();
+        effect.update_view(9.5, round).unwrap();
+        assert_eq!(*DEADLINES.lock().unwrap(), [[90, 92], [blocked; 2]]);
+        match exit {
+            "death" => {
+                TAKEOVER_PLAYER_ALIVE.store(false, Relaxed);
+                TAKEOVER_LIFE_STATE.store(2, Relaxed);
+                runtime.track_player_death(2);
+                runtime.retire_effect(2);
             }
+            "round end" => runtime.cleanup_round_effects(true),
+            "disconnect" => runtime.forget_player(2),
+            "clear" | "velocity refusal" => runtime.cleanup_effects(false),
+            "overlay revocation" => {
+                let player = LivePlayer::resolve(2).unwrap();
+                let task = runtime.combat_task(player).unwrap();
+                runtime.prepare_birth(task);
+                let mut override_pack = v2::CapabilityPack::default();
+                override_pack.mechanisms.potato_mine = v2::OptionalOverride::Clear;
+                runtime
+                    .set_player_pack(task, v2::OverlayPriority::TimedBuff, 0, Some(override_pack), 9.5)
+                    .unwrap();
+                let effect = runtime.effects.get_mut(&2).unwrap();
+                assert!(effect.presentation_needs_update(9.5));
+                effect.update_presentation(|| true).unwrap();
+                assert!(effect.recipe_resource_free(super::super::leases::Resource::Movement));
+                assert!(!effect.presentation_needs_update(9.5));
+            }
+            _ => unreachable!(),
         }
         assert!(!FROZEN.load(Relaxed), "{exit} must restore Walk");
         assert_eq!(*DEADLINES.lock().unwrap(), [[90, 92], [100, 104]], "{exit}");
@@ -295,6 +311,15 @@ fn potato_mine_uses_fresh_knife_inspect_and_releases_movement_and_weapon_on_exit
 
 #[test]
 fn potato_mine_contact_and_active_inspect_share_one_claim_and_use_live_rules() {
+    exercise_potato_mine_contact(false);
+}
+
+#[test]
+fn regranted_potato_mine_retires_its_old_fuse_and_invalidates_its_queued_blast() {
+    exercise_potato_mine_contact(true);
+}
+
+fn exercise_potato_mine_contact(regrant_test: bool) {
     use crate::s2sdk;
     use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
     static OPPOSITE_TEAM: AtomicBool = AtomicBool::new(false);
@@ -303,6 +328,25 @@ fn potato_mine_contact_and_active_inspect_share_one_claim_and_use_live_rules() {
     static OCCLUDED: AtomicBool = AtomicBool::new(false);
     static TARGET_ALIVE: AtomicBool = AtomicBool::new(true);
     static INSPECT: AtomicBool = AtomicBool::new(false);
+    static ROOTED: AtomicBool = AtomicBool::new(false);
+    static REFUSE_RESTORE: AtomicBool = AtomicBool::new(false);
+
+    unsafe extern "C" fn movement(_: i32) -> s2sdk::MoveType {
+        if ROOTED.load(Ordering::Relaxed) {
+            s2sdk::MoveType::None
+        } else {
+            s2sdk::MoveType::Walk
+        }
+    }
+    unsafe extern "C" fn set_movement(_: i32, movement: s2sdk::MoveType) {
+        if movement != s2sdk::MoveType::Walk || !REFUSE_RESTORE.load(Ordering::Relaxed) {
+            ROOTED.store(movement == s2sdk::MoveType::None, Ordering::Relaxed);
+        }
+    }
+    unsafe extern "C" fn velocity(_: i32) -> plugify::Vec3 {
+        plugify::Vec3::default()
+    }
+    unsafe extern "C" fn set_velocity(_: i32, _: &plugify::Vec3) {}
     static TARGET_DISTANCE: AtomicI32 = AtomicI32::new(0);
 
     unsafe extern "C" fn inspect(pawn: i32) -> i32 {
@@ -400,6 +444,8 @@ fn potato_mine_contact_and_active_inspect_share_one_claim_and_use_live_rules() {
             s2sdk::__s2sdk_IsValidEntHandle = valid;
             s2sdk::__s2sdk_FindConVar = find;
             s2sdk::__s2sdk_GetConVarValue = get;
+            s2sdk::__s2sdk_GetEntityMoveType = movement; s2sdk::__s2sdk_SetEntityMoveType = set_movement;
+            s2sdk::__s2sdk_GetEntityAbsVelocity = velocity; s2sdk::__s2sdk_SetEntityAbsVelocity = set_velocity;
         }
     };
     TAKEOVER_PAWN.store(200, Ordering::Relaxed);
@@ -425,6 +471,9 @@ fn potato_mine_contact_and_active_inspect_share_one_claim_and_use_live_rules() {
         (90, true, false, false, false, true, false, true, true),
         (90, false, false, false, false, true, false, true, false),
     ] {
+        if regrant_test && !(distance == 0 && enemy && !press) {
+            continue;
+        }
         TARGET_DISTANCE.store(distance, Ordering::Relaxed);
         OPPOSITE_TEAM.store(enemy, Ordering::Relaxed);
         FREE_FOR_ALL.store(false, Ordering::Relaxed);
@@ -442,6 +491,10 @@ fn potato_mine_contact_and_active_inspect_share_one_claim_and_use_live_rules() {
             let mut effect = capture_mine_effect(&mut runtime, slot);
             effect.potato_mine = Some(crate::runtime::potato_mine::Fuse::rooted_at(0.0, 1.0));
             runtime.effects.insert(slot, effect);
+        }
+        if regrant_test {
+            REFUSE_RESTORE.store(false, Ordering::Relaxed);
+            runtime.effects.get_mut(&2).unwrap().root_mine_movement_fixture(0.0, 1.0).unwrap();
         }
 
         let source_actions = |actions: Vec<EngineAction>| {
@@ -487,6 +540,37 @@ fn potato_mine_contact_and_active_inspect_share_one_claim_and_use_live_rules() {
         FRIENDLY_FIRE.store(ff, Ordering::Relaxed);
         INSPECT.store(press, Ordering::Relaxed);
         let before = source_actions(runtime.update_potato_mines(10, 1.7));
+        if regrant_test {
+            let [stale] = before.as_slice() else {
+                panic!("mine must claim exactly one blast")
+            };
+            assert!(runtime.action_valid(stale));
+            let task = runtime.combat_task(LivePlayer::resolve(2).unwrap()).unwrap();
+            runtime.prepare_birth(task);
+            let mut clear = v2::CapabilityPack::default();
+            clear.mechanisms.potato_mine = v2::OptionalOverride::Clear;
+            let layer = v2::OverlayPriority::TimedBuff;
+            runtime.set_player_pack(task, layer, 0, Some(clear), 1.7).unwrap();
+            assert!(!runtime.action_valid(stale));
+            runtime.set_player_pack(task, layer, 0, None, 1.7).unwrap();
+            assert!(!runtime.action_valid(stale), "a grant returning does not reauthorize an old blast");
+            let effect = runtime.effects.get_mut(&2).unwrap();
+            assert!(effect.state.mechanisms.potato_mine.is_some() && effect.presentation_needs_update(1.7));
+            REFUSE_RESTORE.store(true, Ordering::Relaxed);
+            assert!(effect.update_presentation(|| true).is_err());
+            assert!(effect.mine_retiring() && effect.presentation_needs_update(1.7));
+            assert!(!effect.recipe_resource_free(super::super::leases::Resource::Movement));
+            REFUSE_RESTORE.store(false, Ordering::Relaxed);
+            effect.update_presentation(|| true).unwrap();
+            assert!(!effect.mine_retiring() && effect.potato_mine.is_none());
+            assert!(effect.recipe_resource_free(super::super::leases::Resource::Movement));
+            assert!(!ROOTED.load(Ordering::Relaxed));
+            effect.root_mine_movement_fixture(1.8, 1.0).unwrap();
+            let fresh = source_actions(runtime.update_potato_mines(11, 3.0));
+            assert!(matches!(fresh.as_slice(), [new] if runtime.action_valid(new)));
+            assert!(!runtime.action_valid(stale));
+            continue;
+        }
         TAKEOVER_PLAYER_ALIVE.store(false, Ordering::Relaxed);
         TAKEOVER_HEALTH.store(0, Ordering::Relaxed);
         TAKEOVER_LIFE_STATE.store(2, Ordering::Relaxed);
@@ -695,8 +779,9 @@ fn ice_freeze_owns_view_movement_and_fire_until_the_first_valid_exit() {
     TAKEOVER_TICK.store(100, Relaxed);
     let prior_time = TAKEOVER_GAME_TIME.swap(10.0f32.to_bits(), Relaxed);
 
-    let scenario = r#"{"modes":[{"id":"ice","enabled":true,"name":"Ice","description":"Ice and Stasis","loadout":{"weapons":["taser"],"give_weapons":"none"},
-        "abilities":{"temporal_stasis":{},"grenade_launcher":{"shots_per_life":2,"cooldown_seconds":0,"payloads":[{"kind":"native_shot","weapon":"nova","weight":1}]}}}]}"#;
+    let scenario = r#"{"schema_version":2,"modes":[{"id":"ice","enabled":true,"name":"Ice","description":"Ice and Stasis",
+        "base":{"loadout":{"weapons":{"give":["taser"]}},"mechanisms":{"chrono":{"stasis":{}},
+            "grenade_launcher":{"shots_per_life":2,"cooldown_seconds":0,"payloads":[{"kind":"native_shot","weapon":"nova","weight":1}]}}}}]}"#;
     let caps = funrounds_core::Capabilities {
         health: true,
         armor: true,
@@ -704,6 +789,8 @@ fn ice_freeze_owns_view_movement_and_fire_until_the_first_valid_exit() {
         speed: true,
         gravity: true,
         temporal_stasis: true,
+        equipment: true,
+        give_weapons: true,
         grenade_launcher: true,
         native_weapon_shot: true,
         bomb_tracking: true,
@@ -726,6 +813,7 @@ fn ice_freeze_owns_view_movement_and_fire_until_the_first_valid_exit() {
         rt.players.connect(5);
         rt.players.spawn(5, 1, 500).unwrap();
         rt.controllers.insert(5, 105);
+        capture_test_life(&mut rt, 5);
         let target = LivePlayer::resolve(2).unwrap();
         let task = rt.combat_task(target).unwrap();
         let effect = capture_mine_effect(&mut rt, 2);
@@ -772,10 +860,9 @@ fn ice_freeze_owns_view_movement_and_fire_until_the_first_valid_exit() {
         INSPECT.store(true, Relaxed);
         assert!(rt.update_launcher(11.0, 103).is_empty());
         assert!(rt.take_launcher_command(2, 200, 103).is_none());
-        let mode = rt.controller.current_mode().unwrap().clone();
         let effect = rt.effects.get_mut(&2).unwrap();
-        effect.release_inactive_weapon_gates(Some(&mode), task.round, 11.0).unwrap();
-        effect.update_view(&mode, 11.0, task.round).unwrap();
+        effect.release_inactive_weapon_gates(task.round, 11.0).unwrap();
+        effect.update_view(11.0, task.round).unwrap();
         assert_eq!(DEADLINES.lock().unwrap()[..2], [[90, 92], [356, 356]]);
 
         match exit {
@@ -796,7 +883,7 @@ fn ice_freeze_owns_view_movement_and_fire_until_the_first_valid_exit() {
                 TAKEOVER_CONTROLLER_HANDLE.store(107, Relaxed);
                 TAKEOVER_PAWN_CONTROLLER.store(107, Relaxed);
                 let rebound = LivePlayer::resolve(2).unwrap();
-                rt.effects.get_mut(&2).unwrap().takeover(rebound, task.player, task.round, &mode).unwrap();
+                rt.effects.get_mut(&2).unwrap().takeover(rebound, task.player, task.round).unwrap();
                 rt.controllers.insert(2, 107);
             }
             _ => unreachable!(),
@@ -834,14 +921,16 @@ fn warmup_charge_hands_off_to_launcher_and_restores_fast_deploy_on_exit() {
     use crate::imomoe_native_base;
     use std::sync::{
         Mutex,
-        atomic::{AtomicBool, AtomicI64, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicI32, AtomicI64, Ordering::Relaxed},
     };
 
     static INSPECT: AtomicBool = AtomicBool::new(false);
     static ATTACK: AtomicBool = AtomicBool::new(false);
     static KNIFE: AtomicBool = AtomicBool::new(false);
+    static ACTIVE_GUN: AtomicI32 = AtomicI32::new(123);
     static CLIP: AtomicI64 = AtomicI64::new(25);
     static RELOAD: AtomicBool = AtomicBool::new(false);
+    static REFUSE_BURST_WRITE: AtomicBool = AtomicBool::new(false);
     static CHARGE_FILTER_READY: AtomicBool = AtomicBool::new(false);
     static CHARGE_FILTER_ATTACHED: AtomicBool = AtomicBool::new(false);
     static CHARGE_FILTER_FAIL_DETACH: AtomicBool = AtomicBool::new(false);
@@ -874,7 +963,9 @@ fn warmup_charge_hands_off_to_launcher_and_restores_fast_deploy_on_exit() {
         }
     }
     unsafe extern "C" fn set(_: usize, _: &plugify::Str, field: &plugify::Str, value: i64, _: bool, _: i32) {
-        if let Some(i) = field_index(field) {
+        if let Some(i) = field_index(field)
+            && (i != 2 || !REFUSE_BURST_WRITE.load(Relaxed))
+        {
             FIELDS.lock().unwrap()[i] = value;
         }
     }
@@ -899,11 +990,26 @@ fn warmup_charge_hands_off_to_launcher_and_restores_fast_deploy_on_exit() {
     unsafe extern "C" fn charge_schema_offset(_: &plugify::Str, _: &plugify::Str) -> i32 {
         0
     }
-    unsafe extern "C" fn class(_: i32) -> plugify::Str {
-        plugify::Str::from_str(if KNIFE.load(Relaxed) { "weapon_knife" } else { "weapon_famas" })
+    unsafe extern "C" fn class(handle: i32) -> plugify::Str {
+        plugify::Str::from_str(if handle == 124 {
+            "weapon_ak47"
+        } else if KNIFE.load(Relaxed) {
+            "weapon_knife"
+        } else {
+            "weapon_famas"
+        })
     }
-    unsafe extern "C" fn definition(_: i32) -> u16 {
-        10
+    unsafe extern "C" fn definition(handle: i32) -> u16 {
+        if handle == 124 { 7 } else { 10 }
+    }
+    unsafe extern "C" fn active_weapon(slot: i32) -> i32 {
+        if slot == 2 { ACTIVE_GUN.load(Relaxed) } else { -1 }
+    }
+    unsafe extern "C" fn valid(handle: i32) -> bool {
+        handle == 124 || unsafe { takeover_valid(handle) }
+    }
+    unsafe extern "C" fn owner(handle: i32) -> i32 {
+        if handle == 124 { 200 } else { unsafe { takeover_entity_owner(handle) } }
     }
     unsafe extern "C" fn eye(_: i32) -> plugify::Vec3 {
         plugify::Vec3::default()
@@ -928,6 +1034,9 @@ fn warmup_charge_hands_off_to_launcher_and_restores_fast_deploy_on_exit() {
             s2sdk::__s2sdk_GetEntSchemaFloat2 = get_time;
             s2sdk::__s2sdk_SetEntSchemaFloat2 = set_time;
             s2sdk::__s2sdk_GetEntityClassname = class;
+            s2sdk::__s2sdk_GetClientActiveWeapon = active_weapon;
+            s2sdk::__s2sdk_IsValidEntHandle = valid;
+            s2sdk::__s2sdk_GetEntityOwner = owner;
             s2sdk::__s2sdk_GetClientButtons = buttons;
             s2sdk::__s2sdk_GetClientEyePosition = eye;
             s2sdk::__s2sdk_GetClientEyeAngles = eye;
@@ -947,7 +1056,7 @@ fn warmup_charge_hands_off_to_launcher_and_restores_fast_deploy_on_exit() {
         r#"{"warmup":{
             "loadout":{"clear_weapons":"none","give_weapons":"none","give_knife":"none","ammo":"inherit","fast_switch":true},
             "movement":{"self_push":false},"rules":{"respawn":false},
-            "abilities":{"weapon_charge":{"charge_sound_cue":false,"fire_sound_cue":false},
+            "abilities":{"weapon_charge":{},
                 "grenade_launcher":{"shots_per_life":2,"cooldown_seconds":0,"payloads":[{"kind":"native_shot","weapon":"nova","weight":1}]},
                 "wood_build":{"placements_per_round":2},"grenade_rain":{"interval_seconds":1,"grenades":["hegrenade","molotov"]},
                 "knife_bullet_parry":{"window_seconds":0.2,"half_angle_degrees":45,
@@ -983,9 +1092,17 @@ fn warmup_charge_hands_off_to_launcher_and_restores_fast_deploy_on_exit() {
     assert!(rt.faults.capabilities().weapon_charge);
     assert!(rt.controller.start_warmup());
     rt.warmup_active = true;
+    rt.refresh_round_demands();
     let effect = capture_mine_effect(&mut rt, 2);
     rt.effects.insert(2, effect);
     rt.sync_weapon_charge_hook().unwrap();
+    TAKEOVER_TICK.store(100, Relaxed);
+    REFUSE_BURST_WRITE.store(true, Relaxed);
+    let mask = rt.filter_charge_command(200, 1);
+    REFUSE_BURST_WRITE.store(false, Relaxed);
+    assert_eq!(mask, 1, "an unverified burst write cannot admit primary attack");
+    assert_eq!(rt.filter_charge_command(404, 1), 0, "no charge target, no mask");
+    assert!(rt.faults.capabilities().weapon_charge);
     let frame = |rt: &mut Runtime, tick, now, attack, f| {
         TAKEOVER_TICK.store(tick, Relaxed);
         TAKEOVER_GAME_TIME.store(f32::to_bits(now), Relaxed);
@@ -1086,11 +1203,19 @@ fn warmup_charge_hands_off_to_launcher_and_restores_fast_deploy_on_exit() {
     assert_eq!(FIELDS.lock().unwrap()[0], blocked);
     CLIP.store(25, Relaxed);
 
+    REFUSE_BURST_WRITE.store(true, Relaxed);
+    ACTIVE_GUN.store(124, Relaxed);
+    assert_eq!(rt.filter_charge_command(200, 1), 1, "failed old burst restore cannot admit the new gun");
+    assert!(rt.weapon_charge.owns_weapon(123));
+    assert!(!rt.weapon_charge.owns_weapon(124));
+    ACTIVE_GUN.store(123, Relaxed);
+    REFUSE_BURST_WRITE.store(false, Relaxed);
+
     let wood = EngineAction::WoodBuild(rt.controller.generation(), 11.8);
     assert!(rt.action_valid(&wood));
     use rand::SeedableRng as _;
     rt.rng = rand::rngs::StdRng::seed_from_u64(42);
-    let rain_kinds = rt.controller.current_mode().unwrap().grenade_rain.unwrap().grenades;
+    let rain_kinds = rt.controller.current_mode().unwrap().world.grenade_rain.unwrap().grenades;
     let mut observed = funrounds_core::GrenadeSet::default();
     rt.update_grenade_rain(10.0);
     let mut rain_actions = Vec::new();
@@ -1348,9 +1473,10 @@ fn death_explosion_claims_one_same_life_and_keeps_feedback_after_native_round_en
     let target = LivePlayer {
         slot: 5,
         controller_handle: 105,
-        pawn_handle: 201,
+        pawn_handle: 500,
     };
-    runtime.players.spawn(5, 3, 201).unwrap();
+    TAKEOVER_SECOND_PAWN.store(500, Ordering::Relaxed);
+    runtime.players.spawn(5, 3, 500).unwrap();
     assert!(!runtime.blast_target_valid(runtime.combat_task(target).unwrap(), target));
 
     runtime.players.spawn(2, 3, 200).unwrap();
@@ -1359,11 +1485,128 @@ fn death_explosion_claims_one_same_life_and_keeps_feedback_after_native_round_en
     assert!(runtime.engine_actions.is_empty());
 
     TAKEOVER_LIFE_STATE.store(0, Ordering::Relaxed);
+    TAKEOVER_SECOND_PAWN.store(0, Ordering::Relaxed);
     unsafe {
         clear_takeover_imports();
         s2sdk::__s2sdk_IsFakeClient = None;
         s2sdk::__s2sdk_PrintToChat = None;
     }
+}
+
+#[test]
+fn player_blast_stops_after_callback_containment_but_always_restores_friendly_fire() {
+    use plugify::{Str, Vec3};
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering::Relaxed},
+    };
+
+    static PANIC_FIRST: AtomicBool = AtomicBool::new(false);
+    static HITS: Mutex<Vec<i32>> = Mutex::new(Vec::new());
+    static FF: Mutex<[bool; 4]> = Mutex::new([false; 4]);
+
+    unsafe extern "C" fn pawn(slot: i32) -> usize {
+        if slot == 7 { 750 } else { unsafe { takeover_current_pawn(slot) } }
+    }
+    unsafe extern "C" fn valid(handle: i32) -> bool {
+        handle == 750 || unsafe { takeover_valid(handle) }
+    }
+    unsafe extern "C" fn controller(entity: usize, class: &Str, field: &Str, index: i32) -> i32 {
+        if entity == 750 && field.as_str() == "m_hController" {
+            107
+        } else {
+            unsafe { takeover_get_schema_entity_handle(entity, class, field, index) }
+        }
+    }
+    unsafe extern "C" fn find(name: &Str) -> u64 {
+        match name.as_str() {
+            "mp_friendlyfire" => 1,
+            "ff_damage_reduction_bullets" => 2,
+            "ff_damage_reduction_grenade" => 3,
+            "ff_damage_reduction_other" => 4,
+            _ => u64::from(u16::MAX),
+        }
+    }
+    unsafe extern "C" fn get(handle: u64) -> Str {
+        Str::from_str(if FF.lock().unwrap()[handle as usize - 1] { "1" } else { "0" })
+    }
+    unsafe extern "C" fn set(handle: u64, value: &Str, _: bool, _: bool) {
+        FF.lock().unwrap()[handle as usize - 1] = value.as_str() == "1";
+    }
+    unsafe extern "C" fn damage(victim: i32, _: i32, _: i32, _: &Vec3, _: &Vec3, _: f32, _: i32, _: i32, _: bool) -> i32 {
+        HITS.lock().unwrap().push(victim);
+        if victim == 500 {
+            if PANIC_FIRST.load(Relaxed) {
+                crate::contain_failure("simulated synchronous damage callback panic");
+            }
+            return -1;
+        }
+        0
+    }
+    let _callbacks = crate::CALLBACK_TEST.lock().unwrap();
+    let _imports = crate::NATIVE_IMPORT_TEST.lock().unwrap();
+    let _base = TestImportsGuard;
+    crate::test_support::init_plugify_strings();
+    unsafe { install_takeover_imports() };
+    let _sdk = unsafe {
+        mock_imports! {
+            s2sdk::__s2sdk_GetClientPawn = pawn; s2sdk::__s2sdk_IsValidEntHandle = valid;
+            s2sdk::__s2sdk_GetEntSchemaEnt2 = controller; s2sdk::__s2sdk_GetEntityAbsOrigin = takeover_entity_origin;
+            s2sdk::__s2sdk_IsFakeClient = formal53_fake_client;
+            s2sdk::__s2sdk_FindConVar = find; s2sdk::__s2sdk_GetConVarValue = get; s2sdk::__s2sdk_SetConVarValue = set;
+            imomoe_native_base::__imomoe_native_base_TakeEntityDamageWithWeapon = damage;
+        }
+    };
+    let pending_before = crate::PANIC_PENDING.swap(false, Relaxed);
+    for panic_first in [false, true] {
+        TAKEOVER_PAWN.store(200, Relaxed);
+        TAKEOVER_SECOND_PAWN.store(500, Relaxed);
+        TAKEOVER_PAWN_CONTROLLER.store(102, Relaxed);
+        TAKEOVER_CONTROLLER_HANDLE.store(102, Relaxed);
+        TAKEOVER_PLAYER_ALIVE.store(true, Relaxed);
+        TAKEOVER_LIFE_STATE.store(0, Relaxed);
+        TAKEOVER_HEALTH.store(100, Relaxed);
+        PANIC_FIRST.store(panic_first, Relaxed);
+        HITS.lock().unwrap().clear();
+        *FF.lock().unwrap() = [false; 4];
+        let mut runtime = running_chicken_runtime_with_capabilities(
+            r#"{"modes":[{"id":"blast","name":"Blast","description":"Blast","enabled":true,"abilities":{"death_explosion":{"t":1,"ct":0}}}]}"#,
+            "blast",
+            funrounds_core::Capabilities {
+                death_explosion: true,
+                bomb_tracking: true,
+                health: true,
+                armor: true,
+                helmet: true,
+                gravity: true,
+                speed: true,
+                ..Default::default()
+            },
+        );
+        runtime.start_death_explosives();
+        runtime.arm_death_explosives();
+        for (slot, handle) in [(5, 500), (7, 750)] {
+            runtime.players.connect(slot);
+            runtime.players.spawn(slot, 2, handle).unwrap();
+            runtime.controllers.insert(slot, slot + 100);
+        }
+        TAKEOVER_PLAYER_ALIVE.store(false, Relaxed);
+        TAKEOVER_LIFE_STATE.store(2, Relaxed);
+        runtime.track_player_death(2);
+        let Some(EngineAction::Suicide(action @ suicide::Action::DeathBlast(_))) = runtime.engine_actions.pop() else {
+            panic!("a nominated life must queue its death blast");
+        };
+        let _active = super::quick_defuse::ActiveRuntime::install(runtime);
+        suicide::execute(action).unwrap();
+        let was_pending = crate::PANIC_PENDING.swap(false, Relaxed);
+        assert_eq!(was_pending, panic_first);
+        assert_eq!(HITS.lock().unwrap().as_slice(), if panic_first { &[500][..] } else { &[500, 750][..] });
+        assert_eq!(*FF.lock().unwrap(), [false; 4]);
+    }
+    crate::PANIC_PENDING.store(pending_before, Relaxed);
+    TAKEOVER_PLAYER_ALIVE.store(true, Relaxed);
+    TAKEOVER_LIFE_STATE.store(0, Relaxed);
+    TAKEOVER_SECOND_PAWN.store(0, Relaxed);
 }
 
 #[test]
@@ -1943,7 +2186,8 @@ fn formal_prestart_drains_warmup_afterburn_before_same_tick_round_start() {
 #[test]
 fn prestart_cleanup_completes_before_formal_selection_and_warmup_disable() {
     use crate::s2sdk;
-    use funrounds_core::{Capabilities, Config, Phase, RoundController};
+    use funrounds_core::v2::RoundController;
+    use funrounds_core::{Capabilities, Phase};
     use rand::{SeedableRng, rngs::StdRng};
     use std::{collections::HashMap, path::PathBuf, sync::atomic::Ordering, thread::current};
 
@@ -1952,7 +2196,7 @@ fn prestart_cleanup_completes_before_formal_selection_and_warmup_disable() {
     crate::test_support::init_plugify_strings();
     crate::test_support::init_plugify_int32_vectors();
     TAKEOVER_TICK.store(100, Ordering::Relaxed);
-    TAKEOVER_HELPER_VALID.store(false, Ordering::Relaxed);
+    TAKEOVER_HELPER_VALID.store(true, Ordering::Relaxed);
     TAKEOVER_PAWN.store(200, Ordering::Relaxed);
     TAKEOVER_PLAYER_ALIVE.store(true, Ordering::Relaxed);
     TAKEOVER_CONTROLLER_HANDLE.store(102, Ordering::Relaxed);
@@ -1988,27 +2232,23 @@ fn prestart_cleanup_completes_before_formal_selection_and_warmup_disable() {
         buy_time: true,
         ..Capabilities::default()
     };
-    let config = Config::parse(
+    let config = super::parse_test_config(
         r#"{
-    "healthshot": {},
+    "schema_version": 2,
+    "defaults":{"base":{"mechanisms":{"healthshot":{}}}},
     "modes": [
         {
             "id": "after-display",
             "enabled": true,
             "name": "After display",
             "description": "Prestart cleanup must finish before this mode is selected",
-            "economy": {
-                "buy_time": 42.0
-            }
+            "world":{"buy_time":42.0}
         }
     ],
-    "warmup": {
-        "loadout": {
-            "weapons": [
-                "ak47",
-                "glock",
-                "hegrenade"
-            ]
+    "warmup":{
+        "base":{
+            "loadout":{"weapons":{"give":["ak47","glock","hegrenade"]}},
+            "mechanisms":{"healthshot":{}}
         }
     }
 }"#,
@@ -2024,6 +2264,12 @@ fn prestart_cleanup_completes_before_formal_selection_and_warmup_disable() {
     bombs.seed_round_end_display_fixture(controller.generation(), 123, 2048);
     let mut runtime = Runtime {
         listener_demand: ModeListenerDemand::from_config(controller.config()),
+        round_demands: controller
+            .current_mode()
+            .zip(controller.config())
+            .map_or_else(Vec::new, |(mode, config)| {
+                funrounds_core::v2::missing_capabilities_for_mode(Capabilities::default(), mode, config, false)
+            }),
         controller,
         config_path: PathBuf::new(),
         i18n_path: PathBuf::new(),
@@ -2049,9 +2295,12 @@ fn prestart_cleanup_completes_before_formal_selection_and_warmup_disable() {
         retired_effects: Vec::new(),
         death_presentation: Default::default(),
         third_person_map_detach_pending: false,
-        equipment: Vec::new(),
+        birth_layers: Default::default(),
+        shared_weapon_draws: Default::default(),
+        player_weapon_draws: Default::default(),
         parameters: crate::parameters::Parameters::default(),
         mutators: None,
+        personal_grants: Default::default(),
         healthshot: healthshot::State::default(),
         ground_reverse: crate::ground_reverse::GroundReverse::default(),
         air_strafe: Default::default(),
@@ -2060,6 +2309,7 @@ fn prestart_cleanup_completes_before_formal_selection_and_warmup_disable() {
         player_bunnyhop: Default::default(),
         night_vision: crate::night_vision::NightVision::default(),
         ghost: crate::effects::GhostRuntime::default(),
+        silhouette_glow: crate::effects::SilhouetteGlowRuntime::default(),
         identification: crate::identification::Identification::default(),
         team_names: crate::parameters::Parameters::default(),
         last_name: None,
@@ -2071,11 +2321,13 @@ fn prestart_cleanup_completes_before_formal_selection_and_warmup_disable() {
         team_match: None,
         football: crate::runtime::football::State::default(),
         chrono: Default::default(),
+        devour: Default::default(),
+        assist: Default::default(),
         weapon_charge: Default::default(),
         fire_rate_cycle_offset: None,
         rewind: Default::default(),
         recipe_hurt: Default::default(),
-        recipes: Default::default(),
+        rules: Default::default(),
         knife_strikes: Default::default(),
         team_conversions: Default::default(),
         target_attack_callback_attempted: false,
@@ -2084,7 +2336,7 @@ fn prestart_cleanup_completes_before_formal_selection_and_warmup_disable() {
         leave_chicken: Default::default(),
         c4_access: crate::runtime::c4_access::State::default(),
         periodic_movement: None,
-        money_income: None,
+        money_income: Default::default(),
         respawning: respawn::State::default(),
         bombs,
         carrier_chicken: Default::default(),
@@ -2152,7 +2404,6 @@ fn prestart_cleanup_completes_before_formal_selection_and_warmup_disable() {
     for action in cleanup {
         runtime.finish_bomb_action(action, Ok(crate::bombs::ActionResult::Cleaned(vec![2048])));
     }
-    TAKEOVER_HELPER_VALID.store(true, Ordering::Relaxed);
 
     assert!(runtime.cleanup_complete_without_bombs());
     runtime.finish_round_prestart(context);
@@ -2198,6 +2449,8 @@ fn prestart_cleanup_completes_before_formal_selection_and_warmup_disable() {
     runtime.prestarted_round = None;
     runtime.finish_recovery();
     assert!(runtime.controller.start_warmup());
+    runtime.refresh_round_demands();
+    runtime.sync_healthshot_override().unwrap();
     runtime.warmup_active = true;
     // `round_prestart` begins this cleanup even while its selection context is warmup.
     runtime.bombs.begin_round_prestart_cleanup();
@@ -2208,7 +2461,13 @@ fn prestart_cleanup_completes_before_formal_selection_and_warmup_disable() {
     assert!(runtime.warmup_activation_pending);
     assert!(runtime.bombs.is_clean());
     assert!(runtime.effects_ready);
+    assert!(runtime.healthshot.settled(false));
 
+    assert!(runtime.controller.start_warmup());
+    runtime.refresh_round_demands();
+    runtime.sync_healthshot_override().unwrap();
+    runtime.controller.stop_warmup();
+    runtime.refresh_round_demands();
     runtime.healthshot.stop_hooks();
     TAKEOVER_FAIL_HEALTHSHOT_HEALTH_RESTORE.store(true, Ordering::Relaxed);
     assert!(runtime.sync_healthshot_override().is_err());
@@ -2272,9 +2531,10 @@ fn prestart_cleanup_completes_before_formal_selection_and_warmup_disable() {
 }
 
 const TEAM_FLASH_CONFIG: &str = r#"{
-    "warmup":{"combat":{"no_team_flash":true}},
+    "schema_version":2,
+    "warmup":{"base":{"mechanisms":{"no_team_flash":true}}},
     "modes":[
-        {"id":"protected","enabled":true,"name":"Protected","description":"Team flash protection","combat":{"no_team_flash":true}},
+        {"id":"protected","enabled":true,"name":"Protected","description":"Team flash protection","base":{"mechanisms":{"no_team_flash":true}}},
         {"id":"native","enabled":true,"name":"Native","description":"Ordinary flash behavior"}
     ]
 }"#;
@@ -2358,14 +2618,22 @@ fn team_flash_tracks_warmup_round_reload_disable_and_unload_retry() {
     std::fs::remove_dir(&root).unwrap();
     reload.unwrap();
 
-    assert!(runtime.controller.current_mode().unwrap().no_team_flash);
+    assert!(
+        super::test_mode_state(runtime.controller.current_mode().unwrap())
+            .mechanisms
+            .no_team_flash
+    );
     runtime.sync_team_flash().unwrap();
     let next = runtime.controller.round_key(3);
     runtime.cleanup_before_new_round(next);
     assert!(runtime.team_flash.is_clean());
     runtime.controller.force_next(NextMode::Id("protected".into())).unwrap();
     assert!(runtime.select_round(next, false, true));
-    assert!(!runtime.controller.current_mode().unwrap().no_team_flash);
+    assert!(
+        !super::test_mode_state(runtime.controller.current_mode().unwrap())
+            .mechanisms
+            .no_team_flash
+    );
     assert!(runtime.controller.freeze_end(next));
     runtime.sync_team_flash().unwrap();
 
@@ -2498,8 +2766,8 @@ fn wave_respawn_keeps_dead_controllers_during_the_pawn_gap() {
                 s2sdk::__s2sdk_IsClientAlive = dead; s2sdk::__s2sdk_GetClientHealth = health; s2sdk::__s2sdk_IsFakeClient = formal53_fake_client;
             }
         };
-        let settings = runtime.controller.current_mode().unwrap().respawn.unwrap();
-        runtime.respawning.start_wave(Some(settings));
+        let settings = runtime.respawn_settings(2).unwrap();
+        runtime.respawning.start_wave();
         for slot in [2, 5] {
             runtime.queue_respawn(slot, settings);
         }
@@ -2568,10 +2836,12 @@ fn wave_respawn_keeps_dead_controllers_during_the_pawn_gap() {
 }
 
 #[test]
-fn optional_convar_rejection_continues_the_draw_unless_an_owned_change_remains() {
+fn optional_convar_rejection_or_uncertainty_keeps_the_other_draw_and_restores_at_round_end() {
     use crate::commands::Command;
     use funrounds_core::{Capabilities, Phase};
     use std::sync::{Mutex, atomic::Ordering::Relaxed};
+
+    unsafe extern "C" fn formal53_console(_: i32, _: &plugify::Str) {}
 
     #[derive(Clone, Copy, PartialEq)]
     enum Response {
@@ -2670,14 +2940,12 @@ fn optional_convar_rejection_continues_the_draw_unless_an_owned_change_remains()
         rt.prestarted_round = None;
         DEFERRED_TEST_TICK.store(110, Relaxed);
         CASH_LIMIT_READS.store(0, Relaxed);
+        let _output = unsafe { mock_imports!(s2sdk::__s2sdk_PrintToConsole = formal53_console;) };
         rt.event("round_start", 0);
         let status = rt.command(Command::Status, -1).unwrap();
         if response != Response::Pending {
             assert_eq!(rt.controller.phase(), Phase::Preparing, "{status}");
-            assert!(
-                status.contains("mutators.all=[gravity=0.6] skipped=[ground_acceleration:apply_failed]"),
-                "{status}"
-            );
+            assert!(status.contains("world_mutators={Gravity} uncertain={}"), "{status}");
             assert!(status.contains("recovery=Ready cleanup_pending=false"), "{status}");
             let engine = ENGINE.lock().unwrap();
             assert!(CLIENTS.lock().unwrap().is_empty(), "never publish a rejected request");
@@ -2688,15 +2956,14 @@ fn optional_convar_rejection_continues_the_draw_unless_an_owned_change_remains()
             );
             continue;
         }
-        assert!(
-            status.contains("recovery=Recovering cleanup_pending=true") && status.contains("sv_accelerate"),
-            "{status}"
-        );
-        assert!(rt.controller.current_mode().is_none());
-        assert_eq!(CASH_LIMIT_READS.load(Relaxed), 0, "an aborted mode cannot fund the live team");
-        DEFERRED_TEST_TICK.store(120, Relaxed);
-        rt.event("round_start", 0);
-        assert!(rt.controller.current_mode().is_none());
+        assert!(status.contains("world_mutators={Gravity} uncertain={GroundAcceleration}"), "{status}");
+        assert!(rt.effects_ready, "the unaffected preset remains active");
+        assert_eq!(rt.controller.current_mode().unwrap().id, "motion");
+        assert_eq!(ENGINE.lock().unwrap().1, 8.0);
+        rt.event("round_end", 0);
+        rt.recover_incomplete_effects();
+        let status = rt.command(Command::Status, -1).unwrap();
+        assert!(status.contains("recovery=Recovering cleanup_pending=true"), "{status}");
         assert_eq!(ENGINE.lock().unwrap().1, 8.0);
         let sends = CLIENTS.lock().unwrap().clone();
         let (pairs, remainder) = sends.as_chunks::<2>();
@@ -2725,6 +2992,12 @@ fn optional_convar_rejection_continues_the_draw_unless_an_owned_change_remains()
         drop(sent);
         DEFERRED_TEST_TICK.store(130, Relaxed);
         rt.event("round_start", 0);
-        assert!(rt.mutator_status().contains("ground_acceleration,gravity=0.6"), "{}", rt.mutator_status());
+        let mutators = rt.mutators.as_ref().expect("world draw committed");
+        assert!(
+            mutators
+                .occupied_world_keys()
+                .contains(&funrounds_core::v2::MutatorKey::GroundAcceleration)
+        );
+        assert!(mutators.occupied_world_keys().contains(&funrounds_core::v2::MutatorKey::Gravity));
     }
 }

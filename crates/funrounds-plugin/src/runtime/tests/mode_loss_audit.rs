@@ -20,12 +20,18 @@ fn test_future(rt: &mut Runtime, kind: &str, expect_available: bool) {
         );
     }
     let reported = rt.command(crate::commands::Command::Status, -1).unwrap();
-    let has = |field| reported.split(['{', ',', '\n']).any(|piece| piece.trim() == field);
-    assert_eq!(has("speed: true") && has("bomb_tracking: true"), expect_available);
+    let missing = reported
+        .lines()
+        .find_map(|line| line.strip_prefix("capabilities="))
+        .and_then(|rest| rest.split("missing=[").nth(1))
+        .and_then(|list| list.strip_suffix(']'))
+        .unwrap_or("");
+    let is_missing = |field| missing.split(',').any(|item| item.trim() == field);
+    assert_eq!(!is_missing("speed") && !is_missing("bomb_tracking"), expect_available);
     let ready = rt.faults.recovery;
     let selected = rt.command(crate::commands::Command::Next(NextMode::Id("ordinary".into())), -1);
     let first = next_round(rt, 51);
-    rt.controller.queue_reload(MODES).unwrap();
+    rt.controller.queue_config(super::parse_test_config(MODES).unwrap());
     let second = next_round(rt, 52);
     println!(
         "{kind}: recovery={ready:?} next={selected:?} subsequent rounds={first:?},{second:?}, caps speed={} bomb_tracking={}",
@@ -69,6 +75,9 @@ fn mode_audit_single_plant_and_unmatched_completion() {
     }
     unsafe extern "C" fn team(_: i32) -> s2sdk::CSTeam {
         if SIDE.load(Relaxed) == 3 { s2sdk::CSTeam::CT } else { s2sdk::CSTeam::T }
+    }
+    unsafe extern "C" fn no_event_index(_: usize, _: &plugify::Str) -> i32 {
+        0
     }
     unsafe extern "C" fn from_event(_: usize, _: &plugify::Str) -> i32 {
         SLOT.load(Relaxed)
@@ -116,16 +125,14 @@ fn mode_audit_single_plant_and_unmatched_completion() {
     ] {
         let (mut rt, _base) = composed_runtime(MODES);
         let _m = unsafe {
-            mock_imports! {s2sdk::__s2sdk_GetEventPlayerSlot=from_event; s2sdk::__s2sdk_GetGameTickCount=plant_tick; s2sdk::__s2sdk_GetGameTime=plant_time;s2sdk::__s2sdk_GetFirstActiveEntity=first;s2sdk::__s2sdk_GetNextActiveEntity=next;s2sdk::__s2sdk_IsValidEntHandle=valid;s2sdk::__s2sdk_GetEntityClassname=class;s2sdk::__s2sdk_IsFakeClient=fake;s2sdk::__s2sdk_GetClientTeam=team;s2sdk::__s2sdk_GetEntSchema2=schema;
+            mock_imports! {s2sdk::__s2sdk_GetEventPlayerSlot=from_event; s2sdk::__s2sdk_GetEventInt=no_event_index; s2sdk::__s2sdk_GetEntityAbsOrigin=takeover_entity_origin; s2sdk::__s2sdk_GetGameTickCount=plant_tick; s2sdk::__s2sdk_GetGameTime=plant_time;s2sdk::__s2sdk_GetFirstActiveEntity=first;s2sdk::__s2sdk_GetNextActiveEntity=next;s2sdk::__s2sdk_IsValidEntHandle=valid;s2sdk::__s2sdk_GetEntityClassname=class;s2sdk::__s2sdk_IsFakeClient=fake;s2sdk::__s2sdk_GetClientTeam=team;s2sdk::__s2sdk_GetEntSchema2=schema;
             s2sdk::__s2sdk_GetEntSchemaFloat2=read_float;s2sdk::__s2sdk_SetEntSchemaFloat2=write_float;}
         };
         SLOT.store(2, Relaxed);
         SIDE.store(2, Relaxed);
         use crate::bombs::WirePolicy;
-        let settings = funrounds_core::BombSettings {
-            explode_time: 17.0,
-            ..Default::default()
-        };
+        let settings = super::parse_test_config(r#"{"schema_version":2,"modes":[{"id":"audit","enabled":true,"name":"Audit","description":"Timer","world":{"bomb":{"kind":"native","explode_time":17}}}]}"#)
+            .unwrap().modes.remove(0).world.bomb.unwrap();
         BOMB.store(stage == "map_existing_at_begin", Relaxed);
         AMBIGUOUS.store(false, Relaxed);
         WRITES.store(0, Relaxed);
@@ -163,7 +170,7 @@ fn mode_audit_single_plant_and_unmatched_completion() {
                     if matches!(stage, "old_map_completion" | "old_round_completion") {
                         BOMB.store(true, Relaxed);
                     }
-                    if let Err(error) = rt.bombs.update(Some(&settings), false, round, &rt.players, &mut rt.rng) {
+                    for error in rt.bombs.update(Some(&settings), false, round, &rt.players, &mut rt.rng).faults {
                         assert!(matches!(error.scope, crate::fault::Scope::Operation("bomb_tracking.installation")));
                         rt.handle_fault(error);
                     }
@@ -171,7 +178,7 @@ fn mode_audit_single_plant_and_unmatched_completion() {
             }
             BOMB.store(true, Relaxed);
             PLANT_TICK.store(150, Relaxed);
-            if let Err(error) = rt.bombs.update(Some(&settings), false, round, &rt.players, &mut rt.rng) {
+            for error in rt.bombs.update(Some(&settings), false, round, &rt.players, &mut rt.rng).faults {
                 assert_eq!(stage, "map_after_tick_jump");
                 assert!(matches!(error.scope, crate::fault::Scope::Operation("bomb_tracking.installation")));
                 rt.handle_fault(error);
@@ -195,39 +202,42 @@ fn mode_audit_single_plant_and_unmatched_completion() {
             let update = rt
                 .bombs
                 .update(Some(&settings), false, rt.controller.generation(), &rt.players, &mut rt.rng);
+            assert!(update.faults.is_empty());
             if stage == "early_entity_absent" {
-                assert!(update.is_ok());
-                assert_eq!(rt.controller.phase(), Phase::Running);
-                assert_eq!(rt.bombs.wire_policy(rt.controller.generation(), 888), WirePolicy::Unknown);
+                assert_eq!(rt.bombs.wire_policy(initial_round, 888), WirePolicy::Unknown);
                 assert_eq!(WRITES.load(Relaxed), 0);
-            }
-            if let Err(err) = update {
-                rt.handle_fault(err);
             }
             BOMB.store(true, Relaxed);
             AMBIGUOUS.store(false, Relaxed);
             PLANT_TICK.store(22, Relaxed);
-            rt.bombs
-                .update(Some(&settings), false, rt.controller.generation(), &rt.players, &mut rt.rng)
-                .unwrap();
+            let update = rt.bombs.update(Some(&settings), false, initial_round, &rt.players, &mut rt.rng);
+            assert_eq!(update.faults.len(), usize::from(matches!(stage, "no_begin" | "ambiguous")));
+            for error in update.faults {
+                assert!(matches!(error.scope, crate::fault::Scope::Operation("bomb_tracking.installation")));
+                rt.handle_fault(error);
+            }
+            assert_eq!(rt.controller.phase(), Phase::Running);
+            assert_eq!(rt.controller.generation(), initial_round);
             if matches!(stage, "normal" | "early_entity_absent") {
-                assert_eq!(rt.controller.phase(), Phase::Running);
-                assert_eq!(rt.controller.generation(), initial_round);
                 assert_eq!(rt.bombs.wire_policy(initial_round, 888), WirePolicy::Allowed);
                 assert_eq!(rt.bombs.take_native_model_scale_candidate(), Some(888));
                 assert_eq!(WRITES.load(Relaxed), 2);
                 assert_eq!(f32::from_bits(TIMER.load(Relaxed)), 17.0);
                 assert_eq!(f32::from_bits(BLOW.load(Relaxed)), 27.0);
             } else {
-                assert_eq!(rt.controller.phase(), Phase::Idle);
+                let policy = if stage == "slot_unknown" {
+                    WirePolicy::Unknown
+                } else {
+                    WirePolicy::Untracked
+                };
+                assert_eq!(rt.bombs.wire_policy(initial_round, 888), policy);
                 assert_eq!(WRITES.load(Relaxed), 0);
                 assert_eq!(rt.bombs.take_native_model_scale_candidate(), None);
-                rt.finish_recovery();
             }
         }
         assert!(rt.controller.capabilities().bomb_tracking);
         test_future(&mut rt, stage, true);
-        for (side, expected) in [(s2sdk::CSTeam::T, WirePolicy::Allowed), (s2sdk::CSTeam::CT, WirePolicy::Forbidden)] {
+        for side in [s2sdk::CSTeam::T, s2sdk::CSTeam::CT] {
             SIDE.store(side as i32, Relaxed);
             BOMB.store(false, Relaxed);
             // Drain the native C4 once the host removes it between rounds.
@@ -247,8 +257,8 @@ fn mode_audit_single_plant_and_unmatched_completion() {
             rt.event("bomb_planted", 2);
             BOMB.store(true, Relaxed);
             PLANT_TICK.store(PLANT_TICK.load(Relaxed) + 1, Relaxed);
-            rt.bombs.update(None, false, round, &rt.players, &mut rt.rng).unwrap();
-            assert_eq!(rt.bombs.wire_policy(round, 888), expected);
+            assert!(rt.bombs.update(None, false, round, &rt.players, &mut rt.rng).faults.is_empty());
+            assert_eq!(rt.bombs.wire_policy(round, 888), WirePolicy::Allowed);
         }
     }
 }
@@ -269,7 +279,7 @@ fn mode_audit_prestart_one_late_pawn() {
     for stage in ["two_ready", "late_until_start", "late_resolved_by_start", "slot_reused"] {
         let (mut rt, _base) = composed_runtime(MODES);
         let _m = unsafe {
-            mock_imports! {s2sdk::__s2sdk_IsClientInGame=in_game;s2sdk::__s2sdk_GetEventPlayerSlot=from_event;s2sdk::__s2sdk_GetClientTeam=takeover_team;s2sdk::__s2sdk_IsFakeClient=fake;s2sdk::__s2sdk_FindConVar=lifecycle_find_convar;s2sdk::__s2sdk_PrintToConsole=console;}
+            mock_imports! {s2sdk::__s2sdk_IsClientInGame=in_game;s2sdk::__s2sdk_GetEventPlayerSlot=from_event; s2sdk::__s2sdk_GetEntityAbsOrigin=takeover_entity_origin;s2sdk::__s2sdk_GetClientTeam=takeover_team;s2sdk::__s2sdk_IsFakeClient=fake;s2sdk::__s2sdk_FindConVar=lifecycle_find_convar;s2sdk::__s2sdk_PrintToConsole=console;}
         };
         TAKEOVER_TICK.store(20, Relaxed);
         rt.controller.force_next(NextMode::Id("ordinary".into())).unwrap();

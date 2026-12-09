@@ -4,7 +4,7 @@
 use super::{EngineAction, Runtime, active_combat_phase};
 use crate::process_afterburn_ignite;
 use crate::{
-    fault::{Fault, Mechanism},
+    fault::Fault,
     game::{self, LivePlayer},
     s2sdk,
 };
@@ -15,23 +15,18 @@ impl Runtime {
         self.classic_enabled()
             && active_combat_phase(self.controller.phase())
             && self.faults.capabilities().afterburn
-            && self
-                .controller
-                .current_mode()
-                .is_some_and(|mode| mode.afterburn.is_some() || mode.hot_floor.is_some())
+            && (self.demands("afterburn") || self.demands("hot_floor"))
     }
 
-    pub(super) fn afterburn_settings(&self) -> Option<funrounds_core::AfterburnSettings> {
+    pub(super) fn afterburn_settings(&self, player: LivePlayer) -> Option<funrounds_core::AfterburnSettings> {
         (self.classic_enabled() && active_combat_phase(self.controller.phase()) && self.faults.capabilities().afterburn)
-            .then(|| self.controller.current_mode().and_then(|mode| mode.afterburn))
+            .then(|| self.player_state(player).and_then(|state| state.mechanisms.afterburn))
             .flatten()
     }
 
     pub(crate) fn afterburn_action_valid(&self, task: PlayerTask, player: LivePlayer) -> bool {
         self.managed_burn_enabled()
-            && self.players.validates(task, self.controller.generation(), player.pawn_handle as u32)
-            && LivePlayer::resolve(player.slot) == Some(player)
-            && self.controllers.get(&player.slot) == Some(&player.controller_handle)
+            && self.owned_live_task_player(task) == Some(player)
             && self.afterburns.is_active(task, player, f64::from(s2sdk::GetGameTime()))
     }
 
@@ -55,8 +50,8 @@ impl Runtime {
         true
     }
 
-    pub(crate) fn afterburn_ignition_failed(&mut self, message: impl Into<String>) {
-        self.handle_fault(Fault::mechanism(Mechanism::Afterburn, message));
+    pub(crate) fn afterburn_ignition_failed(&mut self, slot: i32, message: impl Into<String>) {
+        self.record_fault(Fault::operation_for_slot("afterburn.ignite", slot, message));
     }
 
     pub(crate) fn take_afterburn_cleanup(&mut self) -> Vec<i32> {
@@ -67,9 +62,8 @@ impl Runtime {
         if damage.inflictor == -1 || !s2sdk::IsValidEntHandle(damage.inflictor) {
             return;
         }
-        let (Some(settings), Some(player)) = (self.afterburn_settings(), players.victim) else {
-            return;
-        };
+        let Some(player) = players.victim else { return };
+        let Some(settings) = self.afterburn_settings(player) else { return };
         let Some(task) = self.combat_task(player) else { return };
         let now = f64::from(s2sdk::GetGameTime());
         if crate::afterburn::genuine_ground_burn(
@@ -115,11 +109,7 @@ impl Runtime {
         self.afterburns.clear_round(self.controller.generation());
         let entries = self.afterburns.entries();
         for (task, player, _) in entries {
-            if !self.managed_burn_enabled()
-                || !self.players.validates(task, self.controller.generation(), player.pawn_handle as u32)
-                || LivePlayer::resolve(player.slot) != Some(player)
-                || self.controllers.get(&player.slot) != Some(&player.controller_handle)
-            {
+            if !self.managed_burn_enabled() || self.owned_live_task_player(task) != Some(player) {
                 self.afterburns.clear_life(task);
                 continue;
             }

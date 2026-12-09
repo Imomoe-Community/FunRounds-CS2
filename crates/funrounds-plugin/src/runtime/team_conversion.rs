@@ -129,11 +129,14 @@ impl Runtime {
             && self.controller.phase() == Phase::Running
             && self.controller.capabilities().temporary_team_conversion
             && self.boss.battle.is_none()
-            && self.controller.current_mode().is_some_and(funrounds_core::Mode::uses_team_conversion)
             && shooting::teammates_are_friendly() == Ok(true)
     }
 
-    fn recipe_team_conversion(&self, caster: LivePlayer, target: LivePlayer, duration: f32) -> Option<Lease> {
+    pub(super) fn rule_conversion_candidate(&self, caster: LivePlayer, target: LivePlayer, duration: f32) -> bool {
+        self.rule_conversion_lease(caster, target, duration).is_some()
+    }
+
+    fn rule_conversion_lease(&self, caster: LivePlayer, target: LivePlayer, duration: f32) -> Option<Lease> {
         if caster == target || self.team_conversions.leases.contains_key(&target.slot) || self.team_conversions.switching.is_some() {
             return None;
         }
@@ -158,31 +161,11 @@ impl Runtime {
         self.accepts_team_conversion(lease).ok().map(|()| lease)
     }
 
-    pub(super) fn can_convert_for_recipe(&self, caster: LivePlayer, target: LivePlayer, duration: f32) -> bool {
-        self.recipe_team_conversion(caster, target, duration).is_some()
-    }
-
-    pub(super) fn prepare_recipe_conversion(&mut self, caster: LivePlayer, target: LivePlayer, duration: f32) -> Option<Switch> {
-        let lease = self.recipe_team_conversion(caster, target, duration)?;
+    /// Reserve the reversible team switch for a v2 `temporary_team_conversion` action.
+    pub(crate) fn prepare_rule_conversion(&mut self, caster: LivePlayer, target: LivePlayer, duration: f32) -> Option<Switch> {
+        let lease = self.rule_conversion_lease(caster, target, duration)?;
         self.team_conversions.leases.insert(target.slot, lease);
         self.prepare_team_switch(target.slot)
-    }
-
-    pub(super) fn recipe_conversion_active(&self, target: PlayerTask) -> bool {
-        self.team_conversions
-            .leases
-            .get(&target.player.slot)
-            .is_some_and(|lease| lease.target_task == target && lease.stage == Stage::Active)
-    }
-
-    pub(super) fn rollback_recipe_conversion(&mut self, target: PlayerTask) -> Option<Switch> {
-        let lease = self
-            .team_conversions
-            .leases
-            .get_mut(&target.player.slot)
-            .filter(|lease| lease.target_task == target)?;
-        lease.stage = Stage::Returning;
-        self.prepare_team_switch(target.player.slot)
     }
 
     fn accepts_team_conversion(&self, lease: Lease) -> Result<(), &'static str> {
@@ -201,7 +184,7 @@ impl Runtime {
         if owns_c4(lease.target) {
             return Err("c4_carrier");
         }
-        if !crate::game::entity_handles("planted_c4").is_empty() {
+        if s2sdk::IsValidEntHandle(s2sdk::FindEntityByClassname(-1, &Str::from_str("planted_c4"))) {
             return Err("planted_c4");
         }
         Ok(())

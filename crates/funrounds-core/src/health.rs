@@ -111,7 +111,9 @@ impl HealthCurve {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(default, deny_unknown_fields)]
 pub struct HealthDecay {
     pub interval: f32,
     pub percent: u8,
@@ -145,36 +147,29 @@ impl HealthDecay {
     }
 }
 
+#[cfg(feature = "legacy-v1-migrate")]
 #[derive(Clone, Debug, Default, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct HealthCurveInput {
-    #[serde(default, deserialize_with = "crate::config::present")]
-    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
+    #[serde(default, deserialize_with = "crate::jsonc::present")]
     bands: Option<Vec<HealthBand>>,
-    #[serde(default, deserialize_with = "crate::config::present")]
-    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
+    #[serde(default, deserialize_with = "crate::jsonc::present")]
     growth_step_percent: Option<u32>,
-    #[serde(default, deserialize_with = "crate::config::present")]
-    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
+    #[serde(default, deserialize_with = "crate::jsonc::present")]
     high_damage: Option<f32>,
-    #[serde(default, deserialize_with = "crate::config::present")]
-    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
+    #[serde(default, deserialize_with = "crate::jsonc::present")]
     high_speed: Option<f32>,
-    #[serde(default, deserialize_with = "crate::config::present")]
-    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
+    #[serde(default, deserialize_with = "crate::jsonc::present")]
     damage_increment: Option<f32>,
-    #[serde(default, deserialize_with = "crate::config::present")]
-    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
+    #[serde(default, deserialize_with = "crate::jsonc::present")]
     speed_increment: Option<f32>,
-    #[serde(default, deserialize_with = "crate::config::present")]
-    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
+    #[serde(default, deserialize_with = "crate::jsonc::present")]
     damage_cap: Option<f32>,
-    #[serde(default, deserialize_with = "crate::config::present")]
-    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
+    #[serde(default, deserialize_with = "crate::jsonc::present")]
     speed_cap: Option<f32>,
 }
 
+#[cfg(feature = "legacy-v1-migrate")]
 impl HealthCurveInput {
     pub(crate) fn resolve(self, defaults: Option<&Self>) -> HealthCurve {
         let fallback = HealthCurve::default();
@@ -215,21 +210,19 @@ impl HealthCurveInput {
     }
 }
 
+#[cfg(feature = "legacy-v1-migrate")]
 #[derive(Clone, Copy, Debug, Default, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct HealthDecayInput {
-    #[serde(default, deserialize_with = "crate::config::present")]
-    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
+    #[serde(default, deserialize_with = "crate::jsonc::present")]
     interval: Option<f32>,
-    #[serde(default, deserialize_with = "crate::config::present")]
-    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
+    #[serde(default, deserialize_with = "crate::jsonc::present")]
     percent: Option<u8>,
-    #[serde(default, deserialize_with = "crate::config::present")]
-    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
+    #[serde(default, deserialize_with = "crate::jsonc::present")]
     floor_percent: Option<u16>,
 }
 
+#[cfg(feature = "legacy-v1-migrate")]
 impl HealthDecayInput {
     pub(crate) fn resolve(self, defaults: Option<Self>) -> HealthDecay {
         let fallback = HealthDecay::default();
@@ -250,7 +243,7 @@ impl HealthDecayInput {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "legacy-v1-migrate"))]
 mod tests {
     use super::*;
     use crate::self_push_force;
@@ -348,7 +341,7 @@ mod tests {
             json!({"health_decay_settings": {"floor_percent": 0}}),
             json!({"health_decay_settings": {"floor_percent": -1}}),
         ] {
-            let base = include_str!("../../../tests/fixtures/configs/minimal.jsonc");
+            let base = include_str!("migrate/fixtures/v1-minimal.jsonc");
             let text = setting(base, "/modes/0/stats", field.clone());
             assert!(crate::Config::parse(&text).is_err(), "{field}");
         }
@@ -356,8 +349,9 @@ mod tests {
 
     #[test]
     fn classic_text_preserves_five_green_lines_and_console_labels() {
-        let config = crate::Config::parse(
+        let config = crate::v2::Config::parse(
             r#"{
+    "schema_version": 2,
     "modes": [
         {
             "id": "arena",
@@ -376,12 +370,12 @@ mod tests {
             [
                 " \u{4}----------------------------------------",
                 " \u{4}Arena",
-                " \u{4}回合编号 : arena",
+                " \u{4}回合编号：arena",
                 " \u{4}Custom round",
                 " \u{4}----------------------------------------",
             ]
         );
-        assert_eq!(mode.localized_console(&bundle, "zh-CN").unwrap(), "回合名称 : Arena\n回合编号 : arena");
+        assert_eq!(mode.localized_console(&bundle, "zh-CN").unwrap(), "回合名称：Arena\n回合编号：arena");
     }
 
     #[test]

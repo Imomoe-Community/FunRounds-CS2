@@ -141,6 +141,7 @@ pub(super) struct State {
     ended: Option<(RoundGeneration, funrounds_core::ChickenConfig)>,
     pub(super) cleanup: Vec<i32>,
     pub(super) purchases: HashMap<i32, PlayerTask>,
+    placement_cache: placement::MapCache,
 }
 
 impl State {
@@ -175,6 +176,7 @@ impl State {
         self.entities.discard_map_state();
         self.revenge_c4.discard_map();
         self.cleanup.clear();
+        self.placement_cache.clear();
     }
 
     fn finish_purchase(&mut self, task: PlayerTask) {
@@ -325,7 +327,7 @@ impl Runtime {
             return;
         };
         let Some(mode) = self.controller.current_mode() else { return };
-        if !mode.allows_chicken_eating(config.eating) {
+        if !config.eating.enabled_for_mode(mode.world.chicken_eating) {
             return;
         }
         let current_health = s2sdk::GetClientHealth(player.slot);
@@ -499,7 +501,7 @@ impl Runtime {
 
     pub(super) fn ordinary_chickens_enabled(&self) -> bool {
         self.controller.config().is_some_and(|config| config.chicken.is_some())
-            && self.controller.current_mode().is_some_and(|mode| mode.ordinary_chickens)
+            && self.controller.current_mode().is_some_and(|mode| mode.world.ordinary_chickens)
     }
 
     pub(super) fn cleanup_ordinary_chickens(&mut self) {
@@ -549,10 +551,10 @@ impl Runtime {
 
     #[cfg(test)]
     pub fn track_chicken(&mut self, round: RoundGeneration, handle: i32) -> bool {
-        self.track_chicken_with_scale(round, handle, funrounds_core::WorldScalePolicy::Legacy)
+        self.track_chicken_with_scale(round, handle, None)
     }
 
-    fn track_chicken_with_scale(&mut self, round: RoundGeneration, handle: i32, scale: funrounds_core::WorldScalePolicy) -> bool {
+    fn track_chicken_with_scale(&mut self, round: RoundGeneration, handle: i32, scale: Option<&funrounds_core::v2::DrawValue<f32>>) -> bool {
         if !self.ordinary_chickens.ready
             || !self.ordinary_chickens_enabled()
             || self.controller.generation() != round
@@ -567,20 +569,20 @@ impl Runtime {
         true
     }
 
-    pub(crate) fn sample_chicken_scale(&mut self) -> f32 {
-        sample_scale(&mut self.rng)
-    }
-
     pub(crate) fn track_placed_chicken(&mut self, round: RoundGeneration, handle: i32, origin: plugify::Vec3, scale: f32) -> bool {
-        if !self.track_chicken_with_scale(round, handle, funrounds_core::WorldScalePolicy::Range { min: scale, max: scale }) {
+        if !self.track_fixed_scale_chicken(round, handle, scale) {
             return false;
         }
-        let scale = super::public_properties::State::entity_model_scale(handle).unwrap_or(1.0);
-        if placement::clear(origin, scale, handle) {
+        if placement::clear(origin, handle) {
             return true;
         }
         self.finish_chicken_use(round, handle);
         false
+    }
+
+    pub(crate) fn track_fixed_scale_chicken(&mut self, round: RoundGeneration, handle: i32, scale: f32) -> bool {
+        let scale = funrounds_core::v2::DrawValue::Fixed(scale);
+        self.track_chicken_with_scale(round, handle, Some(&scale))
     }
 
     pub(crate) fn chicken_retaliation_current(&self, task: PlayerTask, player: LivePlayer, chicken: i32) -> bool {
@@ -623,12 +625,8 @@ impl Runtime {
             return;
         }
         if self.ordinary_chickens.entities.discover(handle, self.controller.generation()) {
-            self.public_properties.scale_model(
-                handle,
-                super::public_properties::ScaleKind::OrdinaryChicken,
-                funrounds_core::WorldScalePolicy::Legacy,
-                &mut self.rng,
-            );
+            self.public_properties
+                .scale_model(handle, super::public_properties::ScaleKind::OrdinaryChicken, None, &mut self.rng);
             crate::CHICKEN_DAMAGE_ACTIVE.store(true, std::sync::atomic::Ordering::Release);
         }
     }
@@ -690,7 +688,7 @@ impl Runtime {
         let round = self.controller.generation();
         if !self.classic_round()
             || !active_combat_phase(self.controller.phase())
-            || !self.controller.current_mode().is_some_and(|mode| mode.kill_loadout.is_some())
+            || !self.ordinary_chickens_enabled()
             || !self.chicken_blast_damage(damage)
         {
             self.ordinary_chickens.blast_kills.remove(&victim.slot);
@@ -858,13 +856,17 @@ impl Runtime {
                 .entities
                 .active_handles(round)
                 .into_iter()
-                .filter_map(|handle| {
-                    let origin = crate::chicken_entities::position(handle)?;
-                    let scale = super::public_properties::State::entity_model_scale(handle).unwrap_or(1.0);
-                    Some((origin, scale))
-                })
+                .filter_map(crate::chicken_entities::position)
                 .collect::<Vec<_>>();
-            for (kind, origin) in placement::plan(ordinary_count, revenge_count, &players, &occupied, sample_scale, &mut self.rng) {
+            for (kind, origin) in placement::plan(
+                &mut self.ordinary_chickens.placement_cache,
+                ordinary_count,
+                revenge_count,
+                &players,
+                &occupied,
+                sample_scale,
+                &mut self.rng,
+            ) {
                 let action = match kind {
                     placement::Kind::Ordinary(scale) => {
                         planned_ordinary += 1;
@@ -961,7 +963,10 @@ impl Runtime {
             return Ok(String::new());
         }
         let config = self.controller.config().ok_or(self.text(slot, "config.unavailable", &[]))?;
-        let price = config.prices.chicken_cash;
+        let price = crate::cash::PurchasePrice {
+            cash: config.prices.chicken_cash,
+            score: config.prices.chicken_score,
+        };
         let player_origin = s2sdk::GetEntityAbsOrigin(player.pawn_handle);
         if !player_origin.x.is_finite() || !player_origin.y.is_finite() || !player_origin.z.is_finite() {
             return Err(self.text(slot, "chicken.position_invalid", &[]));
@@ -971,11 +976,7 @@ impl Runtime {
             task,
             player,
             price,
-            origin: plugify::Vec3 {
-                x: player_origin.x + 64.0,
-                y: player_origin.y,
-                z: player_origin.z + 4.0,
-            },
+            origin: player_origin,
         }));
         Ok(String::new())
     }
@@ -1012,7 +1013,7 @@ impl Runtime {
                 self.controller
                     .config()
                     .and_then(|config| config.chicken)
-                    .is_some_and(|config| mode.allows_chicken_eating(config.eating))
+                    .is_some_and(|config| config.eating.enabled_for_mode(mode.world.chicken_eating))
             })
             && self.players.validates(task, self.controller.generation(), player.pawn_handle as u32)
             && LivePlayer::resolve(player.slot) == Some(player)
@@ -1023,7 +1024,7 @@ impl Runtime {
 
 fn sample_scale(rng: &mut rand::rngs::StdRng) -> f32 {
     if super::public_properties::State::model_scale_imports_available() {
-        return funrounds_core::WorldScalePolicy::Legacy.sample(rng).expect("legacy has a size");
+        return funrounds_core::sample_ordinary_chicken_scale(rng);
     }
     1.0
 }
@@ -1050,7 +1051,7 @@ pub enum Action {
     Purchase {
         task: PlayerTask,
         player: LivePlayer,
-        price: u32,
+        price: crate::cash::PurchasePrice,
         origin: plugify::Vec3,
     },
     Eat {
@@ -1174,7 +1175,8 @@ mod tests {
     #[test]
     fn chicken_purchase_cancellation_removes_only_the_matching_players_pending_action() {
         use super::EngineAction;
-        use funrounds_core::{Capabilities, PlayerTask, PlayerTracker, RoundController};
+        use funrounds_core::v2::{Capabilities, RoundController};
+        use funrounds_core::{PlayerTask, PlayerTracker};
 
         let round = RoundController::new(None, Capabilities::default()).unwrap().generation();
         let mut players = PlayerTracker::default();
@@ -1201,13 +1203,13 @@ mod tests {
             EngineAction::Chicken(Action::Purchase {
                 task: first,
                 player: live_player(1, 11, 101),
-                price: 1,
+                price: crate::cash::PurchasePrice::cash_only(1),
                 origin: plugify::Vec3 { x: 1.0, y: 0.0, z: 0.0 },
             }),
             EngineAction::Chicken(Action::Purchase {
                 task: second,
                 player: live_player(2, 22, 202),
-                price: 1,
+                price: crate::cash::PurchasePrice::cash_only(1),
                 origin: plugify::Vec3 { x: 2.0, y: 0.0, z: 0.0 },
             }),
         ];
@@ -1227,7 +1229,7 @@ mod tests {
         assert!(players.connect(3));
         let attacker = players.spawn(2, 1, 0x8000_1100).unwrap();
         let victim = players.spawn(3, 1, 0x8000_2200).unwrap();
-        let mut rounds = funrounds_core::RoundController::new(None, funrounds_core::Capabilities::default()).unwrap();
+        let mut rounds = funrounds_core::v2::RoundController::new(None, funrounds_core::v2::Capabilities::default()).unwrap();
         let initial_round = rounds.generation();
         let mut rng = <rand::rngs::StdRng as rand::SeedableRng>::seed_from_u64(3);
         assert!(rounds.start_round(rounds.round_key(1), false, &mut rng));
@@ -1298,5 +1300,43 @@ mod tests {
             "weapon_sg556",
             16,
         ));
+    }
+}
+#[cfg(test)]
+#[test]
+fn ordinary_chicken_spawn_scale_preserves_the_three_weighted_bands() {
+    use rand::SeedableRng;
+    unsafe extern "C" fn get_scale(_: i32) -> f32 {
+        1.0
+    }
+    unsafe extern "C" fn set_scale(_: i32, _: f32) {}
+    let _serial = crate::NATIVE_IMPORT_TEST.lock().unwrap();
+    let mut rng = rand::rngs::StdRng::seed_from_u64(732);
+    let scales: Vec<_> = unsafe {
+        let get = s2sdk::__s2sdk_GetEntityModelScale;
+        let set = s2sdk::__s2sdk_SetEntityModelScale;
+        s2sdk::__s2sdk_GetEntityModelScale = Some(get_scale);
+        s2sdk::__s2sdk_SetEntityModelScale = Some(set_scale);
+        let scales = (0..20_000).map(|_| sample_scale(&mut rng)).collect();
+        s2sdk::__s2sdk_GetEntityModelScale = get;
+        s2sdk::__s2sdk_SetEntityModelScale = set;
+        scales
+    };
+    let mut counts = [0; 3];
+    let mut extremes = [15.0f32, 0.5f32];
+    for scale in scales {
+        assert!((0.5..=15.0).contains(&scale));
+        counts[if scale < 0.75 {
+            0
+        } else if scale <= 3.0 {
+            1
+        } else {
+            2
+        }] += 1;
+        extremes = [extremes[0].min(scale), extremes[1].max(scale)];
+    }
+    assert!(extremes[0] < 0.51 && extremes[1] > 14.9);
+    for (actual, expected) in counts.into_iter().zip([4_000_i32, 12_000, 4_000]) {
+        assert!((actual - expected).abs() < 300, "scale band counts: {counts:?}");
     }
 }

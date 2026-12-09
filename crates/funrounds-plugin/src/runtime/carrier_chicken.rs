@@ -13,15 +13,16 @@ use crate::{
     game::LivePlayer,
     imomoe_native_base, s2sdk,
 };
-use funrounds_core::{CarrierDeathOutcome, CarrierDeathPolicy, Phase, PlayerTask};
+use funrounds_core::{CarrierDeathOutcome, Phase, PlayerTask, RoundGeneration, v2::world::CarrierChickenSettingsV2};
 use plugify::Vec3;
+use std::collections::HashSet;
 
 #[derive(Clone, Copy)]
 struct Carrier {
     task: PlayerTask,
     bomb: i32,
     planted_origin: Vec3,
-    policy: CarrierDeathPolicy,
+    settings: CarrierChickenSettingsV2,
     stage: Stage,
 }
 
@@ -35,7 +36,11 @@ enum Stage {
 }
 
 #[derive(Default)]
-pub(super) struct CarrierChicken(Option<Carrier>);
+pub(super) struct CarrierChicken {
+    current: Option<Carrier>,
+    round: Option<RoundGeneration>,
+    spent_bombs: HashSet<i32>,
+}
 
 enum Action {
     Activate(Carrier, LivePlayer, f32),
@@ -58,8 +63,19 @@ fn live(r: &Runtime, c: Carrier) -> Option<LivePlayer> {
 }
 
 impl Runtime {
+    pub(super) fn arm_instant_carrier_drop(&mut self, round: RoundGeneration, bomb: i32) {
+        let result = self.bombs.arm_carrier_drop(round, bomb);
+        crate::quick_defuse_hud::close_bomb(bomb);
+        for slot in self.bombs.take_closed_plant_slots() {
+            crate::quick_defuse_hud::close_plant_for_slot(slot);
+        }
+        if let Err(error) = result {
+            self.handle_fault(error);
+        }
+    }
+
     pub(super) fn record_carrier_chicken_death(&mut self, slot: i32) {
-        let Some(c) = self.carrier_chicken.0.as_mut() else { return };
+        let Some(c) = self.carrier_chicken.current.as_mut() else { return };
         if !matches!(c.stage, Stage::Active)
             || c.task.player.slot != slot
             || self.controller.generation() != c.task.round
@@ -72,16 +88,23 @@ impl Runtime {
         if !s2sdk::IsValidEntHandle(pawn) {
             return;
         }
-        c.stage = Stage::Died(c.policy.sample(&mut self.rng), s2sdk::GetEntityAbsOrigin(pawn));
+        c.stage = Stage::Died(c.settings.on_carrier_death.sample(&mut self.rng), s2sdk::GetEntityAbsOrigin(pawn));
     }
 
     fn next_carrier_chicken(&mut self) -> Option<Action> {
         let round = self.controller.generation();
-        let policy = self.controller.current_mode()?.bomb.as_ref()?.carrier_chicken?.on_carrier_death;
-        if self.carrier_chicken.0.is_some_and(|c| c.task.round != round) {
-            self.carrier_chicken.0 = None;
+        if self.carrier_chicken.round != Some(round) {
+            self.carrier_chicken = CarrierChicken {
+                round: Some(round),
+                ..CarrierChicken::default()
+            };
         }
-        if let Some(c) = self.carrier_chicken.0.as_mut()
+        if let Some(c) = self.carrier_chicken.current.filter(|c| matches!(c.stage, Stage::Spent)) {
+            self.carrier_chicken.spent_bombs.insert(c.bomb);
+            self.carrier_chicken.current = None;
+        }
+        let settings = self.controller.current_mode()?.world.bomb.as_ref()?.carrier_chicken?;
+        if let Some(c) = self.carrier_chicken.current.as_mut()
             && let Stage::Retiring { origin, tick } = c.stage
         {
             if !s2sdk::IsValidEntHandle(c.bomb) {
@@ -102,17 +125,20 @@ impl Runtime {
             && caps.chicken_pose
             && caps.recipe_inspect
             && caps.target_attack_hold)
-            .then(|| self.bombs.player_carrier_bomb(round))
+            .then(|| {
+                self.bombs
+                    .player_carrier_bomb(round, self.carrier_chicken.current.map(|c| c.bomb), &self.carrier_chicken.spent_bombs)
+            })
             .flatten();
-        if let Some(c) = self.carrier_chicken.0
+        if let Some(c) = self.carrier_chicken.current
             && current != Some((c.bomb, c.task))
         {
-            self.carrier_chicken.0 = None;
+            self.carrier_chicken.current = None;
             return matches!(c.stage, Stage::Active).then_some(Action::Release(c));
         }
         let (bomb, task) = current?;
         let deadline = bombs::carrier_fuse(bomb)?;
-        let c = match self.carrier_chicken.0 {
+        let c = match self.carrier_chicken.current {
             Some(c) => c,
             None => {
                 let pawn = LivePlayer::resolve(task.player.slot)?;
@@ -120,10 +146,10 @@ impl Runtime {
                 if !matches!(state, 0 | 1) {
                     return None;
                 }
-                self.carrier_chicken.0 = Some(Carrier {
+                self.carrier_chicken.current = Some(Carrier {
                     task,
                     bomb,
-                    policy,
+                    settings,
                     planted_origin: s2sdk::GetEntityAbsOrigin(bomb),
                     stage: Stage::Offered { held: state == 1 },
                 });
@@ -137,18 +163,18 @@ impl Runtime {
                 if !matches!(button, 0 | 1) {
                     return None;
                 }
-                self.carrier_chicken.0.as_mut()?.stage = Stage::Offered { held: button == 1 };
+                self.carrier_chicken.current.as_mut()?.stage = Stage::Offered { held: button == 1 };
                 (button == 1 && !held && !bombs::carrier_being_defused(bomb)).then_some(Action::Activate(c, player, deadline))
             }
             Stage::Active => match live(self, c) {
                 Some(player) => Some(Action::Follow(c, player)),
                 None => {
-                    self.carrier_chicken.0.as_mut()?.stage = Stage::Spent;
+                    self.carrier_chicken.current.as_mut()?.stage = Stage::Spent;
                     Some(Action::Drop(c, s2sdk::GetEntityAbsOrigin(bomb), false))
                 }
             },
             Stage::Died(outcome, origin) => {
-                self.carrier_chicken.0.as_mut()?.stage = Stage::Spent;
+                self.carrier_chicken.current.as_mut()?.stage = Stage::Spent;
                 Some(match outcome {
                     CarrierDeathOutcome::Blast => Action::Retire(c, origin),
                     CarrierDeathOutcome::DropInstantDefuse => Action::Drop(c, origin, true),
@@ -159,32 +185,48 @@ impl Runtime {
     }
 }
 
+#[cfg(test)]
+impl Runtime {
+    pub(super) fn assert_carrier_handoff_after_instant_drop(&mut self, first: (i32, i32), second: (i32, i32)) {
+        assert!(self.next_carrier_chicken().is_none());
+        let carrier = self.carrier_chicken.current.as_mut().expect("first offer");
+        assert_eq!((carrier.bomb, carrier.task.player.slot), first);
+        assert!(matches!(carrier.stage, Stage::Offered { .. }));
+        carrier.stage = Stage::Active; // The presentation was already activated.
+        self.record_carrier_chicken_death(first.1);
+        let Some(Action::Drop(carrier, _, true)) = self.next_carrier_chicken() else {
+            panic!("first carrier must take the configured instant drop");
+        };
+        self.arm_instant_carrier_drop(carrier.task.round, carrier.bomb);
+        assert!(self.next_carrier_chicken().is_none());
+        let next = self.carrier_chicken.current.expect("second offer");
+        assert_eq!((next.bomb, next.task.player.slot), second);
+        assert!(matches!(next.stage, Stage::Offered { .. }));
+        assert!(self.carrier_chicken.spent_bombs.contains(&first.0));
+        assert!(self.bombs.is_live_planted(first.0));
+    }
+}
+
 fn fault(c: Carrier, detail: impl Into<String>) -> Fault {
     Fault::operation_for_slot("carrier_chicken", c.task.player.slot, detail).context(format!("pawn={} bomb={}", c.task.player.pawn_handle, c.bomb))
 }
 
-fn with_effect(
-    c: Carrier,
-    player: LivePlayer,
-    apply: impl FnOnce(&mut crate::effects::Effect, &funrounds_core::Mode) -> Result<(), Fault>,
-) -> Result<(), Fault> {
+fn with_effect(c: Carrier, player: LivePlayer, apply: impl FnOnce(&mut crate::effects::Effect) -> Result<(), Fault>) -> Result<(), Fault> {
     let action = EngineAction::Presentation(c.task, player);
     let prepared = runtime(|r| r.take_equipment_effect(&action))
         .transpose()
         .map_err(|error| error.into_fault(c.task.player))?
         .flatten()
         .ok_or_else(|| fault(c, "player effect unavailable"))?;
-    let super::PreparedEquipmentEffect {
-        map_epoch, mut effect, mode, ..
-    } = prepared;
-    let result = apply(&mut effect, &mode);
+    let super::PreparedEquipmentEffect { map_epoch, mut effect, .. } = prepared;
+    let result = apply(&mut effect);
     let _ = runtime(|r| r.finish_equipment_effect(map_epoch, &action, effect, Ok(Ok(()))));
     result
 }
 
 fn activate(c: Carrier, player: LivePlayer, deadline: f32) -> Result<(), Fault> {
-    with_effect(c, player, |effect, mode| {
-        if !effect.can_become_timed_chicken(mode) {
+    with_effect(c, player, |effect| {
+        if !effect.can_become_timed_chicken(false) {
             return Err(fault(c, "player presentation already owned"));
         }
         let fire = Lease {
@@ -200,16 +242,18 @@ fn activate(c: Carrier, player: LivePlayer, deadline: f32) -> Result<(), Fault> 
             if !effect.request_timed_chicken(deadline) {
                 return Err(fault(c, "chicken presentation already requested"));
             }
-            effect.update_presentation(mode, current)?;
+            effect.update_presentation(current)?;
             if !effect.is_chicken() {
                 return Err(fault(c, "chicken presentation was not applied"));
             }
-            effect.grant_attack_hold(deadline, mode.no_scope);
+            if !effect.grant_attack_hold(deadline, Mechanism::ChickenPose) {
+                return Err(fault(c, "carrier fire gate changed before hold"));
+            }
             follow(c, player)
         })();
         if result.is_err() {
             effect.cancel_timed_chicken();
-            let restore = effect.update_presentation(mode, current);
+            let restore = effect.update_presentation(current);
             effect.release_recipe_attack();
             effect.release_recipe_resource(fire);
             restore?;
@@ -217,7 +261,7 @@ fn activate(c: Carrier, player: LivePlayer, deadline: f32) -> Result<(), Fault> 
         result
     })?;
     runtime(|r| {
-        if let Some(current) = r.carrier_chicken.0.as_mut()
+        if let Some(current) = r.carrier_chicken.current.as_mut()
             && current.bomb == c.bomb
             && current.task == c.task
         {
@@ -269,8 +313,8 @@ fn drop_at(c: Carrier, origin: Vec3, instant: bool) -> Result<(), Fault> {
     };
     bombs::sync_carry_origin(c.bomb, floor, Vec3::default()).map_err(|detail| fault(c, detail))?;
     runtime(|r| {
-        if instant && r.bombs.player_carrier_bomb(c.task.round) == Some((c.bomb, c.task)) {
-            r.bombs.arm_carrier_drop(c.task.round, c.bomb);
+        if instant {
+            r.arm_instant_carrier_drop(c.task.round, c.bomb);
         }
         if r.diagnostics() {
             crate::logging::emit!(
@@ -289,10 +333,11 @@ fn drop_at(c: Carrier, origin: Vec3, instant: bool) -> Result<(), Fault> {
 
 fn retire(c: Carrier, origin: Vec3) -> Result<(), Fault> {
     // Drop any plugin timing lease before native entity teardown.
-    runtime(|r| r.bombs.abort_defuse()).transpose().map_err(|detail| fault(c, detail))?;
+    runtime(|r| r.bombs.abort_defuse_for_bomb(c.bomb)).transpose()?;
+    crate::quick_defuse_hud::close_bomb(c.bomb);
     if let Some(deadline) = bombs::carrier_fuse(c.bomb) {
         runtime(|r| {
-            if let Some(current) = r.carrier_chicken.0.as_mut()
+            if let Some(current) = r.carrier_chicken.current.as_mut()
                 && current.bomb == c.bomb
                 && current.task == c.task
             {
@@ -314,9 +359,9 @@ fn execute(action: Action) -> Result<(), Fault> {
         Action::Follow(c, player) => follow(c, player),
         Action::Release(c) => {
             if let Some(player) = runtime(|r| live(r, c)).flatten() {
-                with_effect(c, player, |effect, mode| {
+                with_effect(c, player, |effect| {
                     effect.cancel_timed_chicken();
-                    let presentation = effect.update_presentation(mode, || runtime(|r| live(r, c) == Some(player)).unwrap_or(false));
+                    let presentation = effect.update_presentation(|| runtime(|r| live(r, c) == Some(player)).unwrap_or(false));
                     effect.release_recipe_attack();
                     presentation
                 })?;
@@ -326,7 +371,7 @@ fn execute(action: Action) -> Result<(), Fault> {
         Action::Drop(c, at, instant) => drop_at(c, at, instant),
         Action::Retire(c, at) => retire(c, at),
         Action::Blast(c, at) => {
-            bombs::carrier_death_blast(at).map_err(|detail| fault(c, detail))?;
+            bombs::carrier_death_blast(at, c.settings.blast_damage, c.settings.blast_radius).map_err(|detail| fault(c, detail))?;
             crate::logging::emit!(
                 Debug,
                 "chicken",

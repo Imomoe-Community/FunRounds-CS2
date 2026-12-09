@@ -5,7 +5,7 @@ use super::*;
 
 #[test]
 fn weapon_inventory_reads_follow_pickups_and_frames_not_combat_traffic() {
-    use funrounds_core::{WorldScale, WorldScalePolicy};
+    use funrounds_core::v2::{DrawValue, WorldScaleV2};
     use std::sync::atomic::Ordering;
 
     let _imports = crate::NATIVE_IMPORT_TEST.lock().unwrap();
@@ -36,9 +36,9 @@ fn weapon_inventory_reads_follow_pickups_and_frames_not_combat_traffic() {
     assert!(runtime.players.connect(5));
     assert!(runtime.players.spawn(5, 1, 500).is_some());
     runtime.controllers.insert(5, 105);
-    runtime.public_properties.configure_world_scale(WorldScale {
-        dropped_weapon: WorldScalePolicy::Range { min: 0.75, max: 0.75 },
-        ..WorldScale::default()
+    runtime.public_properties.configure_world_scale(&WorldScaleV2 {
+        dropped_weapon: Some(DrawValue::Fixed(0.75)),
+        ..WorldScaleV2::default()
     });
     let frame = |runtime: &mut Runtime| {
         runtime.public_properties.update(
@@ -71,9 +71,9 @@ fn weapon_inventory_reads_follow_pickups_and_frames_not_combat_traffic() {
     frame(&mut runtime);
     assert_eq!(f32::from_bits(DROP_SCALE.load(Ordering::Relaxed)), 0.75);
 
-    runtime.public_properties.configure_world_scale(WorldScale {
-        dropped_weapon: WorldScalePolicy::Disabled,
-        ..WorldScale::default()
+    runtime.public_properties.configure_world_scale(&WorldScaleV2 {
+        dropped_weapon: None,
+        ..WorldScaleV2::default()
     });
     assert_eq!(f32::from_bits(DROP_SCALE.load(Ordering::Relaxed)), 1.25);
     runtime.public_properties.seed_model_scale(501, 1.0, 0.8);
@@ -135,6 +135,10 @@ fn inventory_reconciliation_scales_world_drops_and_restores_pickups_without_a_dr
 }"#,
         "drop-test",
     );
+    runtime.public_properties.configure_world_scale(&funrounds_core::v2::WorldScaleV2 {
+        dropped_weapon: Some(funrounds_core::v2::DrawValue::Fixed(1.5)),
+        ..Default::default()
+    });
 
     // No model-scale import means there is no world-drop scaling to track.
     {
@@ -352,7 +356,7 @@ fn inventory_reconciliation_scales_world_drops_and_restores_pickups_without_a_dr
 #[test]
 fn disabling_world_scale_releases_only_its_category() {
     use crate::s2sdk;
-    use funrounds_core::{WorldScale, WorldScalePolicy};
+    use funrounds_core::v2::{DrawValue, WorldScaleV2};
     use rand::SeedableRng;
     use std::sync::atomic::Ordering;
 
@@ -367,17 +371,16 @@ fn disabling_world_scale_releases_only_its_category() {
     let mut state = public_properties::State::default();
     let mut rng = rand::rngs::StdRng::seed_from_u64(7);
     state.seed_model_scale(500, 1.0, 0.8);
-    state.scale_model(
-        123,
-        public_properties::ScaleKind::PlantedC4,
-        WorldScalePolicy::Range { min: 2.0, max: 2.0 },
-        &mut rng,
-    );
+    state.configure_world_scale(&WorldScaleV2 {
+        planted_c4: Some(DrawValue::Fixed(2.0)),
+        ..WorldScaleV2::default()
+    });
+    state.scale_model(123, public_properties::ScaleKind::PlantedC4, Some(&DrawValue::Fixed(2.0)), &mut rng);
     assert_eq!(state.model_scale_snapshot(123), Some((1.3, 2.0)));
     assert_eq!(f32::from_bits(DROP_SCALE.load(Ordering::Relaxed)), 2.0);
-    state.configure_world_scale(WorldScale {
-        planted_c4: WorldScalePolicy::Disabled,
-        ..WorldScale::default()
+    state.configure_world_scale(&WorldScaleV2 {
+        planted_c4: None,
+        ..WorldScaleV2::default()
     });
     assert_eq!(f32::from_bits(DROP_SCALE.load(Ordering::Relaxed)), 1.3);
     assert_eq!(state.model_scale_snapshot(123), None);
@@ -418,14 +421,14 @@ fn chicken_bomb_scales_only_the_parent_and_restores_before_detach_with_retry() {
     );
     runtime
         .public_properties
-        .scale_chicken_bomb(123, 500, funrounds_core::WorldScalePolicy::Legacy, &mut runtime.rng)
+        .scale_chicken_bomb(123, 500, Some(&funrounds_core::v2::DrawValue::Fixed(0.5)), &mut runtime.rng)
         .unwrap();
     let owner = runtime.public_properties.model_scale_snapshot(500).unwrap();
     assert_eq!(owner.0, 1.4);
     assert!((0.5..=15.0).contains(&(owner.1 / owner.0)));
     runtime
         .public_properties
-        .scale_chicken_bomb(123, 500, funrounds_core::WorldScalePolicy::Legacy, &mut runtime.rng)
+        .scale_chicken_bomb(123, 500, Some(&funrounds_core::v2::DrawValue::Fixed(0.5)), &mut runtime.rng)
         .unwrap();
     assert_eq!(
         runtime.public_properties.model_scale_snapshot(500).unwrap(),
@@ -457,7 +460,7 @@ fn chicken_bomb_scales_only_the_parent_and_restores_before_detach_with_retry() {
     assert_eq!(f32::from_bits(DROP_SCALE.load(Ordering::Relaxed)), 1.4);
     runtime
         .public_properties
-        .scale_chicken_bomb(123, 500, funrounds_core::WorldScalePolicy::Legacy, &mut runtime.rng)
+        .scale_chicken_bomb(123, 500, Some(&funrounds_core::v2::DrawValue::Fixed(0.5)), &mut runtime.rng)
         .unwrap();
     DROP_SCALE.store(22.0_f32.to_bits(), Ordering::Relaxed);
     assert!(runtime.prepare_bomb_action_scales(cleanup));
@@ -508,6 +511,10 @@ fn inventory_scan_uses_the_current_takeover_pawn_owner_slot() {
 }"#,
         "inventory-owner",
     );
+    runtime.public_properties.configure_world_scale(&funrounds_core::v2::WorldScaleV2 {
+        dropped_weapon: Some(funrounds_core::v2::DrawValue::Fixed(1.5)),
+        ..Default::default()
+    });
     assert!(runtime.players.connect(5));
     runtime.players.spawn(5, 1, 200);
     let expected = runtime.players.connection_identity(5).unwrap();
@@ -571,6 +578,10 @@ fn inventory_observation_survives_tracker_death_until_engine_releases_dropped_we
 }"#,
         "death-drop",
     );
+    runtime.public_properties.configure_world_scale(&funrounds_core::v2::WorldScaleV2 {
+        dropped_weapon: Some(funrounds_core::v2::DrawValue::Fixed(1.5)),
+        ..Default::default()
+    });
 
     runtime.public_properties.refresh_inventory(
         runtime.controller.enabled(),

@@ -38,22 +38,22 @@ pub(crate) struct ModeNames {
     historical: String,
 }
 impl ModeNames {
-    pub(crate) fn capture(mode: &funrounds_core::Mode, texts: &TextBundle) -> Result<Self, String> {
-        let historical = mode.localized_name(texts, texts.default_language())?;
-        let for_default = |language| {
-            if !mode.name.is_empty() {
-                return historical.clone();
-            }
-            // A retired custom key may never have had a translation for the new default.
-            // Keep its original historical label instead of invalidating a later reload.
-            texts
-                .render_default(language, mode.name_key.as_deref().expect("validated mode label"), &[])
-                .unwrap_or_else(|_| historical.clone())
+    pub(crate) fn capture(name: &str, name_key: Option<&str>, texts: &TextBundle) -> Result<Self, String> {
+        let Some(key) = name_key.filter(|_| name.is_empty()) else {
+            return Ok(Self {
+                localized: BTreeMap::new(),
+                historical: name.to_owned(),
+            });
         };
+        let historical = texts.render(texts.default_language(), key, &[])?;
         let localized = texts
             .external_languages()
             .chain(["zh-CN", "en", texts.default_language()])
-            .map(|language| (language.to_owned(), for_default(language)))
+            .map(|language| {
+                // A retired key can lack a translation for the new default.
+                let label = texts.render_default(language, key, &[]).unwrap_or_else(|_| historical.clone());
+                (language.to_owned(), label)
+            })
             .collect();
         Ok(Self { localized, historical })
     }
@@ -67,7 +67,7 @@ pub(crate) fn config_path(root: &Path) -> PathBuf {
 }
 
 /// Startup rejects just the invalid catalog; reload rejects the whole candidate.
-pub(crate) fn load(directory: &Path, default: &str, strict: bool, config: Option<&funrounds_core::Config>) -> Result<TextBundle, String> {
+pub(crate) fn load(directory: &Path, default: &str, strict: bool, config: Option<&funrounds_core::v2::Config>) -> Result<TextBundle, String> {
     let mut candidates = Vec::new();
     let mut reports = Vec::new();
     let paths = match TextCatalog::paths(directory) {
@@ -90,7 +90,7 @@ pub(crate) fn load(directory: &Path, default: &str, strict: bool, config: Option
         TextBundle::load(default, catalogs)?
     } else {
         let (texts, rejected) = if let Some(config) = config {
-            TextBundle::load_startup_for_config(default, candidates, config)?
+            TextBundle::load_startup_for_v2_config(default, candidates, config)?
         } else {
             TextBundle::load_startup(default, candidates)?
         };
@@ -100,7 +100,7 @@ pub(crate) fn load(directory: &Path, default: &str, strict: bool, config: Option
     let mut languages = texts.external_languages().collect::<Vec<_>>();
     languages.sort_unstable();
     for language in languages {
-        let missing = texts.missing_keys(language, config);
+        let missing = texts.missing_keys_v2(language, config);
         if !missing.is_empty() {
             reports.push(format!("{language}: {} missing keys use fallback", missing.len()));
         }
@@ -254,8 +254,9 @@ mod tests {
             ],
         )
         .unwrap();
-        let config = funrounds_core::Config::parse(
+        let config = funrounds_core::v2::Config::parse(
             r#"{
+    "schema_version": 2,
     "modes": [
         {
             "id": "previous",
@@ -267,13 +268,14 @@ mod tests {
 }"#,
         )
         .unwrap();
-        let names = ModeNames::capture(&config.modes[0], &texts).unwrap();
+        let mode = &config.modes[0];
+        let names = ModeNames::capture(&mode.name, mode.name_key.as_deref(), &texts).unwrap();
         assert_eq!(names.for_default("zh-CN"), "热身");
         assert_eq!(names.for_default("en"), "Warmup");
         assert_eq!(names.for_default("ja"), "準備");
         assert_eq!(names.for_default("pt-BR"), "热身");
         let embedded = TextBundle::embedded("zh-CN").unwrap();
-        let names = ModeNames::capture(&config.modes[0], &embedded).unwrap();
+        let names = ModeNames::capture(&mode.name, mode.name_key.as_deref(), &embedded).unwrap();
         assert_eq!(names.for_default("en"), "Warmup");
         assert_eq!(names.for_default("zh-CN"), "热身");
     }

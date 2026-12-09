@@ -416,13 +416,7 @@ impl Runtime {
             let after = self.chickens.grudge(hit.task.player, &self.players);
             crate::sounds::tactical("funrounds.tactical.c4_revenge_retire", hit.player.pawn_handle, 0.0);
             let player = game::player_name(victim);
-            self.broadcast("chicken.announce.pursuit", &[("player", &player)]);
             self.broadcast("chicken.announce.revenge_kill", &[("player", &player)]);
-            self.say(
-                victim,
-                "chicken.c4_retired",
-                &[("before", &before.to_string()), ("after", &after.to_string())],
-            );
             if self.diagnostics() {
                 crate::logging::emit!(
                     Debug,
@@ -453,7 +447,7 @@ pub(super) fn spawn(round: RoundGeneration, origin: Vec3) {
             return;
         }
     };
-    if !super::placement::clear(origin, 1.0, body) {
+    if !super::placement::clear(origin, body) {
         chicken_entities::remove(body);
         return;
     }
@@ -515,17 +509,19 @@ pub(super) fn hit(hit: Hit) {
                 return;
             };
             let origin = chicken_entities::position(source).unwrap_or_else(|| s2sdk::GetClientAbsOrigin(slot));
-            match chicken_entities::prepare_explosion(source, None, origin, blast_config) {
+            match chicken_entities::prepare_explosion(source, None, origin, blast_config, chicken_entities::BlastInflictor::Source) {
                 Ok((effect, credited)) => {
                     let mut sound_source = effect;
-                    if let Ok(particle) = crate::suicide::spawn_feedback_at(source, origin, chicken_entities::EXPLOSION_PARTICLE) {
+                    if let Ok(Some(particle)) = crate::suicide::spawn_blast_feedback_at(source, origin, chicken_entities::EXPLOSION_PARTICLE) {
                         if with_runtime(|runtime| runtime.track_suicide_feedback(particle, s2sdk::GetGameTime())).unwrap_or(false) {
                             sound_source = particle;
                         } else {
                             crate::suicide::remove_feedback(particle);
                         }
                     }
-                    crate::sounds::tactical("funrounds.tactical.c4_revenge_explosion", sound_source, blast_config.radius);
+                    if crate::callbacks_active() {
+                        crate::sounds::tactical("funrounds.tactical.c4_revenge_explosion", sound_source, blast_config.radius);
+                    }
                     if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         chicken_entities::detonate_blast(effect, source, credited);
                     }))
@@ -545,7 +541,7 @@ pub(super) fn hit(hit: Hit) {
             let at = s2sdk::GetClientAbsOrigin(slot);
             // Presentation uses only a particle and sound. The damage below is targeted,
             // not a game-rules bomb explosion or a radius hit on innocent players.
-            if let Ok(effect) = crate::suicide::spawn_feedback_at(source, at, chicken_entities::EXPLOSION_PARTICLE)
+            if let Ok(Some(effect)) = crate::suicide::spawn_blast_feedback_at(source, at, chicken_entities::EXPLOSION_PARTICLE)
                 && !with_runtime(|runtime| runtime.track_suicide_feedback(effect, s2sdk::GetGameTime())).unwrap_or(false)
             {
                 crate::suicide::remove_feedback(effect);
@@ -605,10 +601,10 @@ pub(super) fn hit(hit: Hit) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use funrounds_core::RoundController;
+    use funrounds_core::v2::RoundController;
 
     #[test]
-    fn chickens_plan_together_in_freeze_but_c4_only_attacks_in_running() {
+    fn chickens_plan_together_in_freeze_and_c4_announces_a_nonlethal_hit_in_running() {
         use crate::imomoe_native_base as native;
         use std::sync::atomic::Ordering;
 
@@ -646,12 +642,19 @@ mod tests {
         unsafe extern "C" fn hook(_: native::UseTargetCallback) -> bool {
             true
         }
+        unsafe extern "C" fn deny_particle(_: &Str) -> i32 {
+            -1
+        }
+        unsafe extern "C" fn nonlethal_damage(_: i32, _: i32, _: i32, _: &Vec3, _: &Vec3, _: f32, _: i32, _: i32, _: bool) -> i32 {
+            25
+        }
 
-        crate::runtime::tests::with_feedback_config(
+        let _callbacks = crate::CALLBACK_TEST.lock().unwrap();
+        crate::runtime::tests::with_owned_feedback_config(
             r#"{"chicken":{"spawn":{"per_player":1,"minimum":1},"revenge":{"enabled":true,"c4":{}}},
                 "modes":[{"id":"chickens","enabled":true,"name":"Chickens","description":"Freeze-time population"}]}"#,
             "chickens",
-            |runtime, _| {
+            |mut runtime, take_chat| {
                 let _ground = crate::runtime::chickens::placement::mock_ground_traces();
                 let old_follow = crate::CHICKEN_FOLLOW_BLOCK_ACTIVE.swap(true, Ordering::AcqRel);
                 let previous = unsafe {
@@ -661,6 +664,8 @@ mod tests {
                         std::ptr::replace(&raw mut s2sdk::__s2sdk_GetEntityAbsOrigin, Some(origin)),
                         std::ptr::replace(&raw mut s2sdk::__s2sdk_GetClientAbsOrigin, Some(origin)),
                         std::ptr::replace(&raw mut s2sdk::__s2sdk_GetEntityParent, Some(parent)),
+                        std::ptr::replace(&raw mut s2sdk::__s2sdk_CreateEntityByName, Some(deny_particle)),
+                        std::ptr::replace(&raw mut native::__imomoe_native_base_TakeEntityDamageWithWeapon, Some(nonlethal_damage)),
                         std::ptr::replace(&raw mut native::__imomoe_native_base_HasUseTargetSupport, Some(support)),
                         std::ptr::replace(&raw mut native::__imomoe_native_base_HookUseTarget, Some(hook)),
                         std::ptr::replace(&raw mut native::__imomoe_native_base_UnhookUseTarget, Some(hook)),
@@ -691,8 +696,8 @@ mod tests {
                     .collect();
                 assert_eq!(points.len(), 2);
                 assert_ne!(points[0].0, points[1].0);
-                assert!(points.iter().all(|(_, point)| point.x >= 640.0 && point.z == 4.0));
-                assert!((points[0].1.x - points[1].1.x).abs() >= 256.0);
+                assert!(points.iter().all(|(_, point)| point.x >= 0.0 && point.z == 4.0));
+                assert!((points[0].1.x - points[1].1.x).hypot(points[0].1.y - points[1].1.y) >= 256.0);
 
                 let round = runtime.controller.generation();
                 assert!(runtime.c4_revenge_spawn_current(round));
@@ -724,6 +729,27 @@ mod tests {
                     matches!(runtime.engine_actions.as_slice(), [EngineAction::Chicken(Action::RevengeC4(hit))] if runtime.c4_revenge_hit_current(*hit))
                 );
 
+                let [EngineAction::Chicken(Action::RevengeC4(pursuit))] = scan.as_slice() else {
+                    unreachable!()
+                };
+                let active = crate::ACTIVE.swap(true, Ordering::AcqRel);
+                let panic = crate::PANIC_PENDING.swap(false, Ordering::AcqRel);
+                assert!(crate::RUNTIME.lock().unwrap().replace(runtime).is_none());
+                hit(*pursuit);
+                let mut runtime = crate::RUNTIME.lock().unwrap().take().unwrap();
+                crate::ACTIVE.store(active, Ordering::Release);
+                crate::PANIC_PENDING.store(panic, Ordering::Release);
+                assert_eq!(
+                    take_chat(),
+                    [crate::i18n::plain_text(&runtime.text(
+                        player.slot,
+                        "chicken.announce.pursuit",
+                        &[("player", "#2")]
+                    ))]
+                );
+                assert_eq!(runtime.chickens.grudge(task.player, &runtime.players), 3);
+                assert_eq!(runtime.ordinary_chickens.revenge_c4.target(pair.body, round), Some(pair));
+
                 // Next round: a provider with available symbols can keep reporting
                 // not-ready. Do not suppress ordinary chickens or spawn C4 separately.
                 runtime.engine_actions.clear();
@@ -749,6 +775,8 @@ mod tests {
                         s2sdk::__s2sdk_GetEntityAbsOrigin,
                         s2sdk::__s2sdk_GetClientAbsOrigin,
                         s2sdk::__s2sdk_GetEntityParent,
+                        s2sdk::__s2sdk_CreateEntityByName,
+                        native::__imomoe_native_base_TakeEntityDamageWithWeapon,
                         native::__imomoe_native_base_HasUseTargetSupport,
                         native::__imomoe_native_base_HookUseTarget,
                         native::__imomoe_native_base_UnhookUseTarget,
@@ -865,11 +893,11 @@ mod tests {
             }
             assert_eq!(
                 take_chat(),
-                [
-                    crate::i18n::plain_text(&runtime.text(player.slot, "chicken.announce.pursuit", &[("player", "#2")])),
-                    crate::i18n::plain_text(&runtime.text(player.slot, "chicken.announce.revenge_kill", &[("player", "#2")])),
-                    crate::i18n::plain_text(&runtime.text(player.slot, "chicken.c4_retired", &[("before", "2"), ("after", "1")])),
-                ]
+                [crate::i18n::plain_text(&runtime.text(
+                    player.slot,
+                    "chicken.announce.revenge_kill",
+                    &[("player", "#2")]
+                ))]
             );
             assert_eq!(runtime.chickens.grudge(task.player, &runtime.players), 1);
             assert!(runtime.ordinary_chickens.revenge_c4.active.is_empty());
@@ -880,8 +908,8 @@ mod tests {
     #[test]
     fn use_retires_chicken_without_pursuit_or_grudge_reduction() {
         crate::runtime::tests::with_feedback_scene(|runtime, take_chat| {
-            let config = funrounds_core::Config::parse(
-                r#"{"chicken":{"spawn":{"per_player":1,"minimum":1},"risk_blast":{"damage":2000.0,"radius":850.0},"revenge":{"enabled":true,"c4":{"damage":250.0}}},"modes":[{"id":"c4","name":"C4","description":"C4","enabled":true}]}"#,
+            let config = funrounds_core::v2::Config::parse(
+                r#"{"schema_version":2,"chicken":{"spawn":{"per_player":1,"minimum":1},"risk_blast":{"damage":2000.0,"radius":850.0},"revenge":{"enabled":true,"c4":{"damage":250.0}}},"modes":[{"id":"c4","name":"C4","description":"C4","enabled":true,"world":{"ordinary_chickens":true}}]}"#,
             )
             .unwrap();
             runtime.controller = RoundController::new(Some(config), runtime.controller.capabilities()).unwrap();

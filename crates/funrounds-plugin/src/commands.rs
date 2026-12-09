@@ -1,7 +1,7 @@
 // Copyright (C) 2026 Mai Ooizumi
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-use crate::{bombs::WireColor, preferences::Knock};
+use crate::{choice_hud::Pick, preferences::Knock};
 use funrounds_core::NextMode;
 
 pub const NAMES: &[&str] = &[
@@ -11,14 +11,14 @@ pub const NAMES: &[&str] = &[
     "fr_reload",
     "fr_enable",
     "fr_info",
-    "fr_help",
     "fr_knock",
     "fr_c4",
     "fr_suicide",
     "fr_nvg",
-    "fr_wire",
     "fr_chicken",
     "fr_healthshot",
+    "fr_menu",
+    "fr_pick",
 ];
 
 #[derive(Debug, PartialEq, Eq)]
@@ -30,14 +30,14 @@ pub enum Command {
     Reload,
     Enable(bool),
     Info,
-    Help,
     C4,
     Suicide,
     Chicken,
     Healthshot,
     NightVision,
-    Wire(WireColor),
     Knock(Option<Knock>),
+    Menu,
+    Pick(Option<Pick>),
 }
 
 pub(crate) struct Invocation {
@@ -84,6 +84,26 @@ impl Invocation {
             name,
             parsed: Command::parse(&std::iter::once(name).chain(args).collect::<Vec<_>>()),
         }
+    }
+
+    pub(crate) fn from_command(command: Command) -> Self {
+        let name = match &command {
+            Command::Status => "fr_status",
+            Command::List | Command::ListNext => "fr_list",
+            Command::Next(_) => "fr_next",
+            Command::Reload => "fr_reload",
+            Command::Enable(_) => "fr_enable",
+            Command::Info => "fr_info",
+            Command::C4 => "fr_c4",
+            Command::Suicide => "fr_suicide",
+            Command::Chicken => "fr_chicken",
+            Command::Healthshot => "fr_healthshot",
+            Command::NightVision => "fr_nvg",
+            Command::Knock(_) => "fr_knock",
+            Command::Menu => "fr_menu",
+            Command::Pick(_) => "fr_pick",
+        };
+        Self { name, parsed: Ok(command) }
     }
 
     pub(crate) fn is_management(&self) -> bool {
@@ -147,12 +167,11 @@ impl Command {
             ["fr_chicken"] => Ok(Self::Chicken),
             ["fr_healthshot"] => Ok(Self::Healthshot),
             ["fr_nvg"] => Ok(Self::NightVision),
-            ["fr_wire", color] => WireColor::parse(color).map(Self::Wire).ok_or("command.wire_usage"),
+            ["fr_menu"] => Ok(Self::Menu),
             ["fr_status"] => Ok(Self::Status),
             ["fr_list"] => Ok(Self::List),
             ["fr_list", "next"] => Ok(Self::ListNext),
             ["fr_info"] => Ok(Self::Info),
-            ["fr_help"] => Ok(Self::Help),
             ["fr_knock"] => Ok(Self::Knock(None)),
             ["fr_knock", "0"] => Ok(Self::Knock(Some(Knock::Off))),
             ["fr_knock", "1"] => Ok(Self::Knock(Some(Knock::Always))),
@@ -163,6 +182,20 @@ impl Command {
             ["fr_next", "id", id] if !id.is_empty() => Ok(Self::Next(NextMode::Id((*id).into()))),
             ["fr_next", "random"] => Ok(Self::Next(NextMode::Random)),
             ["fr_next", id] if !id.is_empty() => Ok(Self::Next(NextMode::Id((*id).into()))),
+            ["fr_pick"] => Ok(Self::Pick(None)),
+            ["fr_pick", arg] => match arg.to_ascii_lowercase().as_str() {
+                "1" => Ok(Self::Pick(Some(Pick::Card(0)))),
+                "2" => Ok(Self::Pick(Some(Pick::Card(1)))),
+                "3" => Ok(Self::Pick(Some(Pick::Card(2)))),
+                "4" => Ok(Self::Pick(Some(Pick::Card(3)))),
+                "random" | "skip" | "0" => Ok(Self::Pick(Some(Pick::Random))),
+                _ => Err("command.usage.pick"),
+            },
+            ["fr_pick", ..] => Err("command.usage.pick"),
+            ["fr_list", ..] => Err("command.usage.list"),
+            ["fr_knock", ..] => Err("command.usage.knock"),
+            ["fr_enable", ..] => Err("command.usage.enable"),
+            ["fr_next", ..] => Err("command.usage.next"),
             _ => Err("command.usage"),
         }
     }
@@ -171,14 +204,14 @@ impl Command {
         matches!(
             self,
             Self::Info
-                | Self::Help
                 | Self::Knock(_)
                 | Self::C4
                 | Self::Suicide
                 | Self::Chicken
                 | Self::Healthshot
                 | Self::NightVision
-                | Self::Wire(_)
+                | Self::Menu
+                | Self::Pick(_)
         )
     }
 
@@ -203,14 +236,14 @@ pub fn client_executable(name: &str) -> bool {
     matches!(
         name,
         "fr_info"
-            | "fr_help"
             | "fr_knock"
             | "fr_c4"
             | "fr_suicide"
             | "fr_chicken"
             | "fr_healthshot"
             | "fr_nvg"
-            | "fr_wire"
+            | "fr_menu"
+            | "fr_pick"
             | "fr_next"
             | "fr_reload"
             | "fr_enable"
@@ -237,25 +270,29 @@ pub fn line_reply_parts(message: &str) -> impl Iterator<Item = &str> {
     })
 }
 
-pub(crate) fn parse_chat(args: &[String], chat_context: bool) -> Option<Invocation> {
-    let text = if chat_context {
-        args.join(" ")
+pub(crate) fn raw_chat_message(args: &[String], chat_context: bool) -> Option<String> {
+    if chat_context {
+        Some(args.join(" "))
     } else if matches!(args.first().map(String::as_str), Some("say" | "say_team")) {
-        args[1..].join(" ").trim_matches('"').to_owned()
+        Some(args[1..].join(" ").trim_matches('"').to_owned())
     } else {
-        return None;
-    };
+        None
+    }
+}
+
+pub(crate) fn parse_chat(args: &[String], chat_context: bool) -> Option<Invocation> {
+    let text = raw_chat_message(args, chat_context)?;
     let mut words = text.split_whitespace();
     let name = match (chat_context, words.next()?) {
-        (true, "info" | "frinfo") | (false, "!info" | "!frinfo") => "fr_info",
-        (true, "help" | "frhelp") | (false, "!help" | "!frhelp") => "fr_help",
+        (true, "info") | (false, "!info") => "fr_info",
         (true, "c4") | (false, "!c4") => "fr_c4",
         (true, "suicide") | (false, "!suicide") => "fr_suicide",
         (true, "chicken") | (false, "!chicken") => "fr_chicken",
         (true, "healthshot") | (false, "!healthshot") => "fr_healthshot",
         (true, "nvg") | (false, "!nvg") => "fr_nvg",
-        (true, "wire") | (false, "!wire") => "fr_wire",
         (true, "knock") | (false, "!knock") => "fr_knock",
+        (true, "fr") | (false, "!fr") => "fr_menu",
+        (true, "pick") | (false, "!pick") => "fr_pick",
         _ => return None,
     };
     Some(Invocation::named(name, words))
@@ -392,33 +429,6 @@ mod tests {
     }
 
     #[test]
-    fn quickdefuse_wire_is_a_bindable_player_command_with_four_exact_choices() {
-        let aliases = [
-            ("blue", WireColor::Blue),
-            ("yellow", WireColor::Yellow),
-            ("red", WireColor::Red),
-            ("green", WireColor::Green),
-        ];
-        for (color, wire) in aliases {
-            let bind = Invocation::console(["Fr_WiRe", color]);
-            assert_eq!(bind.name, "fr_wire");
-            assert_eq!(bind.parsed, Ok(Command::Wire(wire)));
-            assert_eq!(
-                parse_chat(&["say".into(), format!("!wire {color}")], false),
-                Some(Ok(Command::Wire(wire)))
-            );
-            assert_eq!(parse_chat(&[format!("wire {color}")], true), Some(Ok(Command::Wire(wire))));
-        }
-        assert_eq!(Command::parse(&["fr_wire", "BLUE"]), Ok(Command::Wire(WireColor::Blue)));
-        assert!(Command::parse(&["fr_wire"]).is_err());
-        assert!(Command::parse(&["fr_wire", "purple"]).is_err());
-        assert!(Command::parse(&["fr_wire", "blue", "red"]).is_err());
-        assert!(Command::Wire(WireColor::Blue).permits_player());
-        assert!(client_executable("fr_wire"));
-        assert!(NAMES.contains(&"fr_wire"));
-    }
-
-    #[test]
     fn status_replies_keep_all_long_unicode_diagnostics_without_native_truncation() {
         let message = format!(
             "faults=Global:[{}];Mechanism(Blue):[{}]",
@@ -436,10 +446,10 @@ mod tests {
     }
 
     #[test]
-    fn info_help_and_knock_validate_arguments_and_ignore_unrelated_chat() {
+    fn info_and_knock_validate_arguments_and_ignore_unrelated_chat() {
         let args = |words: &[&str]| words.iter().map(|word| (*word).to_owned()).collect::<Vec<_>>();
-        assert_eq!(parse_chat(&args(&["frinfo"]), true), Some(Ok(Command::Info)));
-        assert_eq!(parse_chat(&args(&["say", "!frhelp"]), false), Some(Ok(Command::Help)));
+        assert_eq!(parse_chat(&args(&["info"]), true), Some(Ok(Command::Info)));
+        assert_eq!(parse_chat(&args(&["say", "!info"]), false), Some(Ok(Command::Info)));
         assert_eq!(
             parse_chat(&args(&["say_team", "!knock 0"]), false),
             Some(Ok(Command::Knock(Some(Knock::Off))))
@@ -452,25 +462,32 @@ mod tests {
             assert!(parse_chat(&args(&words), true).is_none());
         }
         assert!(parse_chat(&args(&["say", "!knock 1;quit"]), false).unwrap().is_err());
-        for name in ["fr_help", "fr_knock"] {
-            assert!(client_executable(name));
-            assert!(Command::parse(&[name]).unwrap().permits_player());
-        }
-        for words in [vec!["fr_knock", "3"], vec!["fr_knock", "1", "extra"], vec!["fr_help", "extra"]] {
+        assert!(client_executable("fr_knock"));
+        assert!(Command::parse(&["fr_knock"]).unwrap().permits_player());
+        assert!(!NAMES.contains(&"fr_help"));
+        assert!(!client_executable("fr_help"));
+        for words in [vec!["fr_knock", "3"], vec!["fr_knock", "1", "extra"], vec!["fr_help"]] {
             assert!(Command::parse(&words).is_err());
         }
+        assert_eq!(Command::parse(&["fr_knock", "3"]), Err("command.usage.knock"));
+        assert_eq!(Command::parse(&["fr_enable", "true"]), Err("command.usage.enable"));
+        assert_eq!(Command::parse(&["fr_list", "extra"]), Err("command.usage.list"));
+        assert_eq!(Command::parse(&["fr_next"]), Err("command.usage.next"));
+        assert_eq!(Command::parse(&["fr_status", "extra"]), Err("command.usage"));
     }
 
     #[test]
-    fn short_information_aliases_keep_legacy_names_and_argument_validation() {
-        for (short, legacy, expected) in [("info", "frinfo", Command::Info), ("help", "frhelp", Command::Help)] {
-            for name in [short, legacy] {
-                assert_eq!(parse_chat(&[name.into()], true).unwrap().unwrap(), expected);
-                for say in ["say", "say_team"] {
-                    assert_eq!(parse_chat(&[say.into(), format!("\"!{name}\"")], false).unwrap().unwrap(), expected);
-                    assert!(parse_chat(&[say.into(), format!("!{name} extra")], false).unwrap().is_err());
-                }
-                assert!(parse_chat(&[name.into()], false).is_none());
+    fn info_and_retired_aliases_are_handled_strictly() {
+        assert_eq!(parse_chat(&["info".into()], true).unwrap().unwrap(), Command::Info);
+        for say in ["say", "say_team"] {
+            assert_eq!(parse_chat(&[say.into(), "\"!info\"".into()], false).unwrap().unwrap(), Command::Info);
+            assert!(parse_chat(&[say.into(), "!info extra".into()], false).unwrap().is_err());
+        }
+        assert!(parse_chat(&["info".into()], false).is_none());
+        for retired in ["help", "frhelp", "frinfo", "funrounds", "frmenu"] {
+            assert!(parse_chat(&[retired.into()], true).is_none());
+            for say in ["say", "say_team"] {
+                assert!(parse_chat(&[say.into(), format!("!{retired}")], false).is_none());
             }
         }
     }
@@ -521,6 +538,43 @@ mod tests {
             assert!(client_executable(args[0]));
             assert_eq!(command.admin_permission(), Some(node));
             assert_eq!(command.authorize(-1), Ok(()));
+        }
+    }
+
+    #[test]
+    fn menu_command_and_chat_aliases_are_player_accessible() {
+        assert_eq!(Command::parse(&["fr_menu"]), Ok(Command::Menu));
+        assert!(Command::Menu.permits_player());
+        assert!(client_executable("fr_menu"));
+        assert!(Command::parse(&["fr_menu", "extra"]).is_err());
+        assert_eq!(parse_chat(&["fr".into()], true), Some(Ok(Command::Menu)));
+        for say in ["say", "say_team"] {
+            assert_eq!(parse_chat(&[say.into(), "!fr".into()], false), Some(Ok(Command::Menu)));
+            assert!(parse_chat(&[say.into(), "!fr extra".into()], false).unwrap().is_err());
+        }
+        assert!(parse_chat(&["fr".into()], false).is_none());
+    }
+
+    #[test]
+    fn pick_command_and_chat_aliases_parse_capture_index_and_random() {
+        assert_eq!(Command::parse(&["fr_pick"]), Ok(Command::Pick(None)));
+        assert_eq!(Command::parse(&["fr_pick", "1"]), Ok(Command::Pick(Some(Pick::Card(0)))));
+        assert_eq!(Command::parse(&["fr_pick", "4"]), Ok(Command::Pick(Some(Pick::Card(3)))));
+        assert_eq!(Command::parse(&["fr_pick", "random"]), Ok(Command::Pick(Some(Pick::Random))));
+        assert_eq!(Command::parse(&["fr_pick", "skip"]), Ok(Command::Pick(Some(Pick::Random))));
+        assert!(Command::parse(&["fr_pick", "5"]).is_err());
+        assert!(Command::parse(&["fr_pick", "1", "extra"]).is_err());
+        assert!(Command::Pick(None).permits_player());
+        assert!(client_executable("fr_pick"));
+
+        assert_eq!(parse_chat(&["pick".into()], true), Some(Ok(Command::Pick(None))));
+        for say in ["say", "say_team"] {
+            assert_eq!(parse_chat(&[say.into(), "!pick".into()], false), Some(Ok(Command::Pick(None))));
+            assert_eq!(
+                parse_chat(&[say.into(), "!pick 2".into()], false),
+                Some(Ok(Command::Pick(Some(Pick::Card(1)))))
+            );
+            assert!(parse_chat(&[say.into(), "!pick 9".into()], false).unwrap().is_err());
         }
     }
 }

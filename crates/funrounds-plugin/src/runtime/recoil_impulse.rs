@@ -79,15 +79,13 @@ impl Hook {
 }
 
 impl Runtime {
-    fn current_recoil_factor(&self) -> Option<f32> {
-        if !self.classic_enabled() || !active_combat_phase(self.controller.phase()) || !self.faults.capabilities().recoil_impulse {
-            return None;
-        }
-        self.controller.current_mode()?.recoil_impulse_factor()
-    }
-
     pub(super) fn sync_recoil_impulse(&mut self) -> Result<(), Fault> {
-        self.recoil_impulse.apply(self.current_recoil_factor().is_some())
+        self.recoil_impulse.apply(
+            self.classic_enabled()
+                && active_combat_phase(self.controller.phase())
+                && self.faults.capabilities().recoil_impulse
+                && self.demands("recoil_impulse"),
+        )
     }
 }
 
@@ -99,14 +97,16 @@ unsafe extern "C" fn factor(slot: i32, pawn_handle: i32, controller_handle: i32)
         }
         let guard = RUNTIME.try_lock().ok()?;
         let runtime = guard.as_ref()?;
-        let scale = runtime.current_recoil_factor()?;
+        if runtime.recoil_impulse != Hook::Active {
+            return None;
+        }
         let player = LivePlayer {
             slot,
             controller_handle,
             pawn_handle,
         };
         runtime.combat_task(player)?;
-        (LivePlayer::resolve(slot) == Some(player)).then_some(scale)
+        runtime.player_state(player).and_then(|state| state.modifiers.recoil_impulse_scale)
     }))
     .unwrap_or_else(|_| {
         contain_failure("recoil impulse callback panic contained");

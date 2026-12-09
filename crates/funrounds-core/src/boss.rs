@@ -1,23 +1,33 @@
 // Copyright (C) 2026 Mai Ooizumi
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+#[cfg(not(feature = "legacy-v1-migrate"))]
+use crate::PlayerIdentity;
+#[cfg(feature = "legacy-v1-migrate")]
+use crate::ability_presets::{AbilityTone, AmmoSettings, ChainDamageSettings, LowHpRampSettings, ReviveOnceSettings, SelfPushSettings, preset_id};
+#[cfg(feature = "legacy-v1-migrate")]
 use crate::{
     ExplosiveBulletsInput, ExplosiveBulletsSettings, GhostInput, GhostSettings, GrappleInput, GrappleSettings, OptionalOverride, PlayerIdentity,
     RandomDamageSettings, TeamFilter, choose_optional, merge_ability,
 };
+use rand::Rng;
 use rand::seq::SliceRandom;
-use rand::{Rng, RngExt};
 use serde::Deserialize;
-use std::{collections::BTreeMap, sync::Arc};
+#[cfg(feature = "legacy-v1-migrate")]
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
+#[cfg(feature = "legacy-v1-migrate")]
 #[derive(Clone, Copy, Debug, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(untagged)]
 pub(crate) enum BossModeInput<T> {
     Enabled(bool),
     Settings(T),
 }
 
+#[cfg(feature = "legacy-v1-migrate")]
 impl<T: Default> BossModeInput<T> {
     pub(crate) fn resolve(self) -> Option<T> {
         match self {
@@ -28,6 +38,7 @@ impl<T: Default> BossModeInput<T> {
 }
 
 /// Values supplied by a temporary per-life grant, in addition to round capabilities.
+#[cfg(feature = "legacy-v1-migrate")]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct PlayerCapabilities {
     pub speed: Option<f32>,
@@ -39,39 +50,96 @@ pub struct PlayerCapabilities {
     pub bunnyhop: bool,
     pub autostrafe: bool,
     pub explosive_bullets: Option<ExplosiveBulletsSettings>,
+    pub head_scale: Option<f32>,
+    pub body_scale: Option<f32>,
+    pub damage_taken_multiplier: Option<f32>,
+    pub crouch_damage_taken_multiplier: Option<f32>,
+    pub fall_damage_multiplier: Option<f32>,
+    pub fixed_outgoing_damage: Option<f32>,
+    pub kill_heal_fraction: Option<f32>,
+    pub hit_knockback: Option<f32>,
+    pub hit_steal_bullet_chance: Option<f32>,
+    pub landing_bounce: Option<f32>,
+    pub recoil_impulse_scale: Option<f32>,
+    pub ammo: Option<AmmoSettings>,
+    pub low_hp_ramp: Option<LowHpRampSettings>,
+    pub chain_damage: Option<ChainDamageSettings>,
+    pub revive_once: Option<ReviveOnceSettings>,
+    pub self_push: Option<SelfPushSettings>,
+    pub headshots_only: bool,
+    pub silent_footsteps: bool,
+    pub first_hit_invulnerable: bool,
 }
 
+#[cfg(feature = "legacy-v1-migrate")]
 #[derive(Clone, Debug, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(default, deny_unknown_fields)]
-pub(crate) struct AbilityGroupInput {
-    #[serde(default, deserialize_with = "crate::config::present")]
-    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
+pub(crate) struct AbilityPresetInput {
+    #[serde(default, deserialize_with = "crate::jsonc::present")]
     name: Option<String>,
-    #[serde(default, deserialize_with = "crate::config::present")]
-    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
+    #[serde(default, deserialize_with = "crate::jsonc::present")]
     name_key: Option<String>,
     weight: u32,
-    #[serde(default, deserialize_with = "crate::config::present")]
-    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
+    #[serde(default, deserialize_with = "crate::jsonc::present")]
     speed: Option<f32>,
-    #[serde(default, deserialize_with = "crate::config::present")]
-    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
+    #[serde(default, deserialize_with = "crate::jsonc::present")]
     gravity: Option<f32>,
-    #[serde(default, deserialize_with = "crate::config::present")]
+    #[serde(default, deserialize_with = "crate::jsonc::present")]
     damage_multiplier: Option<OptionalOverride<f32>>,
-    #[serde(default, deserialize_with = "crate::config::present")]
+    #[serde(default, deserialize_with = "crate::jsonc::present")]
     grapple: Option<OptionalOverride<GrappleInput>>,
-    #[serde(default, deserialize_with = "crate::config::present")]
+    #[serde(default, deserialize_with = "crate::jsonc::present")]
     ghost: Option<OptionalOverride<GhostInput>>,
     throwing_knives: bool,
     bunnyhop: bool,
     autostrafe: bool,
-    #[serde(default, deserialize_with = "crate::config::present")]
+    #[serde(default, deserialize_with = "crate::jsonc::present")]
     explosive_bullets: Option<OptionalOverride<ExplosiveBulletsInput>>,
+    pub(crate) include: Vec<String>,
+    #[serde(default, deserialize_with = "crate::jsonc::present")]
+    description: Option<String>,
+    #[serde(default, deserialize_with = "crate::jsonc::present")]
+    description_key: Option<String>,
+    tone: AbilityTone,
+    #[serde(default, deserialize_with = "crate::jsonc::present")]
+    head_scale: Option<f32>,
+    #[serde(default, deserialize_with = "crate::jsonc::present")]
+    body_scale: Option<f32>,
+    #[serde(default, deserialize_with = "crate::jsonc::present")]
+    damage_taken_multiplier: Option<f32>,
+    #[serde(default, deserialize_with = "crate::jsonc::present")]
+    crouch_damage_taken_multiplier: Option<f32>,
+    #[serde(default, deserialize_with = "crate::jsonc::present")]
+    fall_damage_multiplier: Option<f32>,
+    #[serde(default, deserialize_with = "crate::jsonc::present")]
+    fixed_outgoing_damage: Option<f32>,
+    #[serde(default, deserialize_with = "crate::jsonc::present")]
+    kill_heal_fraction: Option<f32>,
+    #[serde(default, deserialize_with = "crate::jsonc::present")]
+    hit_knockback: Option<f32>,
+    #[serde(default, deserialize_with = "crate::jsonc::present")]
+    hit_steal_bullet_chance: Option<f32>,
+    #[serde(default, deserialize_with = "crate::jsonc::present")]
+    landing_bounce: Option<f32>,
+    #[serde(default, deserialize_with = "crate::jsonc::present")]
+    recoil_impulse_scale: Option<f32>,
+    #[serde(default, deserialize_with = "crate::jsonc::present")]
+    ammo: Option<AmmoSettings>,
+    #[serde(default, deserialize_with = "crate::jsonc::present")]
+    low_hp_ramp: Option<LowHpRampSettings>,
+    #[serde(default, deserialize_with = "crate::jsonc::present")]
+    chain_damage: Option<ChainDamageSettings>,
+    #[serde(default, deserialize_with = "crate::jsonc::present")]
+    revive_once: Option<ReviveOnceSettings>,
+    #[serde(default, deserialize_with = "crate::jsonc::present")]
+    self_push: Option<SelfPushSettings>,
+    headshots_only: bool,
+    silent_footsteps: bool,
+    first_hit_invulnerable: bool,
 }
 
-impl Default for AbilityGroupInput {
+#[cfg(feature = "legacy-v1-migrate")]
+impl Default for AbilityPresetInput {
     fn default() -> Self {
         Self {
             weight: 1,
@@ -86,13 +154,42 @@ impl Default for AbilityGroupInput {
             bunnyhop: false,
             autostrafe: false,
             explosive_bullets: None,
+            include: Vec::new(),
+            description: None,
+            description_key: None,
+            tone: AbilityTone::default(),
+            head_scale: None,
+            body_scale: None,
+            damage_taken_multiplier: None,
+            crouch_damage_taken_multiplier: None,
+            fall_damage_multiplier: None,
+            fixed_outgoing_damage: None,
+            kill_heal_fraction: None,
+            hit_knockback: None,
+            hit_steal_bullet_chance: None,
+            landing_bounce: None,
+            recoil_impulse_scale: None,
+            ammo: None,
+            low_hp_ramp: None,
+            chain_damage: None,
+            revive_once: None,
+            self_push: None,
+            headshots_only: false,
+            silent_footsteps: false,
+            first_hit_invulnerable: false,
         }
     }
 }
 
-impl AbilityGroupInput {
-    fn resolve(self, key: &str) -> Result<AbilityGroup, String> {
-        for (field, value) in [("name", self.name.as_deref()), ("name_key", self.name_key.as_deref())] {
+#[cfg(feature = "legacy-v1-migrate")]
+impl AbilityPresetInput {
+    pub(crate) fn resolve(&self, key: &str) -> Result<AbilityGroup, String> {
+        for (field, value) in [
+            ("name", self.name.as_deref()),
+            ("name_key", self.name_key.as_deref()),
+            ("description", self.description.as_deref()),
+            ("description_key", self.description_key.as_deref()),
+        ] {
             if value.is_some_and(|text| text.trim().is_empty() || text.contains(['\r', '\n', '\0'])) {
                 return Err(format!("{field} must be nonempty and fit one line"));
             }
@@ -100,17 +197,34 @@ impl AbilityGroupInput {
         let capabilities = PlayerCapabilities {
             speed: self.speed,
             gravity: self.gravity,
-            damage_multiplier: choose_optional(self.damage_multiplier, None, "damage_multiplier")?,
-            grapple: merge_ability(self.grapple, None, "grapple", GrappleInput::resolve)?,
-            ghost: choose_optional(self.ghost, None, "ghost")?.map(|input| input.resolve(player_ghost())),
+            damage_multiplier: choose_optional(self.damage_multiplier.clone(), None, "damage_multiplier")?,
+            grapple: merge_ability(self.grapple.clone(), None, "grapple", GrappleInput::resolve)?,
+            ghost: choose_optional(self.ghost.clone(), None, "ghost")?.map(|input| input.resolve(player_ghost())),
             throwing_knives: self.throwing_knives,
             bunnyhop: self.bunnyhop,
             autostrafe: self.autostrafe,
-            explosive_bullets: merge_ability(self.explosive_bullets, None, "explosive_bullets", ExplosiveBulletsInput::resolve)?,
+            explosive_bullets: merge_ability(self.explosive_bullets.clone(), None, "explosive_bullets", ExplosiveBulletsInput::resolve)?,
+            head_scale: self.head_scale,
+            body_scale: self.body_scale,
+            damage_taken_multiplier: self.damage_taken_multiplier,
+            crouch_damage_taken_multiplier: self.crouch_damage_taken_multiplier,
+            fall_damage_multiplier: self.fall_damage_multiplier,
+            fixed_outgoing_damage: self.fixed_outgoing_damage,
+            kill_heal_fraction: self.kill_heal_fraction,
+            hit_knockback: self.hit_knockback,
+            hit_steal_bullet_chance: self.hit_steal_bullet_chance,
+            landing_bounce: self.landing_bounce,
+            recoil_impulse_scale: self.recoil_impulse_scale,
+            ammo: self.ammo,
+            low_hp_ramp: self.low_hp_ramp,
+            chain_damage: self.chain_damage,
+            revive_once: self.revive_once,
+            self_push: self.self_push,
+            headshots_only: self.headshots_only,
+            silent_footsteps: self.silent_footsteps,
+            first_hit_invulnerable: self.first_hit_invulnerable,
         };
-        if capabilities == PlayerCapabilities::default() {
-            return Err("a skill group must grant at least one ability".into());
-        }
+        capabilities.validate_atoms()?;
         for (name, value) in [("speed", capabilities.speed), ("gravity", capabilities.gravity)] {
             if value.is_some_and(|value| !crate::valid_movement_multiplier(value)) {
                 return Err(format!("{name} must be finite, positive and at most 10"));
@@ -130,14 +244,18 @@ impl AbilityGroupInput {
         }
         Ok(AbilityGroup {
             key: key.to_owned(),
-            name: self.name,
-            name_key: self.name_key,
+            name: self.name.clone(),
+            name_key: self.name_key.clone(),
+            description: self.description.clone(),
+            description_key: self.description_key.clone(),
+            tone: self.tone,
             weight: self.weight,
             abilities: capabilities,
         })
     }
 }
 
+#[cfg(feature = "legacy-v1-migrate")]
 fn player_ghost() -> GhostSettings {
     GhostSettings {
         team: TeamFilter::All,
@@ -145,25 +263,151 @@ fn player_ghost() -> GhostSettings {
     }
 }
 
+#[cfg(feature = "legacy-v1-migrate")]
 #[derive(Clone, Debug, PartialEq)]
 pub struct AbilityGroup {
     pub key: String,
     pub name: Option<String>,
     pub name_key: Option<String>,
-    weight: u32,
+    pub(crate) weight: u32,
+    pub description: Option<String>,
+    pub description_key: Option<String>,
+    pub tone: AbilityTone,
     pub abilities: PlayerCapabilities,
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub struct BossAbilities {
-    groups: Arc<[AbilityGroup]>,
+#[cfg(feature = "legacy-v1-migrate")]
+impl AbilityGroup {
+    fn require_abilities(&self) -> Result<(), String> {
+        if self.abilities == PlayerCapabilities::default() {
+            return Err("a skill group must grant at least one ability".into());
+        }
+        Ok(())
+    }
 }
 
+#[cfg(feature = "legacy-v1-migrate")]
+pub(crate) struct PresetDefinitions<'a> {
+    input: &'a BTreeMap<String, AbilityPresetInput>,
+    local: BTreeMap<String, AbilityGroup>,
+}
+
+#[cfg(feature = "legacy-v1-migrate")]
+impl<'a> PresetDefinitions<'a> {
+    pub(crate) fn new(input: &'a BTreeMap<String, AbilityPresetInput>) -> Result<Self, String> {
+        let local = input
+            .iter()
+            .map(|(key, entry)| {
+                if key.is_empty() || !key.bytes().all(|c| c.is_ascii_alphanumeric() || b"_-".contains(&c)) {
+                    return Err(format!("{key:?}: expected an ability preset ID"));
+                }
+                entry
+                    .resolve(key)
+                    .map(|entry| (key.clone(), entry))
+                    .map_err(|error| format!("{key}: {error}"))
+            })
+            .collect::<Result<_, _>>()?;
+        let definitions = Self { input, local };
+        let mut depths = BTreeMap::new();
+        const MAX_INCLUDE_DEPTH: usize = 32;
+        for key in input.keys() {
+            let depth = definitions.max_depth(key, &mut depths).map_err(|error| format!("{key}: {error}"))?;
+            if depth > MAX_INCLUDE_DEPTH {
+                return Err(format!("{key}: ability preset include depth exceeds {MAX_INCLUDE_DEPTH} (depth {depth})"));
+            }
+        }
+        Ok(definitions)
+    }
+
+    fn max_depth(&self, root: &'a str, depths: &mut BTreeMap<&'a str, usize>) -> Result<usize, String> {
+        if let Some(&depth) = depths.get(root) {
+            return Ok(depth);
+        }
+
+        // Validate the graph before composing abilities. The explicit stack
+        // bounds call-stack use even for an invalid, arbitrarily deep graph.
+        let mut stack = vec![(root, self.input[root].include.iter(), 1)];
+        let mut active = BTreeSet::from([root]);
+        while let Some((_, children, depth)) = stack.last_mut() {
+            if let Some(reference) = children.next() {
+                let child = preset_id(reference);
+                if let Some(&child_depth) = depths.get(child) {
+                    *depth = (*depth).max(1 + child_depth);
+                } else {
+                    let entry = self.input.get(child).ok_or_else(|| format!("unknown ability preset {child:?}"))?;
+                    if !active.insert(child) {
+                        let path = stack.iter().map(|&(key, _, _)| key).collect::<Vec<_>>().join(" -> ");
+                        return Err(format!("include cycle: {path} -> {child}"));
+                    }
+                    stack.push((child, entry.include.iter(), 1));
+                }
+            } else {
+                let (key, _, depth) = stack.pop().expect("completed frame");
+                active.remove(key);
+                depths.insert(key, depth);
+                if let Some((_, _, parent_depth)) = stack.last_mut() {
+                    *parent_depth = (*parent_depth).max(1 + depth);
+                }
+            }
+        }
+        Ok(depths[root])
+    }
+
+    fn visit<'b>(&'b self, key: &'b str, seen: &mut BTreeSet<&'b str>, layers: &mut Vec<PlayerCapabilities>) -> Result<(), String> {
+        if !seen.insert(key) {
+            return Ok(());
+        }
+        let entry = self.input.get(key).ok_or_else(|| format!("unknown ability preset {key:?}"))?;
+        for reference in &entry.include {
+            self.visit(preset_id(reference), seen, layers)?;
+        }
+        layers.push(self.local[key].abilities);
+        Ok(())
+    }
+
+    fn layers<'b>(&'b self, roots: impl IntoIterator<Item = &'b str>) -> Result<Vec<PlayerCapabilities>, String> {
+        let mut layers = Vec::new();
+        let mut seen = BTreeSet::new();
+        for root in roots {
+            self.visit(preset_id(root), &mut seen, &mut layers)?;
+        }
+        Ok(layers)
+    }
+
+    pub(crate) fn resolve(&self) -> Result<BTreeMap<String, AbilityGroup>, String> {
+        self.local
+            .iter()
+            .map(|(key, entry)| {
+                let mut preset = entry.clone();
+                preset.abilities = PlayerCapabilities::compose(self.layers([key.as_str()]).map_err(|error| format!("{key}: {error}"))?);
+                preset.require_abilities().map_err(|error| format!("{key}: {error}"))?;
+                Ok((key.clone(), preset))
+            })
+            .collect()
+    }
+}
+
+#[cfg(feature = "legacy-v1-migrate")]
+#[derive(Clone, Debug, PartialEq)]
+pub struct BossAbilities {
+    pub(crate) groups: Arc<[AbilityGroup]>,
+}
+
+#[cfg(feature = "legacy-v1-migrate")]
 impl BossAbilities {
-    pub(crate) fn resolve(input: BTreeMap<String, AbilityGroupInput>) -> Result<Self, String> {
+    pub(crate) fn resolve(input: BTreeMap<String, AbilityPresetInput>, presets: &PresetDefinitions<'_>) -> Result<Self, String> {
         let mut groups = Vec::new();
         for (key, input) in input {
-            let group = input.resolve(&key).map_err(|error| format!("boss_abilities.{key}: {error}"))?;
+            let group = (|| {
+                let mut group = input.resolve(&key)?;
+                let layers = presets.layers(input.include.iter().map(String::as_str))?;
+                if !layers.is_empty() {
+                    group.abilities = PlayerCapabilities::compose(layers.into_iter().chain([group.abilities]));
+                }
+                group.require_abilities()?;
+                Ok::<_, String>(group)
+            })()
+            .map_err(|error| format!("boss_abilities.{key}: {error}"))?;
             if group.weight != 0 {
                 groups.push(group);
             }
@@ -174,15 +418,7 @@ impl BossAbilities {
         Ok(Self { groups: groups.into() })
     }
 
-    pub fn groups(&self) -> impl Iterator<Item = PlayerCapabilities> + '_ {
-        self.groups.iter().map(|group| group.abilities)
-    }
-
-    pub fn draw(&self, rng: &mut impl Rng) -> &AbilityGroup {
-        let total = self.groups.iter().map(|g| u64::from(g.weight)).sum();
-        self.select(rng.random_range(0..total))
-    }
-
+    #[cfg(test)]
     fn select(&self, mut roll: u64) -> &AbilityGroup {
         for group in self.groups.iter() {
             let weight = u64::from(group.weight);
@@ -191,7 +427,7 @@ impl BossAbilities {
             }
             roll -= weight;
         }
-        unreachable!("draw uses the sum of the group weights");
+        unreachable!("select expects roll below total group weights");
     }
 }
 
@@ -219,8 +455,8 @@ impl BossThreshold {
     }
 }
 
+#[cfg(feature = "legacy-v1-migrate")]
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(default, deny_unknown_fields)]
 pub struct BossEvolutionSettings {
     pub threshold_hp: BossThreshold,
@@ -229,23 +465,25 @@ pub struct BossEvolutionSettings {
 
 pub const BOSS_EVOLUTION_INTERVAL: f32 = 5.0;
 
-pub fn boss_evolution_growth(health: i32, armor: i32) -> (i32, i32) {
-    let next_health = if health < 150 { 300 } else { (i64::from(health) + 100) * 2 };
-    let next_armor = if armor < 100 { 200 } else { i64::from(armor) * 2 };
-    (
-        crate::capped_growth(health, next_health, crate::MAX_SETTLED_HEALTH),
-        crate::capped_growth(armor, next_armor, crate::MAX_NATIVE_ARMOR),
-    )
-}
-
 /// Heal before comparing, and use lowest slot on a tie as in the original mode.
-pub fn boss_evolution_tick(
+#[cfg(all(test, feature = "legacy-v1-migrate"))]
+pub(crate) fn boss_evolution_tick(
     players: &mut [(PlayerIdentity, i32)],
     incumbent: Option<PlayerIdentity>,
     threshold: BossThreshold,
 ) -> (Option<PlayerIdentity>, bool) {
+    boss_evolution_tick_with_healing(players, incumbent, threshold, 75, 50)
+}
+
+pub(crate) fn boss_evolution_tick_with_healing(
+    players: &mut [(PlayerIdentity, i32)],
+    incumbent: Option<PlayerIdentity>,
+    threshold: BossThreshold,
+    incumbent_heal: i32,
+    challenger_heal: i32,
+) -> (Option<PlayerIdentity>, bool) {
     for (player, hp) in players.iter_mut() {
-        let heal = if Some(*player) == incumbent { 75 } else { 50 };
+        let heal = i64::from(if Some(*player) == incumbent { incumbent_heal } else { challenger_heal });
         *hp = crate::capped_growth(*hp, i64::from(*hp) + heal, crate::MAX_SETTLED_HEALTH);
     }
     players
@@ -263,14 +501,15 @@ pub enum PostBossOutcome {
     CtWin,
 }
 
+#[cfg(feature = "legacy-v1-migrate")]
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(default, deny_unknown_fields)]
 pub struct BossBattleSettings {
     pub count: usize,
     pub post_boss_outcome: PostBossOutcome,
 }
 
+#[cfg(feature = "legacy-v1-migrate")]
 impl Default for BossBattleSettings {
     fn default() -> Self {
         Self {
@@ -288,15 +527,15 @@ pub struct BossBattleRound {
 }
 
 impl BossBattleRound {
-    pub fn select(settings: BossBattleSettings, playing_pawns: &[u32], rng: &mut impl Rng) -> Option<Self> {
-        if playing_pawns.len() < 2 || settings.count == 0 {
+    pub fn select_roles(count: usize, outcome: PostBossOutcome, playing_pawns: &[u32], rng: &mut impl Rng) -> Option<Self> {
+        if playing_pawns.len() < 2 || count == 0 {
             return None;
         }
         let mut pool = playing_pawns.to_vec();
         pool.shuffle(rng);
-        pool.truncate(settings.count.min(pool.len() - 1));
+        pool.truncate(count.min(pool.len() - 1));
         Some(Self {
-            outcome: settings.post_boss_outcome,
+            outcome,
             surviving_bosses: pool,
         })
     }
@@ -320,7 +559,7 @@ impl BossBattleRound {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "legacy-v1-migrate"))]
 mod tests {
     use super::*;
     use crate::Config;
@@ -394,12 +633,6 @@ mod tests {
         assert!(scaled.exceeded(3001, 2));
         assert!(!scaled.exceeded(3000, 2));
         assert!(!scaled.exceeded(3001, 3));
-        assert_eq!(boss_evolution_growth(149, 99), (300, 200));
-        assert_eq!(boss_evolution_growth(150, 100), (500, 200));
-        assert_eq!(boss_evolution_growth(200, 140), (600, 280));
-        let (hp, ap) = (crate::MAX_SETTLED_HEALTH, crate::MAX_NATIVE_ARMOR);
-        assert_eq!(boss_evolution_growth(hp - 20, ap - 50), (hp, ap));
-        assert_eq!(boss_evolution_growth(hp + 1, ap + 1), (hp + 1, ap + 1));
     }
 
     #[test]
@@ -408,11 +641,7 @@ mod tests {
         let mut rng = rand::rngs::StdRng::seed_from_u64(82);
         let pawns = [26, 27, 28];
         for outcome in [PostBossOutcome::Ffa, PostBossOutcome::CtWin] {
-            let settings = BossBattleSettings {
-                count: 2,
-                post_boss_outcome: outcome,
-            };
-            let mut battle = BossBattleRound::select(settings, &pawns, &mut rng).unwrap();
+            let mut battle = BossBattleRound::select_roles(2, outcome, &pawns, &mut rng).unwrap();
             let bosses = pawns.into_iter().filter(|&pawn| battle.is_boss(pawn)).collect::<Vec<_>>();
             assert_eq!(bosses.len(), 2);
             assert_eq!(battle.eliminate(999), None);
@@ -554,7 +783,7 @@ mod tests {
     }
 
     #[test]
-    fn boss_modes_require_a_weighted_pool_and_only_request_random_capability_with_tiers() {
+    fn boss_modes_require_a_weighted_pool_and_accept_random_damage_tiers() {
         let source = r#"{"modes":[{"id":"boss","enabled":true,"name":"Boss","description":"Boss",
             "abilities":{"boss_evolution":{}}}]}"#;
         assert!(Config::parse(source).unwrap_err().contains("require boss_abilities"));
@@ -567,15 +796,13 @@ mod tests {
             assert!(Config::parse(&config(pool)).is_err());
         }
         let source = config(serde_json::json!({"damage":{"damage_multiplier": -1}}));
-        let config = Config::parse(&source).unwrap();
-        let capabilities = crate::Capabilities::default();
-        assert!(!capabilities.missing_for(&config.modes[0]).contains(&"random_damage"));
+        Config::parse(&source).unwrap();
         let with_random = crate::config::tests::setting(
             &source,
             "/modes/0/abilities/boss_evolution/random_damage",
             serde_json::json!({"tiers":[{"weight":1,"kind":"multiplier","min":1,"max":2}]}),
         );
         let config = Config::parse(&with_random).unwrap();
-        assert!(capabilities.missing_for(&config.modes[0]).contains(&"random_damage"));
+        assert!(config.modes[0].boss_evolution.as_ref().unwrap().random_damage.is_some());
     }
 }

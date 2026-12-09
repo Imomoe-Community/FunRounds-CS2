@@ -31,29 +31,14 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for Leaf<T> {
     }
 }
 
-#[cfg(feature = "schema")]
-impl<T: schemars::JsonSchema> schemars::JsonSchema for Leaf<T> {
-    fn schema_name() -> std::borrow::Cow<'static, str> {
-        T::schema_name()
-    }
-    fn schema_id() -> std::borrow::Cow<'static, str> {
-        T::schema_id()
-    }
-    fn inline_schema() -> bool {
-        T::inline_schema()
-    }
-    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
-        T::json_schema(generator)
-    }
-}
-
 #[derive(Debug, Default, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
-#[cfg_attr(feature = "schema", schemars(transform = super::schema::mode_labels))]
 pub(super) struct ModeInput {
-    #[cfg_attr(feature = "schema", schemars(regex(pattern = "^[A-Za-z0-9_-]+$")))]
     pub(super) id: String,
+    #[serde(default)]
+    pub(super) vip: Leaf<VipInput>,
+    #[serde(default)]
+    pub(super) skill_pick: Leaf<SkillPickInput>,
     pub(super) enabled: bool,
     #[serde(default)]
     pub(super) name: Leaf<String>,
@@ -85,14 +70,12 @@ pub(super) struct ModeInput {
     pub(super) abilities: AbilitiesInput,
     /// Named recipes, each with one or more selectable branches. Set false or null to clear inherited settings.
     #[serde(default)]
-    #[cfg_attr(feature = "schema", schemars(transform = super::schema::recipe_map))]
     pub(super) recipes: Leaf<OptionalOverride<Recipes>>,
     /// Events that run recipes and track cooldowns and uses per life. Set false or null to clear inherited settings.
     #[serde(default)]
     pub(super) triggers: Leaf<OptionalOverride<Triggers>>,
 }
 #[derive(Debug, Default, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub(super) struct DefaultsInput {
     #[serde(default)]
@@ -117,16 +100,13 @@ pub(super) struct DefaultsInput {
     pub(super) abilities: AbilitiesInput,
     /// Named recipes, each with one or more selectable branches. Set false or null to clear inherited settings.
     #[serde(default)]
-    #[cfg_attr(feature = "schema", schemars(transform = super::schema::recipe_map))]
     pub(super) recipes: Leaf<OptionalOverride<Recipes>>,
     /// Events that run recipes and track cooldowns and uses per life. Set false or null to clear inherited settings.
     #[serde(default)]
     pub(super) triggers: Leaf<OptionalOverride<Triggers>>,
 }
 #[derive(Debug, Default, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
-#[cfg_attr(feature = "schema", schemars(transform = super::schema::warmup_constraints))]
 pub(super) struct WarmupInput {
     #[serde(default)]
     pub(super) enabled: Leaf<bool>,
@@ -150,14 +130,12 @@ pub(super) struct WarmupInput {
     pub(super) abilities: AbilitiesInput,
     /// Named recipes, each with one or more selectable branches. Set false or null to clear inherited settings.
     #[serde(default)]
-    #[cfg_attr(feature = "schema", schemars(transform = super::schema::recipe_map))]
     pub(super) recipes: Leaf<OptionalOverride<Recipes>>,
     /// Events that run recipes and track cooldowns and uses per life. Set false or null to clear inherited settings.
     #[serde(default)]
     pub(super) triggers: Leaf<OptionalOverride<Triggers>>,
 }
 #[derive(Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub(super) struct MainInput {
     #[serde(default, rename = "$schema")]
@@ -173,14 +151,20 @@ pub(super) struct MainInput {
     /// Settings for the personal night vision command, or false to disable it.
     #[serde(default)]
     pub(super) night_vision: Leaf<NightVisionInput>,
-    pub(super) boss_abilities: Option<BTreeMap<String, AbilityGroupInput>>,
+    /// Optional QuickDefuse mouse HUD; omitted or false uses native C4 interaction.
+    #[serde(default)]
+    pub(super) quick_defuse: Leaf<QuickDefuseInput>,
+    pub(super) boss_abilities: Option<BTreeMap<String, AbilityPresetInput>>,
+    #[serde(default)]
+    pub(super) ability_presets: BTreeMap<String, AbilityPresetInput>,
+    #[serde(default)]
+    pub(super) choice_card: Leaf<ChoiceCardSettings>,
     #[serde(default)]
     pub(super) defaults: DefaultsInput,
     #[serde(default)]
     pub(super) weapon_groups: BTreeMap<String, Vec<String>>,
     /// Named pools of distinct round mutators.
     #[serde(default)]
-    #[cfg_attr(feature = "schema", schemars(transform = super::mutators::pool_schema))]
     pub(super) mutator_pools: super::mutators::MutatorPools,
     pub(super) warmup: Option<WarmupInput>,
     #[serde(default)]
@@ -190,10 +174,8 @@ pub(super) struct MainInput {
 }
 
 #[derive(Clone, Debug, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(default, deny_unknown_fields)]
 pub(super) struct I18nInput {
-    #[cfg_attr(feature = "schema", schemars(regex(pattern = "^[A-Za-z][A-Za-z0-9]*([-_][A-Za-z0-9]+)*$")))]
     pub(super) default_language: String,
 }
 
@@ -206,7 +188,6 @@ impl Default for I18nInput {
 }
 
 #[derive(Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub(super) struct FragmentObject {
     #[serde(default, rename = "$schema")]
@@ -214,7 +195,6 @@ pub(super) struct FragmentObject {
     pub(super) modes: Vec<ModeInput>,
 }
 /// A fragment contains only modes; globals live in the main document.
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema), schemars(untagged))]
 pub(super) enum ModeFragmentInput {
     Array(Vec<ModeInput>),
     Object(FragmentObject),

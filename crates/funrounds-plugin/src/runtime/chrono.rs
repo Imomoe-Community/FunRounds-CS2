@@ -25,6 +25,7 @@ pub(crate) struct Shot {
     clip: i64,
     fire_time: f64,
     arrival: spatial_transfer::Arrival,
+    freeze_speed_divisor: f32,
 }
 
 impl Shot {
@@ -75,6 +76,12 @@ fn attack_hook_available() -> bool {
 }
 
 impl State {
+    pub(super) fn cancel_shot(&mut self, task: PlayerTask) {
+        if self.shot.is_some_and(|shot| shot.gate.task == task) {
+            self.shot = None;
+        }
+    }
+
     pub(super) fn hud(&self, task: PlayerTask, now: f32, snapshot: &mut super::hud::HudSnapshot) {
         let until = self.freezes.iter().find(|freeze| freeze.task == task).map(|freeze| freeze.until);
         snapshot.until("hud.effect.chrono", until, now);
@@ -152,10 +159,6 @@ impl State {
         self.stasis.release_pawn(pawn)
     }
 
-    pub(super) fn owns_fire_gate(&self, task: PlayerTask) -> bool {
-        self.shot.is_some_and(|shot| shot.gate.task == task) || self.stasis.owns_fire_gate(task)
-    }
-
     pub(super) fn owns_freeze(&self, task: PlayerTask, player: LivePlayer) -> bool {
         self.freezes.iter().any(|freeze| freeze.task == task && freeze.player == player)
     }
@@ -173,7 +176,7 @@ impl Runtime {
                 .controller
                 .pending_config()
                 .or(self.controller.config())
-                .is_some_and(|config| config.modes.iter().any(|mode| mode.enabled && mode.chrono))
+                .is_some_and(|config| config.active_modes().any(|mode| super::mode_demands(config, mode, "chrono")))
         {
             return;
         }
@@ -189,15 +192,14 @@ impl Runtime {
     }
 
     pub(super) fn chrono_enabled(&self) -> bool {
-        self.chrono_running()
-            && self.controller.current_mode().is_some_and(|mode| {
-                let caps = self.faults.capabilities();
-                (mode.chrono && caps.chrono) || (mode.temporal_stasis.is_some() && caps.temporal_stasis)
-            })
+        self.chrono_running() && {
+            let caps = self.faults.capabilities();
+            (self.demands("chrono") && caps.chrono) || (self.demands("temporal_stasis") && caps.temporal_stasis)
+        }
     }
 
     fn transfer_enabled(&self) -> bool {
-        self.chrono_running() && self.faults.capabilities().chrono && self.controller.current_mode().is_some_and(|mode| mode.chrono)
+        self.chrono_running() && self.faults.capabilities().chrono && self.demands("chrono")
     }
 
     pub(super) fn update_chrono(&mut self, now: f32) -> Result<(), Fault> {
@@ -218,9 +220,15 @@ impl Runtime {
             .filter_map(LivePlayer::resolve)
             .find(|player| player.pawn_handle == pawn);
         let Some(player) = player else { return false };
-        if self.stasis_routes_attack(player) || !self.transfer_enabled() {
+        let Some(settings) = self.player_state(player).and_then(|state| state.mechanisms.chrono) else {
+            return true;
+        };
+        if self.stasis_routes_attack(player) {
             return false;
         }
+        let Some(teleport) = settings.teleport.filter(|_| self.transfer_enabled()) else {
+            return false;
+        };
         let Some(task) = self.combat_task(player) else { return false };
         if s2sdk::GetClientActiveWeapon(player.slot) != weapon
             || s2sdk::GetEntityMoveType(pawn) != s2sdk::MoveType::Walk
@@ -231,7 +239,7 @@ impl Runtime {
         let Some((clip, fire_time)) = weapon_state(weapon).filter(|(clip, _)| *clip > 0) else {
             return false;
         };
-        let Some(arrival) = spatial_transfer::along_view(player) else {
+        let Some(arrival) = spatial_transfer::along_view(player, teleport.max_distance) else {
             self.say(player.slot, "chrono.no_arrival", &[]);
             return false;
         };
@@ -250,6 +258,7 @@ impl Runtime {
             clip,
             fire_time,
             arrival,
+            freeze_speed_divisor: teleport.freeze_speed_divisor,
         });
         true
     }
@@ -269,21 +278,14 @@ impl Runtime {
             return None;
         }
         let (clip, time) = weapon_state(weapon)?;
-        if (clip, time) == (shot.clip, shot.fire_time) {
-            return None;
-        }
-        if clip != shot.clip - 1 || time == shot.fire_time {
-            self.handle_fault(Fault::mechanism(
-                Mechanism::Chrono,
-                "Zeus changed ammo or recharge without a confirmed shot",
-            ));
-            return None;
-        }
-        Some(shot)
+        (time != shot.fire_time || clip < shot.clip).then_some(shot)
     }
 
     fn chrono_current(&self, shot: Shot) -> bool {
         self.transfer_enabled()
+            && self
+                .player_state(shot.player)
+                .is_some_and(|state| state.mechanisms.chrono.is_some_and(|settings| settings.teleport.is_some()))
             && LivePlayer::resolve(shot.player.slot) == Some(shot.player)
             && self.combat_task(shot.player) == Some(shot.gate.task)
             && s2sdk::IsValidEntHandle(shot.weapon)
@@ -297,11 +299,7 @@ impl Runtime {
         let pawn = shot.player.pawn_handle;
         let actual = s2sdk::GetEntityAbsOrigin(pawn);
         let offset = (actual.x - origin.x).hypot(actual.y - origin.y).hypot(actual.z - origin.z);
-        let destination = (actual.x - shot.arrival.origin.x)
-            .hypot(actual.y - shot.arrival.origin.y)
-            .hypot(actual.z - shot.arrival.origin.z);
-        if !offset.is_finite() || (offset - shot.arrival.distance).abs() > 1.0 || destination > 1.0 {
-            self.handle_fault(Fault::mechanism(Mechanism::Chrono, "Zeus arrival readback failed"));
+        if !offset.is_finite() || offset <= 0.0 {
             return;
         }
         crate::sounds::tactical("funrounds.tactical.chrono_teleport", pawn, 0.0);
@@ -310,13 +308,17 @@ impl Runtime {
         }
         s2sdk::SetEntityMoveType(pawn, s2sdk::MoveType::None);
         if s2sdk::GetEntityMoveType(pawn) != s2sdk::MoveType::None {
-            self.handle_fault(Fault::mechanism(Mechanism::Chrono, "Zeus could not freeze movement after arrival"));
+            self.record_fault(Fault::operation_for_slot(
+                "chrono.freeze",
+                shot.player.slot,
+                "Zeus could not freeze movement after arrival",
+            ));
             return;
         }
         self.chrono.freezes.push(Freeze {
             task: shot.gate.task,
             player: shot.player,
-            until: s2sdk::GetGameTime() + offset / 300.0,
+            until: s2sdk::GetGameTime() + offset / shot.freeze_speed_divisor,
         });
     }
 }
@@ -379,7 +381,7 @@ mod tests {
         let mut players = PlayerTracker::default();
         players.connect(2);
         let player = players.spawn(2, 1, 200).unwrap();
-        let round = funrounds_core::RoundController::new(None, Default::default()).unwrap().generation();
+        let round = funrounds_core::v2::RoundController::new(None, Default::default()).unwrap().generation();
         let freeze = Freeze {
             task: PlayerTask { player, round },
             player: LivePlayer {

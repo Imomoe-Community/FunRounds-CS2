@@ -276,12 +276,10 @@ pub(super) fn capability_probe(reasons: &mut Vec<String>) -> bool {
     crate::capability::imports!(probe;
         __s2sdk_GetClientButtons, __s2sdk_GetGameTickCount, __s2sdk_GetClientEyePosition, __s2sdk_GetClientEyeAngles,
         __s2sdk_TraceLine, __s2sdk_IsValidEntHandle, __s2sdk_EntHandleToEntPointer, __s2sdk_EntIndexToEntHandle,
-        __s2sdk_GetEntityClassname, __s2sdk_GetEntityMoveType, __s2sdk_GetEntityAbsOrigin, __s2sdk_GetEntityAbsVelocity,
+        __s2sdk_GetEntityClassname, __s2sdk_GetEntityMoveType, __s2sdk_GetEntityAbsOrigin,
         __s2sdk_SetEntityAbsVelocity, __s2sdk_GetClientGravity, __s2sdk_SetClientGravity,
         __s2sdk_GetSchemaOffset, __s2sdk_CreateEntityByName, __s2sdk_DispatchSpawn, __s2sdk_TeleportEntity,
-        __s2sdk_RemoveEntity, __s2sdk_SetEntSchemaFloat2, __s2sdk_GetEntSchemaFloat2,
-        __s2sdk_SetEntSchemaVector3D2, __s2sdk_GetEntSchemaVector3D2, __s2sdk_SetEntSchemaColor,
-        __s2sdk_GetEntSchemaColor,
+        __s2sdk_RemoveEntity, __s2sdk_SetEntSchemaFloat2, __s2sdk_SetEntSchemaVector3D2, __s2sdk_SetEntSchemaColor,
     );
     probe.require(
         unsafe { crate::imomoe_native_base::__imomoe_native_base_HasUseTargetSupport }.is_some(),
@@ -303,21 +301,6 @@ pub(super) fn capability_probe(reasons: &mut Vec<String>) -> bool {
 
 fn finite_vec(value: Vec3) -> bool {
     value.x.is_finite() && value.y.is_finite() && value.z.is_finite()
-}
-
-fn vector_near(actual: Vec3, expected: Vec3, tolerance: f32) -> bool {
-    finite_vec(actual)
-        && finite_vec(expected)
-        && (actual.x - expected.x).abs() <= tolerance
-        && (actual.y - expected.y).abs() <= tolerance
-        && (actual.z - expected.z).abs() <= tolerance
-}
-
-fn color_near(actual: Vec4, expected: Vec4, tolerance: f32) -> bool {
-    (actual.x - expected.x).abs() <= tolerance
-        && (actual.y - expected.y).abs() <= tolerance
-        && (actual.z - expected.z).abs() <= tolerance
-        && (actual.w - expected.w).abs() <= tolerance
 }
 
 fn beam_pointer(handle: i32) -> Option<usize> {
@@ -404,20 +387,9 @@ fn create_beam(player: LivePlayer, anchor: Vec3) -> Result<i32, (String, Option<
             return Err("player or beam identity changed before beam spawn".into());
         }
         s2sdk::DispatchSpawn(handle);
-        let pointer = beam_pointer(handle).ok_or_else(|| "beam disappeared during spawn".to_owned())?;
+        beam_pointer(handle).ok_or_else(|| "beam disappeared during spawn".to_owned())?;
         if s2sdk::GetEntityClassname(handle).as_str() != BEAM_CLASS {
             return Err("spawned entity no longer resolves to beam".into());
-        }
-        let origin = s2sdk::GetEntityAbsOrigin(handle);
-        let end = s2sdk::GetEntSchemaVector3D2(pointer, &end_class, &end_field, 0);
-        let width = s2sdk::GetEntSchemaFloat2(pointer, &width_class, &width_field, 0) as f32;
-        let color = s2sdk::GetEntSchemaColor(handle, &color_class, &color_field, 0);
-        if !vector_near(origin, start, 0.25)
-            || !vector_near(end, anchor, 0.25)
-            || (width - BEAM_WIDTH as f32).abs() > 0.01
-            || !color_near(color, BEAM_COLOR, 1.0)
-        {
-            return Err("beam setup readback did not match endpoint, width, or color".into());
         }
         Ok(())
     })();
@@ -428,20 +400,16 @@ fn create_beam(player: LivePlayer, anchor: Vec3) -> Result<i32, (String, Option<
 }
 
 fn update_beam(handle: i32, start: Vec3, anchor: Vec3) -> Result<(), String> {
+    beam_pointer(handle).ok_or_else(|| "owned beam handle no longer resolves".to_owned())?;
     if s2sdk::GetEntityClassname(handle).as_str() != BEAM_CLASS {
         return Err("owned beam handle or classname was lost".into());
     }
-    let pointer = beam_pointer(handle).ok_or_else(|| "owned beam handle no longer resolves".to_owned())?;
     let class = Str::from_str("CBeam");
     let end_field = Str::from_str("m_vecEndPos");
     let zero = Vec3::default();
     s2sdk::TeleportEntity(handle, &start, &zero, &zero);
+    let pointer = beam_pointer(handle).ok_or_else(|| "owned beam handle no longer resolves".to_owned())?;
     s2sdk::SetEntSchemaVector3D2(pointer, &class, &end_field, &anchor, true, 0);
-    let origin = s2sdk::GetEntityAbsOrigin(handle);
-    let endpoint = s2sdk::GetEntSchemaVector3D2(pointer, &class, &end_field, 0);
-    if !vector_near(origin, start, 0.25) || !vector_near(endpoint, anchor, 0.25) {
-        return Err("beam endpoint update failed readback".into());
-    }
     Ok(())
 }
 
@@ -455,13 +423,7 @@ fn remove_beam(handle: i32) -> bool {
 
 impl Runtime {
     fn grapple_settings(&self, player: LivePlayer) -> Option<funrounds_core::GrappleSettings> {
-        self.player_overlay(player)
-            .grapple
-            .or_else(|| self.controller.current_mode().and_then(|mode| mode.grapple))
-    }
-
-    pub(super) fn mode_grants_grapple(mode: &funrounds_core::Mode) -> bool {
-        mode.grapple.is_some() || mode.grants(|group| group.grapple.is_some())
+        self.player_state(player)?.mechanisms.grapple
     }
 
     pub(super) fn refresh_grapple_capability(&mut self) {
@@ -505,7 +467,7 @@ impl Runtime {
 
     pub(super) fn grapple_use_hook_failure(&mut self, reason: impl Into<String>) {
         let reason = reason.into();
-        if self.controller.capabilities().grapple && self.controller.current_mode().is_some_and(Self::mode_grants_grapple) {
+        if self.controller.capabilities().grapple && self.demands("grapple") {
             self.handle_fault(Fault::mechanism(Mechanism::Grapple, reason));
             return;
         }
@@ -520,14 +482,11 @@ impl Runtime {
     }
 
     pub(super) fn wants_use_target_hook(&self) -> bool {
-        self.listener_demand.grapple || self.chicken_use_configured()
+        self.listener_demand.grapple || self.chicken_use_configured() || self.listener_demand.devour
     }
 
     pub(super) fn grapple_mode_active(&self) -> bool {
-        self.controller.enabled()
-            && active_combat_phase(self.controller.phase())
-            && self.faults.capabilities().grapple
-            && self.controller.current_mode().is_some_and(Self::mode_grants_grapple)
+        self.controller.enabled() && active_combat_phase(self.controller.phase()) && self.faults.capabilities().grapple && self.demands("grapple")
     }
 
     pub(super) fn observe_grapple_buttons(&mut self, tick: i32) {
@@ -842,13 +801,11 @@ impl Runtime {
     }
 
     pub(super) fn attach_grapple_beam(&mut self, task: PlayerTask, player: LivePlayer, handle: i32) -> bool {
-        if self
-            .grapple
-            .active
-            .get(&player.slot)
-            .is_some_and(|active| active.task == task && active.player == player)
+        if let Some(active) = self.grapple.active.get_mut(&player.slot)
+            && active.task == task
+            && active.player == player
         {
-            self.grapple.active.get_mut(&player.slot).expect("active grapple exists").beam = Some(handle);
+            active.beam = Some(handle);
             crate::sounds::tactical("funrounds.tactical.grapple_attach", player.pawn_handle, 0.0);
             true
         } else {
@@ -867,7 +824,7 @@ impl Runtime {
             return;
         }
         self.cancel_grapple(task.player, StopReason::MovementInvalidated);
-        self.handle_fault(Fault::mechanism(Mechanism::Grapple, reason).context(format!("slot={} pawn={}", player.slot, player.pawn_handle)));
+        self.record_fault(Fault::operation_for_slot("grapple.pull", player.slot, reason).context(format!("pawn={}", player.pawn_handle)));
     }
 
     pub(super) fn grapple_pending_beam_current(&self, task: PlayerTask, player: LivePlayer) -> bool {
@@ -940,8 +897,14 @@ pub(crate) fn execute(action: Action, still_current: impl Fn() -> bool) -> Resul
             };
             if !pending_current {
                 let mut guard = crate::RUNTIME.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                if let Some(runtime) = guard.as_mut() {
-                    runtime.fail_grapple(task, player, "grapple input or owner changed after anchor lock".into());
+                if let Some(runtime) = guard.as_mut()
+                    && runtime
+                        .grapple
+                        .active
+                        .get(&player.slot)
+                        .is_some_and(|active| active.task == task && active.player == player)
+                {
+                    runtime.cancel_grapple(task.player, StopReason::MovementInvalidated);
                 }
                 return Ok(());
             }
@@ -1017,7 +980,7 @@ pub(crate) fn execute(action: Action, still_current: impl Fn() -> bool) -> Resul
                 z: anchor.z - origin.z,
             };
             let distance_squared = delta.x * delta.x + delta.y * delta.y + delta.z * delta.z;
-            if !distance_squared.is_finite() || distance_squared < 0.0 {
+            if !distance_squared.is_finite() {
                 let mut guard = crate::RUNTIME.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                 if let Some(runtime) = guard.as_mut() {
                     runtime.fail_grapple(task, player, "grapple pull distance became non-finite".into());
@@ -1036,7 +999,11 @@ pub(crate) fn execute(action: Action, still_current: impl Fn() -> bool) -> Resul
                 Vec3::default()
             };
             if !finite_vec(velocity) {
-                return Err(Fault::mechanism(Mechanism::Grapple, "grapple pull velocity became non-finite"));
+                let mut guard = crate::RUNTIME.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                if let Some(runtime) = guard.as_mut() {
+                    runtime.fail_grapple(task, player, "grapple pull velocity became non-finite".into());
+                }
+                return Ok(());
             }
             if still_current() {
                 s2sdk::SetEntityAbsVelocity(player.pawn_handle, &velocity);
@@ -1057,6 +1024,26 @@ pub(crate) fn execute(action: Action, still_current: impl Fn() -> bool) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn grapple_probe_requires_the_velocity_setter_but_not_the_getter() {
+        let _imports = crate::NATIVE_IMPORT_TEST.lock().unwrap();
+        let (getter, setter) = unsafe {
+            (
+                std::ptr::replace(&raw mut s2sdk::__s2sdk_GetEntityAbsVelocity, None),
+                std::ptr::replace(&raw mut s2sdk::__s2sdk_SetEntityAbsVelocity, None),
+            )
+        };
+        let mut reasons = Vec::new();
+        let available = capability_probe(&mut reasons);
+        unsafe {
+            s2sdk::__s2sdk_GetEntityAbsVelocity = getter;
+            s2sdk::__s2sdk_SetEntityAbsVelocity = setter;
+        }
+        assert!(!available);
+        assert!(reasons[0].contains("import:SetEntityAbsVelocity"));
+        assert!(!reasons[0].contains("import:GetEntityAbsVelocity"));
+    }
 
     #[test]
     fn retiring_beam_retries_a_refusal_but_finishes_on_engine_acknowledgment() {

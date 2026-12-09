@@ -3,8 +3,8 @@
 # FunRounds-CS2
 
 [![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL--3.0-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/Version-0.7.0--beta.test.1-informational.svg)](Cargo.toml)
-[![Rust Version](https://img.shields.io/badge/Rust-1.100.0-orange.svg)](rust-toolchain.toml)
+[![Version](https://img.shields.io/badge/Version-0.8.3--beta.test.1.1-informational.svg)](Cargo.toml)
+[![Rust Version](https://img.shields.io/badge/Rust-1.100.1-orange.svg)](rust-toolchain.toml)
 ![Platform: Windows and Linux x64](https://img.shields.io/badge/Platform-Windows%20%7C%20Linux%20x64-lightgrey.svg)
 [![Framework](https://img.shields.io/badge/Framework-Plugify%20%2B%20S2SDK-success.svg)](https://github.com/untrustedmodders/plugify)
 
@@ -18,7 +18,9 @@
 
 ### Overview
 
-**FunRounds-CS2** is a Rust server plugin for [Plugify](https://github.com/untrustedmodders/plugify). Combine loadouts, movement, damage and objectives into modes. The plugin picks an eligible mode at the start of the round, or an admin can choose the next one. The release includes a single example to build on.
+**FunRounds-CS2** is a Rust server plugin for [Plugify](https://github.com/untrustedmodders/plugify). Use JSONC v2 to combine loadouts, movement, damage, and objectives into modes. The plugin picks an eligible mode at the start of the round, or an admin can choose the next one. The release includes one generic example.
+
+Use 0.8.3-Beta Test 1.1 with Rust language module `1.3.0`, NativeBase `0.8.0`, and S2SDK `3.5.2`. See the [quickstart](docs/quickstart.md) for downloads and installation order.
 
 ---
 
@@ -26,8 +28,9 @@
 
 | Guide | When to use it |
 | --- | --- |
-| [Quickstart](docs/quickstart.md) | Install and play your first round, or jump to [upgrading from 0.4](docs/quickstart.md#upgrade) or [troubleshooting](docs/quickstart.md#troubleshooting). |
-| [Configuration Guide](docs/configuration.md) | Customize loadouts and rules, split modes into files, translate labels, and validate your config. |
+| [Quickstart](docs/quickstart.md) | Install the dependencies, play your first round, and troubleshoot common problems. |
+| [Upgrade Guide](docs/migration.md) | Move from JSONC v1 or legacy TOML to v2, then switch the server over. |
+| [Configuration Guide](docs/configuration.md) | Change loadouts, layer team settings, reuse presets, and validate your JSONC v2 config. |
 | [Contributing](CONTRIBUTING.md) | Report bugs, make changes, and submit a pull request. |
 
 ---
@@ -48,10 +51,10 @@
 <details>
 <summary><b>Controls and configuration details</b></summary>
 
-- In modes with the ability enabled, hold fire to charge a shot (`abilities.weapon_charge`). Use inspect to switch into or out of the underbarrel launcher (`abilities.grenade_launcher`).
+- In modes with these abilities, hold fire to charge a shot and use inspect to toggle the underbarrel launcher. Both are configured under `base.mechanisms`.
 - Bunnyhopping, air steering and shot knockback can be combined independently. Hold Jump to hang on a wall; aim at a world surface and hold Use to grapple.
-- Use `abilities.grenade_guidance` for homing grenades; it defaults to HE grenades. Use `loadout.replenish` for grenades already in the effective loadout.
-- Use `triggers` and `recipes` to connect events with effects, such as running a configured action after an actual shot.
+- Configure homing grenades under `world.grenade_guidance` and refill grenades already in the loadout with `base.loadout.replenish`.
+- Use `base.rules` to connect events to effects, or `grants` to give abilities to selected players.
 
 </details>
 
@@ -68,8 +71,11 @@ configs/
 crates/
 ├── funrounds-core/
 └── funrounds-plugin/
+docs/
 packaging/
+runtime/               # Runtime version pins
 scripts/
+ui-addon/              # Optional HUD sources
 ```
 
 <details>
@@ -100,17 +106,19 @@ scripts/
 
 | Console | Chat | Arguments | Use |
 | --- | --- | --- | --- |
-| `fr_info` | `!info` / `!frinfo` | — | Show the current mode and its description. |
-| `fr_help` | `!help` / `!frhelp` | — | Show player commands. |
+| `fr_info` | `!info` | — | Show the current mode and its description. |
+| `fr_menu` | `!fr` | — | Open the FunRounds graphical menu. Requires optional HUD assets. |
+| `fr_pick` | `!pick` | `[1–4 \| random]` | Review or select a currently offered ability. Use `random` when random selection is allowed. |
 | `fr_knock` | `!knock` | `[0\|1\|2]` | Set shot knockback preference: `0` off, `1` ground and air, `2` airborne only (default); omit the value to cycle. A mode can force knockback. |
 | `fr_c4` | `!c4` | — | Buy C4 as a Terrorist when the mode allows it. |
 | `fr_suicide` | `!suicide` | — | Start C4 self-detonation when the mode allows it. |
 | `fr_chicken` | `!chicken` | — | Buy an ordinary chicken when available. |
 | `fr_healthshot` | `!healthshot` | — | Buy a healthshot when available. |
 | `fr_nvg` | `!nvg` | — | Toggle night vision. |
-| `fr_wire` | `!wire` | `<color>` | Choose a wire color for planting or defusing: `blue`, `yellow`, `red`, or `green`. |
 
 ---
+
+<a name="build-from-source"></a>
 
 ### Building from Source
 

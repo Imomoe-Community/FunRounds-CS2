@@ -1,7 +1,16 @@
 // Copyright (C) 2026 Mai Ooizumi
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+mod ability_presets;
+pub use ability_presets::{AbilityTone, ChoiceCardSettings, LowHpRampSettings, default_capture_triggers};
+#[cfg(feature = "legacy-v1-migrate")]
+pub use ability_presets::{
+    AmmoSettings, ChainDamageSettings, PresetPool, ReviveOnceSettings, SelfPushSettings, SkillPickSettings, VipSettings, choice_timeout,
+};
+#[cfg(feature = "legacy-v1-migrate")]
+use ability_presets::{SkillPickInput, VipInput};
 mod abilities;
+#[cfg(feature = "legacy-v1-migrate")]
 use abilities::{
     BigHeadInput, ChickenAuraInput, DontStopInput, ExplosiveBulletsInput, FriendlyFireHealInput, GrappleInput, GrenadeGuidanceInput,
     HeGrenadeImpulseInput, HotFloorInput, LongFlashInput, ProximityFuseInput, RegenerationInput, WeaponOnFireInput,
@@ -18,19 +27,23 @@ pub use attributes::{
     AttributeRange, AttributeValue, HelmetValue, LifeAttributes, MAX_NATIVE_ARMOR, MAX_SETTLED_HEALTH, RandomHelmet, capped_growth,
 };
 mod boss;
-pub use boss::{
-    AbilityGroup, BOSS_EVOLUTION_INTERVAL, BossAbilities, BossBattleRound, BossBattleSettings, BossEvolutionSettings, BossThreshold,
-    PlayerCapabilities, PostBossOutcome, boss_evolution_growth, boss_evolution_tick,
-};
-use boss::{AbilityGroupInput, BossModeInput};
-mod chicken;
+#[cfg(feature = "legacy-v1-migrate")]
+pub use boss::{AbilityGroup, BossAbilities, BossBattleSettings, BossEvolutionSettings, PlayerCapabilities};
+#[cfg(feature = "legacy-v1-migrate")]
+use boss::{AbilityPresetInput, BossModeInput, PresetDefinitions};
+pub use boss::{BOSS_EVOLUTION_INTERVAL, BossBattleRound, BossThreshold, PostBossOutcome};
+pub(crate) mod chicken;
+#[cfg(feature = "legacy-v1-migrate")]
+use chicken::ChickenInput;
+#[cfg(feature = "legacy-v1-migrate")]
+use chicken::HealthshotInput;
 pub use chicken::{
     ChickenBlastConfig, ChickenConfig, ChickenDamageCause, ChickenDamageChainConfig, ChickenDamageRule, ChickenEatError, ChickenEatOutcome,
     ChickenEatingConfig, ChickenEatingState, ChickenHealConfig, ChickenHealthBasis, ChickenPercentRange, ChickenRevengeC4, ChickenRevengeConfig,
-    ChickenSpawnConfig, HealthshotConfig, HealthshotOutcome, filters_chicken_damage_chain, use_healthshot,
+    ChickenSpawnConfig, HealthshotConfig, HealthshotOutcome, filters_chicken_damage_chain, sample_ordinary_chicken_scale, use_healthshot,
 };
-use chicken::{ChickenInput, HealthshotInput};
 mod chrono;
+#[cfg(feature = "legacy-v1-migrate")]
 use chrono::TemporalStasisInput;
 pub use chrono::{InspectEdge, StasisClock, StasisStep, TemporalStasis, WeaponModeSwitch, ZeusMode};
 mod knife_bullet_parry;
@@ -46,45 +59,49 @@ pub use recipes::{
 };
 
 mod weapon_charge;
+#[cfg(feature = "legacy-v1-migrate")]
 use weapon_charge::WeaponChargeInput;
 pub use weapon_charge::{
     ChargeGate, DEFAULT_CHARGE_PARTICLE, DEFAULT_CHARGE_PARTICLE_INTERVAL, DEFAULT_CHARGE_SOUND_CUE, DEFAULT_FIRE_PARTICLE, DEFAULT_FIRE_SOUND_CUE,
     WeaponCharge, WeaponChargeSettings, chargeable_firearm,
 };
 mod ghost;
+#[cfg(feature = "legacy-v1-migrate")]
 use ghost::GhostInput;
-pub use ghost::{GhostFrame, GhostPose, GhostSettings, GhostState, ghost_alpha};
+pub use ghost::{GhostFrame, GhostHopInput, GhostPose, GhostSettings, GhostState};
 mod afterburn;
+#[cfg(feature = "legacy-v1-migrate")]
 use afterburn::AfterburnInput;
 pub use afterburn::AfterburnSettings;
 mod third_person;
+#[cfg(feature = "legacy-v1-migrate")]
 use third_person::ThirdPersonInput;
 pub use third_person::ThirdPersonSettings;
 
 mod rounds;
-pub use rounds::{Capabilities, ModeEligibility, NextMode, Phase, RoundController, RoundGeneration, RoundKey};
+pub use rounds::{Capabilities, NextMode, Phase, RoundGeneration, RoundKey};
 mod players;
 pub use players::{PlayerIdentity, PlayerTask, PlayerTracker, TeamkillCounter};
 mod rules;
 pub use rules::{
-    DODGEBALL_DAMAGE_MULTIPLIER, LIFESTEAL_MAX_HEALTH, MovementScale, PeriodicDistribution, PeriodicMovement, PeriodicSetting,
-    THROWING_KNIFE_BODY_DAMAGE, THROWING_KNIFE_ELASTICITY, THROWING_KNIFE_GRAVITY, THROWING_KNIFE_HEAD_DAMAGE, THROWING_KNIFE_HEADSHOT_DISTANCE,
-    THROWING_KNIFE_LIFETIME, THROWING_KNIFE_SPEED, TeamDeathmatch, TeamResult, dodgeball_damage, lifesteal_recovery, low_health_finish,
-    shockwave_impulse,
+    DODGEBALL_DAMAGE_MULTIPLIER, LIFESTEAL_MAX_HEALTH, MovementScale, PeriodicDistribution, PeriodicSetting, THROWING_KNIFE_BODY_DAMAGE,
+    THROWING_KNIFE_ELASTICITY, THROWING_KNIFE_GRAVITY, THROWING_KNIFE_HEAD_DAMAGE, THROWING_KNIFE_LIFETIME, THROWING_KNIFE_SPEED, TeamDeathmatch,
+    TeamResult, dodgeball_damage, low_health_finish, shockwave_impulse,
 };
 mod health;
 pub mod regions;
+#[cfg(feature = "legacy-v1-migrate")]
 use health::{HealthCurveInput, HealthDecayInput};
 mod text;
 pub use text::{TextBundle, TextCatalog, fill_chat_prefixes};
 mod combat;
-pub use combat::{CombatLife, combat_hit, weapon_damage_scale};
+pub use combat::CombatLife;
 mod random_damage;
 pub use random_damage::{RandomDamage, RandomDamageSettings};
 mod autostrafe;
 mod suicide;
 pub use autostrafe::air_strafe_input;
-pub use suicide::{DeathExplosion, SuicideSequence, suicide_blast_damage};
+pub use suicide::{DeathExplosion, SuicideSequence};
 mod equipment;
 mod football;
 mod grenade_fuse;
@@ -92,28 +109,39 @@ mod grenade_rain;
 mod money;
 pub use equipment::{KillLoadout, KnifeAllocation, WeaponLoadout, WeaponSlot, self_push_force, weapon_slot};
 pub use equipment::{item_classname, item_id};
+#[cfg(feature = "legacy-v1-migrate")]
 use football::FootballInput;
 pub use football::{FootballField, FootballGoal, FootballGoals, FootballSettings, FootballSite, football_goal_from_spawns};
 pub use grenade_fuse::{GrenadeTerminal, RandomGrenadeFuseChoice, RandomGrenadeFuseKind, RandomGrenadeFuseSettings, resolve_grenade_terminal};
+#[cfg(feature = "legacy-v1-migrate")]
 use grenade_rain::GrenadeRainInput;
 pub use grenade_rain::{GrenadeRainAttribution, GrenadeRainSettings};
 pub use health::{HealthBand, HealthCurve, HealthDecay};
 pub use money::{money_floor, money_income_credit, next_money_income_due};
 
+#[cfg(feature = "legacy-v1-migrate")]
 mod config;
-pub use config::load::decode_jsonc;
+mod jsonc;
+#[cfg(feature = "legacy-v1-migrate")]
+pub mod migrate;
 mod mode;
+#[cfg(feature = "legacy-v1-migrate")]
 mod mutators;
 pub mod player_preferences;
-#[cfg(feature = "schema")]
-pub use config::config_schemas;
-#[cfg(feature = "schema")]
-pub(crate) use config::nonnegative_override;
-pub use config::{CashPrices, Config, LogLevel, LoggingConfig, NightVisionSettings, WarmupConfig, WorldScale, WorldScalePolicy};
+mod shared_config;
+#[cfg(feature = "legacy-v1-migrate")]
+pub use config::{Config, WarmupConfig, WorldScale, WorldScalePolicy};
+#[cfg(feature = "legacy-v1-migrate")]
 pub(crate) use config::{OptionalOverride, choose_optional, merge_ability, valid_movement_multiplier};
+pub use jsonc::decode_jsonc;
 pub use mode::*;
-pub use mutators::{Mutator, MutatorDraw, MutatorFailure, MutatorRule, MutatorScope, MutatorSkip, Mutators};
-pub const VERSION: &str = "0.7-Beta Test 1";
+pub use shared_config::{CashPrices, LogLevel, LoggingConfig, NightVisionSettings, QuickDefuseSettings};
+pub mod v2;
+#[cfg(all(test, feature = "legacy-v1-migrate"))]
+pub(crate) use mutators::MutatorDraw;
+#[cfg(feature = "legacy-v1-migrate")]
+pub use mutators::{Mutator, MutatorRule, MutatorScope, MutatorSkip, Mutators};
+pub const VERSION: &str = "0.8.3-Beta Test 1.1";
 
 mod wood_build;
 pub use wood_build::{BUILD_CELL, BUILD_RISE, BuildPose, WoodBuild, WoodPiece};

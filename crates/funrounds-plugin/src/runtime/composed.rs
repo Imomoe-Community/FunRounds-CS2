@@ -49,7 +49,6 @@ struct Life {
     stopped_tick: f64,
     grounded_since: f64,
     grounded_tick: f64,
-    weapon_ready: f64,
 }
 
 impl Life {
@@ -64,7 +63,6 @@ impl Life {
             stopped_tick: now,
             grounded_since: now,
             grounded_tick: now,
-            weapon_ready: now,
         }
     }
 }
@@ -87,8 +85,9 @@ pub(super) struct State {
     flashes: HashMap<i32, Flash>, // Full pawn handle; BOT takeover changes the controlling slot.
     heads: HashMap<i32, f32>,
     rejected_heads: HashSet<i32>, // No native lease; skip this pawn until its life ends.
-    head_round: Option<(RoundGeneration, RoundHeads)>,
-    head_scales: HashMap<i32, f32>,
+    head_round: Option<RoundGeneration>,
+    drawn_heads: Vec<(funrounds_core::BigHeadSettings, RoundHeads)>,
+    head_scales: HashMap<(usize, u64), f32>,
 }
 
 #[derive(Clone, Copy)]
@@ -193,8 +192,7 @@ impl Runtime {
     pub(super) fn composed_action_valid(&self, action: &Action) -> bool {
         let player = action.player();
         self.composed_active()
-            && self.combat_task(player) == Some(action.task())
-            && LivePlayer::resolve(player.slot) == Some(player)
+            && self.owned_live_task_player(action.task()) == Some(player)
             && match action {
                 Action::Penalty { .. } => !self.combat_protected(&game::DamagePlayers {
                     victim: Some(player),
@@ -207,7 +205,7 @@ impl Runtime {
     }
 
     pub(super) fn record_regeneration_combat(&mut self, slot: i32) {
-        if !self.classic_enabled() || self.controller.current_mode().is_none_or(|mode| mode.regeneration.is_none()) {
+        if !self.classic_enabled() || self.life_state(slot).is_none_or(|state| state.mechanisms.regeneration.is_none()) {
             return;
         }
         let Some(player) = LivePlayer::resolve(slot) else { return };
@@ -216,7 +214,10 @@ impl Runtime {
     }
 
     pub(super) fn record_regeneration_combat_for(&mut self, task: PlayerTask, now: f64) {
-        if self.controller.current_mode().is_none_or(|mode| mode.regeneration.is_none()) {
+        if self
+            .life_state(task.player.slot)
+            .is_none_or(|state| state.mechanisms.regeneration.is_none())
+        {
             return;
         }
         let life = self.composed.lives.entry(task.player.slot).or_insert_with(|| Life::new(task, now));
@@ -228,39 +229,21 @@ impl Runtime {
         life.breath_pending = true;
     }
 
-    pub(super) fn queue_weapon_on_fire(&mut self, player: LivePlayer, event_weapon: &str) {
+    pub(super) fn queue_rule_weapon_action(&mut self, task: PlayerTask, fired: FiredWeapon, switch_weight: u32, drop_weight: u32) {
         if !self.composed_active() {
             return;
         }
-        let Some(settings) = self.controller.current_mode().and_then(|mode| mode.weapon_on_fire) else {
+        let Some(player) = LivePlayer::resolve(task.player.slot).filter(|player| self.combat_task(*player) == Some(task)) else {
             return;
         };
-        let Some(task) = self.combat_task(player) else { return };
-        let Some(fired) = fired_weapon(player, event_weapon) else { return };
-        let now = f64::from(s2sdk::GetGameTime());
-        let life = self.composed.lives.entry(player.slot).or_insert_with(|| Life::new(task, now));
-        if life.task != task {
-            *life = Life::new(task, now);
-        }
-        if now < life.weapon_ready || self.rng.random::<f32>() >= settings.chance {
+        let Some((switch_weight, targets)) = weapon_action_choices(player, &fired, switch_weight, drop_weight) else {
             return;
-        }
-        let switch_to = if self
-            .rng
-            .random_range(0..u64::from(settings.switch_weight) + u64::from(settings.drop_weight))
-            < u64::from(settings.switch_weight)
-        {
-            let targets: Vec<_> = s2sdk::GetClientWeapons(player.slot)
-                .iter()
-                .copied()
-                .filter(|handle| *handle != fired.handle && inventory_weapon(player, *handle))
-                .collect();
-            let Some(target) = targets.choose(&mut self.rng) else { return };
-            Some(*target)
+        };
+        let switch_to = if self.rng.random_range(0..u64::from(switch_weight) + u64::from(drop_weight)) < u64::from(switch_weight) {
+            targets.choose(&mut self.rng).copied()
         } else {
             None
         };
-        life.weapon_ready = now + f64::from(settings.cooldown_seconds);
         self.composed.weapons.push((
             s2sdk::GetGameTickCount(),
             Action::Weapon {
@@ -273,16 +256,18 @@ impl Runtime {
     }
 
     pub(super) fn queue_long_flash(&mut self, slot: i32, event: usize) {
-        if !self.composed_active() || self.controller.current_mode().is_none_or(|mode| mode.long_flash.is_none()) {
+        if !self.composed_active() {
             return;
         }
         let Some(player) = LivePlayer::resolve(slot) else { return };
         let Some(task) = self.combat_task(player) else { return };
+        let Some(settings) = self.player_state(player).and_then(|state| state.mechanisms.long_flash) else {
+            return;
+        };
         let duration = f64::from(s2sdk::GetEventFloat(event, &Str::from_str("blind_duration")));
         let now = f64::from(s2sdk::GetGameTime());
         let current_until = read_flash(player, "m_blindUntilTime");
         let current_duration = read_flash(player, "m_flFlashDuration");
-        let settings = self.controller.current_mode().and_then(|mode| mode.long_flash).expect("checked setting");
         let Some(pending_until) = funrounds_core::extended_flash_deadline(
             now,
             now + duration,
@@ -324,7 +309,9 @@ impl Runtime {
     }
 
     pub(super) fn update_composed(&mut self, now: f64, tick: i32) {
-        self.update_big_heads(roll_big_head);
+        if self.demands("big_head") || !self.composed.heads.is_empty() {
+            self.update_big_heads(roll_big_head);
+        }
         if !self.composed_active() {
             // Hurt events can create a life during freeze. Keep their healing delay,
             // but never carry frozen time into a movement penalty at freeze_end.
@@ -369,11 +356,13 @@ impl Runtime {
         self.composed
             .lives
             .retain(|slot, life| self.players.identity(*slot) == Some(life.task.player));
-        let Some(mode) = self.controller.current_mode() else { return };
-        if mode.chicken_aura.is_none() && mode.regeneration.is_none() && mode.dont_stop.is_none() && mode.hot_floor.is_none() {
+        if !["chicken_aura", "regeneration", "dont_stop", "hot_floor"]
+            .into_iter()
+            .any(|name| self.demands(name))
+        {
             return;
         }
-        let chicken_positions: Vec<_> = if mode.chicken_aura.is_some() {
+        let chicken_positions: Vec<_> = if self.demands("chicken_aura") {
             self.ordinary_chickens
                 .entities
                 .active_handles(self.controller.generation())
@@ -391,16 +380,17 @@ impl Runtime {
                 continue;
             };
             let base = combat.attributes().health;
-            let protected = combat.protected(now as f32);
+            let protected = combat.protected(now as f32) || self.rule_invulnerable(player, now as f32);
             let task = *expected;
-            if self.effects.get(&slot).is_none_or(|effect| effect.has_pending_loadout()) {
+            let Some(effect) = self.effects.get(&slot).filter(|effect| !effect.has_pending_loadout()) else {
                 continue;
-            }
+            };
+            let state = &effect.state;
             let life = self.composed.lives.entry(slot).or_insert_with(|| Life::new(task, now));
             if life.task != task {
                 *life = Life::new(task, now);
             }
-            if let Some(settings) = mode.chicken_aura
+            if let Some(settings) = state.mechanisms.chicken_aura
                 && now >= life.aura_at
             {
                 life.aura_at = now + f64::from(settings.interval_seconds);
@@ -408,10 +398,10 @@ impl Runtime {
                 if chicken_positions.iter().any(|chicken| {
                     (chicken.x - position.x).powi(2) + (chicken.y - position.y).powi(2) + (chicken.z - position.z).powi(2) <= settings.radius.powi(2)
                 }) {
-                    heal(player, base, settings.heal, mode.healing_cap_base_multiple);
+                    heal(player, base, settings.heal, state.modifiers.healing_cap_base_multiple);
                 }
             }
-            if let Some(settings) = mode.dont_stop {
+            if let Some(settings) = state.mechanisms.dont_stop {
                 let velocity = s2sdk::GetClientAbsVelocity(slot);
                 if protected
                     || !matches!(self.controller.phase(), Phase::Running | Phase::Warmup)
@@ -429,7 +419,7 @@ impl Runtime {
                     }));
                 }
             }
-            if let Some(settings) = mode.hot_floor {
+            if let Some(settings) = state.mechanisms.hot_floor {
                 if protected || !matches!(self.controller.phase(), Phase::Running | Phase::Warmup) || s2sdk::GetClientFlags(slot) & 1 == 0 {
                     life.grounded_since = now;
                     life.grounded_tick = now;
@@ -470,26 +460,27 @@ impl Runtime {
         if !self.composed_active() {
             return;
         }
-        let Some(mode) = self.controller.current_mode() else { return };
-        let Some(settings) = mode.regeneration else { return };
-        let cap = mode.healing_cap_base_multiple;
         // Native penalty and delayed damage actions dispatch hurt synchronously.
         // Check the latest combat time only after those actions have settled.
+        let round = self.controller.generation();
         for (&slot, life) in &mut self.composed.lives {
+            let Some(state) = self.effects.get(&slot).map(|effect| &effect.state) else {
+                continue;
+            };
+            let Some(settings) = state.mechanisms.regeneration else { continue };
+            let cap = state.modifiers.healing_cap_base_multiple;
             if now < life.last_combat + f64::from(settings.delay_seconds) || now < life.regeneration_at {
                 continue;
             }
-            let Some(player) = LivePlayer::resolve(slot) else { continue };
             let Some((expected, combat)) = self.combat.lives.get(&slot) else {
                 continue;
             };
-            if *expected != life.task
-                || !self.players.validates(life.task, self.controller.generation(), player.pawn_handle as u32)
-                || self.controllers.get(&slot) != Some(&player.controller_handle)
-                || self.effects.get(&slot).is_none_or(|effect| effect.has_pending_loadout())
-            {
+            if *expected != life.task || life.task.round != round || self.effects.get(&slot).is_none_or(|effect| effect.has_pending_loadout()) {
                 continue;
             }
+            let Some(player) = Self::resolve_owned_live_player(life.task.player, &self.players, &self.controllers) else {
+                continue;
+            };
             life.regeneration_at = now + f64::from(settings.interval_seconds);
             if heal(player, combat.attributes().health, settings.heal, cap) && life.breath_pending {
                 life.breath_pending = false;
@@ -498,119 +489,106 @@ impl Runtime {
         }
     }
 
-    pub(super) fn update_big_heads(&mut self, roll: impl FnOnce(f32) -> bool) {
-        if let Err(reason) = self.sync_big_heads(roll)
-            && let Some(fault) = self.big_head_fault(reason)
-        {
-            self.handle_fault(fault);
+    pub(super) fn update_big_heads(&mut self, mut roll: impl FnMut(f32) -> bool) {
+        if let Err(reason) = self.sync_big_heads(&mut roll) {
+            self.handle_fault(Fault::mechanism(Mechanism::BigHead, reason));
         }
     }
 
-    fn sync_big_heads(&mut self, roll: impl FnOnce(f32) -> bool) -> Result<(), String> {
+    fn sync_big_heads(&mut self, roll: &mut impl FnMut(f32) -> bool) -> Result<(), String> {
         if !self.classic_enabled() || self.controller.phase() == Phase::Idle {
             return Ok(());
         }
-        let (settings, overlay_heads) = if let Some(settings) = self.controller.current_mode().and_then(|mode| mode.big_head) {
-            (settings, None)
-        } else if self.controller.capabilities().big_head
-            && let Some(heads) = self.mutators.as_ref().and_then(super::mutators::State::heads)
-        {
-            (funrounds_core::BigHeadSettings::default(), Some(heads))
-        } else {
-            return Ok(());
-        };
         let warmup = self.controller.phase() == Phase::Warmup;
-        if !warmup && (settings.chance != 1.0 || matches!(settings.target, BigHeadTarget::Solo { .. })) && self.round.is_none() {
-            // Prestart selects the mode; round_start still has to confirm the engine reset.
+        if !warmup && self.round.is_none() {
             return Ok(());
         }
-        let generation = self.controller.generation();
-        let first_update = self.composed.head_round.is_none_or(|(round, _)| round != generation);
-        if first_update {
-            let active = warmup || settings.chance == 1.0 || (settings.chance > 0.0 && roll(settings.chance));
-            let heads = if let Some(heads) = overlay_heads {
-                heads
-            } else if !active {
-                RoundHeads::Off
-            } else {
-                match settings.target {
-                    BigHeadTarget::All {} => RoundHeads::All,
-                    BigHeadTarget::Solo { scale } => match StdRng::try_from_rng(&mut rand::rngs::SysRng) {
-                        Ok(mut rng) => (0..s2sdk::GetMaxClients())
-                            .filter_map(|slot| self.live_big_head_player(slot).map(|(_, identity)| identity))
-                            .choose(&mut rng)
-                            .map_or(RoundHeads::Off, |player| RoundHeads::Solo { player, scale }),
-                        Err(error) => {
-                            crate::logging::emit!(Warn, "mutators", "big_head: solo draw failed: {error}");
-                            RoundHeads::Off
-                        }
-                    },
-                }
-            };
-            self.composed.head_round = Some((generation, heads));
-            self.composed.head_scales.clear();
-        }
-        let Some((_, heads)) = self.composed.head_round else { return Ok(()) };
-        if matches!(heads, RoundHeads::Off) {
-            return Ok(());
-        }
-        if !big_head_supported() {
+        if !self.composed.heads.is_empty() && !big_head_supported() {
             return Err("native Big Head support or owned state lost".into());
         }
-        if let RoundHeads::Solo { player, scale } = heads {
-            let live = self
-                .live_big_head_player(player.slot)
-                .filter(|(_, current)| player.same_connection(*current))
-                .map(|(live, _)| live);
-            // The connection keeps the role. A replacement pawn, including BOT
-            // takeover, must not retain the scale of the departed life.
-            if let Some(old) = self
-                .composed
-                .heads
-                .keys()
-                .copied()
-                .find(|&pawn| live.is_none_or(|live| live.pawn_handle != pawn))
-                && !self.clear_big_head_target(old)
-            {
-                return Err(format!("solo Big Head restoration pending pawn={old}"));
-            }
-            if let Some(live) = live {
-                self.set_big_head_target(live, scale, overlay_heads.is_some())?;
-            }
-            return Ok(());
+        let round = self.controller.generation();
+        if self.composed.head_round != Some(round) {
+            self.composed.head_round = Some(round);
+            self.composed.drawn_heads.clear();
+            self.composed.head_scales.clear();
         }
-        if first_update {
-            for slot in 0..s2sdk::GetMaxClients() {
-                if s2sdk::IsClientInGame(slot) {
-                    self.composed.head_scales.insert(
-                        s2sdk::PlayerSlotToEntHandle(slot),
-                        funrounds_core::big_head_scale(
-                            s2sdk::GetClientKills(slot).max(0) as u32,
-                            s2sdk::GetClientDeaths(slot).max(0) as u32,
-                            settings.min_scale,
-                            settings.max_scale,
-                        ),
-                    );
+        let mut players = (0..s2sdk::GetMaxClients())
+            .filter_map(|slot| {
+                let (player, identity) = self.live_big_head_player(slot)?;
+                let state = self.player_state(player)?;
+                let is_chicken = state.mechanisms.chicken_pose.is_some()
+                    || self
+                        .effects
+                        .get(&slot)
+                        .is_some_and(|effect| effect.identity == identity && effect.round == round && effect.is_chicken());
+                (!is_chicken).then_some((player, identity, state.modifiers.head_scale, state.mechanisms.big_head))
+            })
+            .collect::<Vec<_>>();
+        players.sort_by_key(|(player, ..)| player.slot);
+        let mut desired = HashSet::new();
+        for &(player, identity, explicit, settings) in &players {
+            let scale = if let Some(scale) = explicit {
+                Some(scale)
+            } else if let Some(settings) = settings {
+                let outline = self
+                    .composed
+                    .drawn_heads
+                    .iter()
+                    .enumerate()
+                    .find_map(|(index, (spec, choice))| (*spec == settings).then_some((index, *choice)));
+                let (group, heads) = outline.unwrap_or_else(|| {
+                    let active = warmup || settings.chance >= 1.0 || (settings.chance > 0.0 && roll(settings.chance));
+                    let choice = if active {
+                        match settings.target {
+                            BigHeadTarget::All {} => RoundHeads::All,
+                            BigHeadTarget::Solo { scale } => players
+                                .iter()
+                                .filter(|(_, _, _, spec)| *spec == Some(settings))
+                                .map(|(_, identity, _, _)| *identity)
+                                .choose(&mut self.rng)
+                                .map_or(RoundHeads::Off, |player| RoundHeads::Solo { player, scale }),
+                        }
+                    } else {
+                        RoundHeads::Off
+                    };
+                    let group = self.composed.drawn_heads.len();
+                    self.composed.drawn_heads.push((settings, choice));
+                    (group, choice)
+                });
+                match heads {
+                    RoundHeads::Off => None,
+                    RoundHeads::Solo { player, scale } => player.same_connection(identity).then_some(scale),
+                    RoundHeads::All => Some(
+                        *self
+                            .composed
+                            .head_scales
+                            .entry((group, identity.connection_generation()))
+                            .or_insert_with(|| {
+                                funrounds_core::big_head_scale(
+                                    s2sdk::GetClientKills(player.slot).max(0) as u32,
+                                    s2sdk::GetClientDeaths(player.slot).max(0) as u32,
+                                    settings.min_scale,
+                                    settings.max_scale,
+                                )
+                            }),
+                    ),
                 }
+            } else {
+                None
+            };
+            if let Some(scale) = scale {
+                if !big_head_supported() {
+                    return Err("native Big Head support or owned state lost".into());
+                }
+                desired.insert(player.pawn_handle);
+                self.set_big_head_target(player, scale, true)?;
             }
         }
-        for slot in 0..s2sdk::GetMaxClients() {
-            let Some(player) = LivePlayer::resolve(slot) else { continue };
-            if self.combat_task(player).is_none() {
-                continue;
+        let removed: Vec<_> = self.composed.heads.keys().copied().filter(|pawn| !desired.contains(pawn)).collect();
+        for pawn in removed {
+            if !self.clear_big_head_target(pawn) {
+                self.record_fault(Fault::operation("head_scale", format!("restoration pending pawn={pawn}")));
             }
-            // A respawn or takeover reuses this round's controller snapshot; no mid-round K/D resampling.
-            let scale = self.composed.heads.get(&player.pawn_handle).copied().unwrap_or_else(|| {
-                *self.composed.head_scales.entry(player.controller_handle).or_insert_with(|| {
-                    funrounds_core::big_head_scale(
-                        s2sdk::GetClientKills(slot).max(0) as u32,
-                        s2sdk::GetClientDeaths(slot).max(0) as u32,
-                        settings.min_scale,
-                        settings.max_scale,
-                    )
-                })
-            });
-            self.set_big_head_target(player, scale, overlay_heads.is_some())?;
         }
         Ok(())
     }
@@ -632,6 +610,9 @@ impl Runtime {
         // A rejected write can still own a native snapshot. Keep it until Clear confirms release.
         self.composed.heads.insert(pawn, scale);
         if unsafe { set(pawn, scale) } {
+            if overlay && self.diagnostics() {
+                log_head_scale(pawn, "head_scale_set");
+            }
             return Ok(());
         }
         let reason = format!("Big Head target registration failed slot={} pawn={pawn}", player.slot);
@@ -647,21 +628,11 @@ impl Runtime {
         }
     }
 
-    fn big_head_fault(&mut self, reason: String) -> Option<Fault> {
-        if self.mutators.as_ref().and_then(super::mutators::State::heads).is_some() && self.release_big_head_targets() {
-            crate::logging::emit!(Error, "mutators", "big_head overlay disabled: {reason}");
-            self.faults.exclude(Mechanism::BigHead, reason);
-            self.publish_capabilities();
-            return None;
-        }
-        Some(Fault::mechanism(Mechanism::BigHead, reason))
-    }
-
     fn release_big_head_targets(&mut self) -> bool {
-        let clear = unsafe { crate::imomoe_native_base::__imomoe_native_base_ClearBigHeadScaleTarget };
-        self.composed
-            .heads
-            .retain(|handle, _| !clear.is_some_and(|clear| unsafe { clear(*handle) }));
+        let handles = self.composed.heads.keys().copied().collect::<Vec<_>>();
+        for handle in handles {
+            self.clear_big_head_target(handle);
+        }
         self.composed.heads.is_empty()
     }
 
@@ -673,6 +644,9 @@ impl Runtime {
             return false;
         }
         self.composed.heads.remove(&pawn);
+        if self.diagnostics() {
+            log_head_scale(pawn, "head_scale_restore");
+        }
         true
     }
 
@@ -690,10 +664,11 @@ impl Runtime {
             }
         }
         self.composed.rejected_heads.remove(&handle);
-        if !self.clear_big_head_target(handle)
-            && let Some(fault) = self.big_head_fault(format!("Big Head life restoration pending pawn={handle}"))
-        {
-            self.record_fault(fault);
+        if !self.clear_big_head_target(handle) {
+            self.record_fault(Fault::mechanism(
+                Mechanism::BigHead,
+                format!("Big Head life restoration pending pawn={handle}"),
+            ));
         }
     }
 
@@ -737,7 +712,19 @@ impl Runtime {
     }
 }
 
-fn roll_big_head(chance: f32) -> bool {
+fn log_head_scale(pawn: i32, event: &str) {
+    if let Some(read) = unsafe { s2sdk::__s2sdk_GetEntSchemaFloat2 }
+        && s2sdk::IsValidEntHandle(pawn)
+    {
+        let pointer = s2sdk::EntHandleToEntPointer(pawn);
+        if pointer != 0 {
+            let value = unsafe { read(pointer, &Str::from_str("CCSPlayerPawn"), &Str::from_str("m_flBigHeadScale"), 0) };
+            crate::logging::emit!(Debug, "head_scale", "event={event} pawn={pawn} readback={value}");
+        }
+    }
+}
+
+pub(super) fn roll_big_head(chance: f32) -> bool {
     // Leave the gameplay RNG stream (including future mode selection) untouched.
     match rand::rngs::SysRng.try_next_u32() {
         Ok(sample) => f64::from(sample) < f64::from(chance) * (f64::from(u32::MAX) + 1.0),
@@ -746,6 +733,23 @@ fn roll_big_head(chance: f32) -> bool {
             false
         }
     }
+}
+
+pub(super) fn weapon_action_choices(player: LivePlayer, fired: &FiredWeapon, switch_weight: u32, drop_weight: u32) -> Option<(u32, Vec<i32>)> {
+    if !weapon_identity_is_current(player, fired) {
+        return None;
+    }
+    let targets = if switch_weight > 0 {
+        s2sdk::GetClientWeapons(player.slot)
+            .iter()
+            .copied()
+            .filter(|&handle| handle != fired.handle && inventory_weapon(player, handle))
+            .collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
+    let switch_weight = if targets.is_empty() { 0 } else { switch_weight };
+    (switch_weight != 0 || drop_weight != 0).then_some((switch_weight, targets))
 }
 
 fn inventory_weapon(player: LivePlayer, handle: i32) -> bool {

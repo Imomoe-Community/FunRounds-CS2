@@ -1,12 +1,13 @@
 // Copyright (C) 2026 Mai Ooizumi
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-use crate::{Mode, TeamFilter};
+#[cfg(feature = "legacy-v1-migrate")]
+use crate::Mode;
+use crate::TeamFilter;
 use rand::seq::IndexedRandom;
 use serde::Deserialize;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema), schemars(with = "KnifeInput"))]
 pub struct KnifeAllocation {
     t: u8,
     ct: u8,
@@ -45,7 +46,6 @@ impl From<TeamFilter> for KnifeAllocation {
 }
 
 #[derive(Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(untagged)]
 enum KnifeInput {
     Legacy(TeamFilter),
@@ -53,20 +53,13 @@ enum KnifeInput {
 }
 
 #[derive(Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 struct KnifeCounts {
-    #[serde(default, deserialize_with = "crate::config::present")]
-    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
-    #[cfg_attr(feature = "schema", schemars(range(max = 8)))]
+    #[serde(default, deserialize_with = "crate::jsonc::present")]
     all: Option<u8>,
-    #[serde(default, deserialize_with = "crate::config::present")]
-    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
-    #[cfg_attr(feature = "schema", schemars(range(max = 8)))]
+    #[serde(default, deserialize_with = "crate::jsonc::present")]
     t: Option<u8>,
-    #[serde(default, deserialize_with = "crate::config::present")]
-    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
-    #[cfg_attr(feature = "schema", schemars(range(max = 8)))]
+    #[serde(default, deserialize_with = "crate::jsonc::present")]
     ct: Option<u8>,
 }
 
@@ -207,8 +200,8 @@ pub(crate) struct WeaponPick {
     pub(crate) draw: WeaponDraw,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum WeaponDraw {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum WeaponDraw {
     PerSlot,
     Count { count: usize, distinct_slots: bool },
 }
@@ -218,6 +211,7 @@ pub struct KillLoadout {
     pub(crate) weapons: Option<Vec<String>>,
 }
 
+#[cfg(feature = "legacy-v1-migrate")]
 impl Mode {
     pub fn weapons_candidates(&self) -> impl Iterator<Item = &str> {
         self.weapons
@@ -231,73 +225,55 @@ impl Mode {
         self.weapons_candidates().any(|candidate| candidate == item)
     }
 
+    #[cfg(test)]
     pub fn select_equipment(&self, rng: &mut impl rand::Rng) -> Vec<&str> {
-        let mut selected: Vec<_> = self.weapons.give.iter().map(String::as_str).collect();
-        for pick in &self.weapons.pick {
-            let mut pool = Vec::new();
-            for item in pick.from.iter().map(String::as_str) {
-                if !pool.contains(&item) {
-                    pool.push(item);
+        sample_weapon_loadout(&self.weapons.give, self.weapons.pick.iter().map(|p| (p.from.as_slice(), p.draw)), rng)
+    }
+}
+
+pub(crate) fn sample_weapon_loadout<'a>(
+    give: &'a [String],
+    picks: impl IntoIterator<Item = (&'a [String], WeaponDraw)>,
+    rng: &mut impl rand::Rng,
+) -> Vec<&'a str> {
+    let mut selected: Vec<_> = give.iter().map(String::as_str).collect();
+    for (from, draw) in picks {
+        let mut pool = Vec::new();
+        for item in from.iter().map(String::as_str) {
+            if !pool.contains(&item) {
+                pool.push(item);
+            }
+        }
+        match draw {
+            WeaponDraw::PerSlot => {
+                for slot in [WeaponSlot::Primary, WeaponSlot::Secondary, WeaponSlot::Extra] {
+                    let candidates: Vec<_> = pool.iter().copied().filter(|item| weapon_slot(item) == Some(slot)).collect();
+                    selected.extend(candidates.choose(rng).copied());
                 }
             }
-            match pick.draw {
-                WeaponDraw::PerSlot => {
-                    for slot in [WeaponSlot::Primary, WeaponSlot::Secondary, WeaponSlot::Extra] {
-                        let candidates: Vec<_> = pool.iter().copied().filter(|item| weapon_slot(item) == Some(slot)).collect();
-                        selected.extend(candidates.choose(rng).copied());
-                    }
-                }
-                WeaponDraw::Count { count, distinct_slots } => {
-                    let start = selected.len();
-                    for _ in 0..count {
-                        let available = if distinct_slots {
-                            pool.iter()
-                                .copied()
-                                .filter(|item| {
-                                    let slot = weapon_slot(item);
-                                    selected[start..].iter().all(|prior| {
-                                        *prior != *item
-                                            && !(matches!(slot, Some(WeaponSlot::Primary | WeaponSlot::Secondary)) && weapon_slot(prior) == slot)
-                                    })
+            WeaponDraw::Count { count, distinct_slots } => {
+                let start = selected.len();
+                for _ in 0..count {
+                    let available = if distinct_slots {
+                        pool.iter()
+                            .copied()
+                            .filter(|item| {
+                                let slot = weapon_slot(item);
+                                selected[start..].iter().all(|prior| {
+                                    *prior != *item
+                                        && !(matches!(slot, Some(WeaponSlot::Primary | WeaponSlot::Secondary)) && weapon_slot(prior) == slot)
                                 })
-                                .collect::<Vec<_>>()
-                        } else {
-                            Vec::new()
-                        };
-                        selected.push(*available.choose(rng).or_else(|| pool.choose(rng)).expect("validated draw pool"));
-                    }
+                            })
+                            .collect::<Vec<_>>()
+                    } else {
+                        Vec::new()
+                    };
+                    selected.push(*available.choose(rng).or_else(|| pool.choose(rng)).expect("validated draw pool"));
                 }
             }
         }
-        selected
     }
-
-    pub fn kill_loadout_candidates(&self) -> Vec<&str> {
-        let Some(upgrade) = &self.kill_loadout else { return Vec::new() };
-        let mut candidates = Vec::new();
-        let mut add = |item| {
-            if !candidates.contains(&item) {
-                candidates.push(item);
-            }
-        };
-        if let Some(pool) = &upgrade.weapons {
-            pool.iter().map(String::as_str).for_each(add);
-        } else {
-            self.weapons_candidates().for_each(&mut add);
-        }
-        candidates
-    }
-
-    /// Prefer an upgrade outside the excluded entity classes, falling back to the configured pool.
-    pub fn select_kill_weapon_excluding(&self, rng: &mut impl rand::Rng, excluded: &[&str]) -> Result<&str, String> {
-        let candidates = self.kill_loadout_candidates();
-        let preferred = candidates.iter().copied().filter(|weapon| !excluded.contains(weapon)).collect::<Vec<_>>();
-        preferred
-            .choose(rng)
-            .or_else(|| candidates.choose(rng))
-            .copied()
-            .ok_or_else(|| format!("{}: kill loadout has no candidates", self.id))
-    }
+    selected
 }
 
 pub fn self_push_force(weapon: &str) -> Option<f32> {
@@ -311,7 +287,7 @@ pub fn self_push_force(weapon: &str) -> Option<f32> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "legacy-v1-migrate"))]
 mod tests {
     use super::weapon_slot;
     use crate::Config;
@@ -493,9 +469,12 @@ mod tests {
         let mut rng = StdRng::seed_from_u64(0);
         assert_eq!(config.modes[1].select_equipment(&mut rng), ["healthshot", "healthshot"]);
         assert_eq!(config.modes[2].select_equipment(&mut rng), ["glock"]);
-        assert_eq!(config.modes[2].select_kill_weapon_excluding(&mut rng, &["glock"]), Ok("healthshot"));
+        assert_eq!(
+            config.modes[2].kill_loadout.as_ref().unwrap().weapons.as_deref().unwrap(),
+            ["glock", "healthshot"]
+        );
         assert_eq!(config.modes[3].select_equipment(&mut rng), ["ak47", "healthshot"]);
-        assert_eq!(config.modes[3].select_kill_weapon_excluding(&mut rng, &["ak47"]), Ok("healthshot"));
+        assert!(config.modes[3].kill_loadout.as_ref().unwrap().weapons.is_none());
     }
 
     #[test]

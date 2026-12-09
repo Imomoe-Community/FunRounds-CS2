@@ -4,43 +4,31 @@
 use super::input::*;
 
 #[derive(Clone, Debug, Default, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(default, deny_unknown_fields)]
 pub(super) struct BombInput {
     #[serde(default, deserialize_with = "crate::config::present")]
-    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
     pub(super) kind: Option<BombKind>,
     #[serde(default, deserialize_with = "crate::config::present")]
-    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
     pub(super) plant_time: Option<PlantTime>,
     #[serde(default, deserialize_with = "crate::config::present")]
-    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
     pub(super) explode_time: Option<f32>,
     #[serde(default, deserialize_with = "crate::config::present")]
-    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
     pub(super) defuse_kit_time: Option<f32>,
     #[serde(default, deserialize_with = "crate::config::present")]
-    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
     pub(super) defuse_time: Option<f32>,
     #[serde(default, deserialize_with = "crate::config::present")]
-    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
     pub(super) bounce: Option<bool>,
     pub(super) carrier_chicken: Leaf<OptionalOverride<CarrierChickenSettings>>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(default, deny_unknown_fields)]
-#[cfg_attr(feature = "schema", schemars(transform = super::schema::respawn_timing))]
 pub(super) struct RespawnInput {
     #[serde(default, deserialize_with = "crate::config::present")]
-    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
     pub(super) team: Option<TeamFilter>,
     #[serde(default, deserialize_with = "crate::config::present")]
-    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
     pub(super) delay_seconds: Option<f32>,
     #[serde(default, deserialize_with = "crate::config::present")]
-    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
     pub(super) wave_seconds: Option<f32>,
 }
 
@@ -56,7 +44,6 @@ impl RespawnInput {
 }
 
 #[derive(Debug, Default, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(default, deny_unknown_fields)]
 pub(super) struct RulesInput {
     /// Round win condition (`native` or `team_deathmatch`).

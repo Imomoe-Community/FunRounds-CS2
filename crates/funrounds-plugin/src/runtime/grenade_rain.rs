@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 use super::{EngineAction, Runtime, grenade_factory};
-use crate::fault::{Fault, Mechanism};
+use crate::fault::Fault;
 use crate::{game::LivePlayer, imomoe_native_base, s2sdk};
 use funrounds_core::{GrenadeKind, GrenadeRainAttribution, GrenadeRainSettings, GrenadeSet, PlayerTask, RoundGeneration};
 use plugify::Vec3;
@@ -103,7 +103,7 @@ impl Runtime {
         if !self.classic_enabled() || !super::active_combat_phase(self.controller.phase()) {
             return;
         }
-        let Some(settings) = self.controller.current_mode().and_then(|mode| mode.grenade_rain) else {
+        let Some(settings) = self.controller.current_mode().and_then(|mode| mode.world.grenade_rain) else {
             return;
         };
         if !self.grenade_rain.ready(self.controller.generation(), now, settings.interval_seconds) {
@@ -133,7 +133,7 @@ impl Runtime {
     pub(super) fn grenade_rain_action_valid(&self, action: Action) -> bool {
         self.classic_enabled()
             && super::active_combat_phase(self.controller.phase())
-            && self.controller.current_mode().and_then(|mode| mode.grenade_rain) == Some(action.settings)
+            && self.controller.current_mode().and_then(|mode| mode.world.grenade_rain) == Some(action.settings)
             && self.combat_task(action.player) == Some(action.task)
             && LivePlayer::resolve(action.player.slot) == Some(action.player)
             && matches!(s2sdk::GetClientTeam(action.player.slot) as i32, 2 | 3)
@@ -200,8 +200,9 @@ pub(crate) fn execute(action: Action, current: impl Fn() -> bool) -> Result<(), 
         action.settings.fire_grenades().contains(action.kind) && action.settings.forces_own_inferno_damage(),
     );
     if handle == -1 {
-        return Err(Fault::mechanism(
-            Mechanism::GrenadeRain,
+        return Err(Fault::operation_for_slot(
+            "grenade_rain.spawn",
+            action.player.slot,
             format!("native {} factory did not return a live projectile", action.kind.item_id()),
         ));
     }
@@ -221,7 +222,7 @@ pub(crate) fn execute(action: Action, current: impl Fn() -> bool) -> Result<(), 
 #[cfg(test)]
 mod tests {
     use super::Rain;
-    use funrounds_core::{Capabilities, RoundController};
+    use funrounds_core::v2::{Capabilities, RoundController};
 
     #[test]
     fn a_new_round_waits_one_interval_and_late_updates_do_not_spawn_a_backlog() {

@@ -1,0 +1,21 @@
+// Synthetic legacy configuration for the migration tests.
+{
+  "$schema": "./schemas/funrounds.schema.json",
+  "i18n": { "default_language": "zh-CN" },
+  "modes": [
+    {
+      "id": "example",
+      "enabled": true,
+      "name_key": "mode.example.name",
+      "description_key": "mode.example.description",
+      // Use item IDs without the weapon_ prefix.
+      "loadout": {
+        "weapons": ["famas", "p250"],
+        "clear_weapons": "all",
+        "give_weapons": "all"
+      },
+      "stats": { "health": 120, "armor": 50 },
+      "movement": { "gravity": 1.0 }
+    }
+  ]
+}

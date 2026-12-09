@@ -4,7 +4,6 @@
 use super::input::*;
 
 #[derive(Debug, Default, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(default, deny_unknown_fields)]
 pub(super) struct EconomyInput {
     /// Allow Ts to buy C4 via `fr_c4` / `!c4`.

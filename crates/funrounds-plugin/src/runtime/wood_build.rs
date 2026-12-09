@@ -15,11 +15,11 @@ use crate::{
     game::{LivePlayer, engine_removal_acknowledged, live_entity_pointer as pointer},
     imomoe_native_base as native, s2sdk, sounds,
 };
-use funrounds_core::{BUILD_CELL, BUILD_RISE, BuildPose, PlayerTask, RoundGeneration, WoodBuild, WoodPiece};
+use funrounds_core::v2::WoodBuildSettings;
+use funrounds_core::{BUILD_CELL, BUILD_RISE, BuildPose, PlayerTask, RoundGeneration, WoodPiece};
 use plugify::{Any, Arr, Str, Vec3, Vec4};
 use std::collections::HashMap;
 
-const REACH: f32 = 384.0;
 const FLOOR_RELIEF: f32 = 16.0;
 const PRIMARY_BUTTON: u64 = 1;
 const SECONDARY_BUTTON: u64 = 1 << 11;
@@ -46,8 +46,6 @@ const MODELS: [[&str; 4]; 2] = [
     ],
 ];
 const MATERIALS: [&str; 2] = ["materials/imoutomoe/wood_build/wood.vmat", "materials/imoutomoe/wood_build/forming.vmat"];
-const STAGE_HEALTH: [i64; 3] = [42, 90, 150];
-const STAGE_INTERVAL: f32 = 0.40;
 
 fn model(kind: WoodPiece, phase: usize) -> &'static str {
     MODELS[usize::from(kind == WoodPiece::Ramp)][phase]
@@ -206,13 +204,15 @@ struct PublicPiece {
     pose: BuildPose,
     placed: f32,
     phase: usize,
+    stage_health: [u32; 3],
+    stage_interval: f32,
     retiring: bool,
 }
 
 impl PublicPiece {
     fn advance(&mut self, phase: usize) {
         self.phase = phase;
-        if phase == STAGE_HEALTH.len() - 1 {
+        if phase == self.stage_health.len() - 1 {
             sounds::tactical(sounds::WOOD_BUILD_COMPLETE, self.handle, 0.0);
         }
     }
@@ -265,10 +265,10 @@ impl State {
         });
     }
 
-    fn update(&mut self, now: f32, settings: WoodBuild, live: &[(PlayerTask, LivePlayer)], diagnostics: bool, delete: &impl Fn(i32) -> bool) {
+    fn update(&mut self, now: f32, live: &[(PlayerTask, LivePlayer, WoodBuildSettings)], diagnostics: bool, delete: &impl Fn(i32) -> bool) {
         self.pieces.retain_mut(|p| update_piece(p, now, delete));
         for (slot, builder) in &mut self.players {
-            if !live.iter().any(|(task, _)| *task == builder.task)
+            if !live.iter().any(|(task, ..)| *task == builder.task)
                 && let Err(err) = builder.close(delete)
             {
                 crate::logging::player_warning(
@@ -280,7 +280,7 @@ impl State {
             }
         }
         let mut occupants: Option<Vec<Bounds>> = None;
-        for &(task, player) in live {
+        for &(task, player, settings) in live {
             let slot = player.slot;
             let builder = self.players.entry(slot).or_insert(Builder {
                 task,
@@ -352,7 +352,7 @@ impl State {
                 continue;
             }
 
-            let (pose, site) = locate(player, blueprint.piece, &self.pieces);
+            let (pose, site) = locate(player, blueprint.piece, &self.pieces, settings.reach);
             let valid = builder.used < settings.placements_per_round.get()
                 && !self.pieces.iter().any(|p| !p.retiring && p.pose.same_piece(pose))
                 && site.allows(|| {
@@ -374,7 +374,7 @@ impl State {
                 continue;
             }
 
-            match spawn(pose, false, &mut builder.failed_prop, delete) {
+            match spawn(pose, false, settings.stage_health[0], &mut builder.failed_prop, delete) {
                 Ok(handle) => {
                     let committed = placement_current(task, player, blueprint.gate.knife);
                     if !committed && delete(handle) {
@@ -385,6 +385,8 @@ impl State {
                         pose,
                         placed: now,
                         phase: 0,
+                        stage_health: settings.stage_health,
+                        stage_interval: settings.stage_interval_seconds,
                         retiring: !committed,
                     });
                     if !committed {
@@ -410,41 +412,45 @@ impl State {
             }
         }
         self.players.retain(|slot, b| {
-            b.blueprint.is_some() || b.failed_prop.is_some() || live.iter().any(|(task, _)| task.player.slot == *slot) || b.used > 0
+            b.blueprint.is_some() || b.failed_prop.is_some() || live.iter().any(|(task, ..)| task.player.slot == *slot) || b.used > 0
         }); // Keep the same connection's round quota across its deaths.
     }
 }
 
 impl Runtime {
-    pub(super) fn wood_settings(&self) -> Option<WoodBuild> {
-        (self.classic_round() && super::active_combat_phase(self.controller.phase()) && self.faults.capabilities().wood_build)
-            .then(|| self.controller.current_mode()?.wood_build)
-            .flatten()
+    pub(super) fn wood_active(&self) -> bool {
+        self.classic_round()
+            && super::active_combat_phase(self.controller.phase())
+            && self.faults.capabilities().wood_build
+            && self.demands("wood_build")
+    }
+
+    fn wood_settings(&self, player: LivePlayer) -> Option<WoodBuildSettings> {
+        self.player_state(player)?.mechanisms.wood_build
     }
 }
 
 pub(crate) fn execute(round: RoundGeneration, now: f32) {
-    let (mut state, live, settings, diagnostics, map) = {
+    let (mut state, live, diagnostics, map) = {
         let mut guard = RUNTIME.lock().unwrap_or_else(|p| p.into_inner());
         let Some(runtime) = guard.as_mut() else { return };
-        let Some(settings) = runtime
-            .wood_settings()
-            .filter(|_| runtime.controller.generation() == round && !runtime.wood_build.in_flight)
-        else {
+        if !runtime.wood_active() || runtime.controller.generation() != round || runtime.wood_build.in_flight {
             return;
-        };
+        }
         let live = runtime
             .effects
             .keys()
             .filter_map(|&slot| {
                 let player = LivePlayer::resolve(slot)?;
                 let task = runtime.combat_task(player)?;
-                runtime.combat_life_current(task, player).then_some((task, player))
+                runtime
+                    .combat_life_current(task, player)
+                    .then_some((task, player, runtime.wood_settings(player)?))
             })
             .collect::<Vec<_>>();
         let state = std::mem::take(&mut runtime.wood_build);
         runtime.wood_build.in_flight = true;
-        (state, live, settings, runtime.diagnostics(), runtime.controller.round_key(0))
+        (state, live, runtime.diagnostics(), runtime.controller.round_key(0))
     };
     let on_map = || {
         RUNTIME
@@ -454,13 +460,13 @@ pub(crate) fn execute(round: RoundGeneration, now: f32) {
             .is_some_and(|runtime| runtime.controller.round_key(0) == map)
     };
     let delete = |handle| !on_map() || remove(handle);
-    state.update(now, settings, &live, diagnostics, &delete);
+    state.update(now, &live, diagnostics, &delete);
     {
         let mut guard = RUNTIME.lock().unwrap_or_else(|p| p.into_inner());
         let Some(runtime) = guard.as_mut().filter(|r| r.controller.round_key(0) == map) else {
             return;
         };
-        if runtime.controller.generation() == round && runtime.wood_settings() == Some(settings) {
+        if runtime.controller.generation() == round && runtime.wood_active() {
             runtime.wood_build = state;
             return;
         }
@@ -480,7 +486,7 @@ pub(crate) fn execute(round: RoundGeneration, now: f32) {
 fn placement_current(task: PlayerTask, player: LivePlayer, knife: i32) -> bool {
     crate::callbacks_active()
         && RUNTIME.lock().unwrap_or_else(|p| p.into_inner()).as_ref().is_some_and(|runtime| {
-            runtime.wood_settings().is_some() && runtime.combat_life_current(task, player) && active_knife(player) == Some(knife)
+            runtime.wood_settings(player).is_some() && runtime.combat_life_current(task, player) && active_knife(player) == Some(knife)
         })
 }
 
@@ -496,11 +502,13 @@ fn pose_entity(handle: i32, pose: BuildPose) {
     s2sdk::TeleportEntity(handle, &pose.base.into(), &[0.0, pose.yaw(), 0.0].into(), &Vec3::default());
 }
 
-fn spawn(pose: BuildPose, preview: bool, failed_prop: &mut Option<i32>, delete: &impl Fn(i32) -> bool) -> Result<i32, String> {
+fn spawn(pose: BuildPose, preview: bool, initial_health: u32, failed_prop: &mut Option<i32>, delete: &impl Fn(i32) -> bool) -> Result<i32, String> {
     // Both use the same authored geometry; only the public piece needs the
     // engine path that receives and settles damage from native bullets.
     let classname = if preview { "prop_dynamic" } else { "prop_physics_override" };
-    allocate_prop(classname, failed_prop, delete, |handle| initialize_prop(handle, pose, preview))
+    allocate_prop(classname, failed_prop, delete, |handle| {
+        initialize_prop(handle, pose, preview, i64::from(initial_health))
+    })
 }
 
 fn allocate_prop(
@@ -520,7 +528,7 @@ fn allocate_prop(
     result.map(|()| handle)
 }
 
-fn initialize_prop(handle: i32, pose: BuildPose, preview: bool) -> Result<(), String> {
+fn initialize_prop(handle: i32, pose: BuildPose, preview: bool, initial_health: i64) -> Result<(), String> {
     let phase = if preview { 3 } else { 0 };
     let name = model(pose.piece, phase);
     let keys = ["model", "solid", "origin", "angles", "health", "disableshadows", "spawnflags"];
@@ -530,7 +538,7 @@ fn initialize_prop(handle: i32, pose: BuildPose, preview: bool) -> Result<(), St
         Any::from(if preview { 0i32 } else { 6i32 }),
         Any::from(Vec3::from(pose.base)),
         Any::from(Vec3::from([0.0, pose.yaw(), 0.0])),
-        Any::from(if preview { 0 } else { STAGE_HEALTH[0] as i32 }),
+        Any::from(if preview { 0 } else { initial_health as i32 }),
         Any::from(if preview { "1" } else { "0" }),
         // BasePropPhysics: start with motion disabled; never wake on player bump.
         Any::from(if preview { 256i32 } else { 8 | 1024 }),
@@ -548,13 +556,13 @@ fn initialize_prop(handle: i32, pose: BuildPose, preview: bool) -> Result<(), St
         write(ptr, PROP, "m_nRenderMode", 4);
     } else {
         entity_input(handle, "DisableMotion");
-        write(ptr, BASE, MAX_HEALTH, STAGE_HEALTH[0]);
-        write(ptr, BASE, HEALTH, STAGE_HEALTH[0]);
+        write(ptr, BASE, MAX_HEALTH, initial_health);
+        write(ptr, BASE, HEALTH, initial_health);
         write(ptr, BASE, DAMAGEABLE, 1);
         let coll = read(ptr, BASE, "m_pCollision") as usize;
         if coll == 0
             || read(coll, "CCollisionProperty", "m_nSolidType") != 6
-            || read(ptr, BASE, HEALTH) != STAGE_HEALTH[0]
+            || read(ptr, BASE, HEALTH) != initial_health
             || read(ptr, BASE, DAMAGEABLE) != 1
         {
             return Err(format!("solid damageable wood prop not initialized: {name}"));
@@ -591,7 +599,7 @@ fn update_preview(
             preview.valid = valid;
         }
     } else {
-        let handle = spawn(pose, true, failed_prop, delete)?;
+        let handle = spawn(pose, true, 0, failed_prop, delete)?;
         *current = Some(Preview {
             handle,
             pose,
@@ -644,14 +652,19 @@ fn update_piece(piece: &mut PublicPiece, now: f32, delete: &impl Fn(i32) -> bool
     if hp <= 0 {
         return !delete(piece.handle);
     }
-    let next = (((now - piece.placed) / STAGE_INTERVAL) as usize).min(2);
+    let next = (((now - piece.placed) / piece.stage_interval) as usize).min(2);
     if next > piece.phase {
         let name = model(piece.pose.piece, next);
         s2sdk::SetEntityModel(piece.handle, &Str::from_str(name));
         if s2sdk::GetEntityModel(piece.handle).as_str() == name {
             entity_input(piece.handle, "DisableMotion");
-            write(ptr, BASE, MAX_HEALTH, STAGE_HEALTH[next]);
-            write(ptr, BASE, HEALTH, hp + STAGE_HEALTH[next] - STAGE_HEALTH[piece.phase]);
+            write(ptr, BASE, MAX_HEALTH, i64::from(piece.stage_health[next]));
+            write(
+                ptr,
+                BASE,
+                HEALTH,
+                hp + i64::from(piece.stage_health[next]) - i64::from(piece.stage_health[piece.phase]),
+            );
             piece.advance(next);
         }
     }
@@ -688,15 +701,15 @@ impl Site {
     }
 }
 
-fn locate(player: LivePlayer, kind: WoodPiece, existing: &[PublicPiece]) -> (BuildPose, Site) {
+fn locate(player: LivePlayer, kind: WoodPiece, existing: &[PublicPiece], reach: f32) -> (BuildPose, Site) {
     let eye = s2sdk::GetClientEyePosition(player.slot);
     let aim = s2sdk::GetClientEyeAngles(player.slot);
     let (sp, cp) = aim.x.to_radians().sin_cos();
     let (sy, cy) = aim.y.to_radians().sin_cos();
     let point = Vec3 {
-        x: eye.x + REACH * cp * cy,
-        y: eye.y + REACH * cp * sy,
-        z: eye.z - REACH * sp,
+        x: eye.x + reach * cp * cy,
+        y: eye.y + reach * cp * sy,
+        z: eye.z - reach * sp,
     };
     let sight = line(eye, point, GROUND_MASK, player.pawn_handle);
     let rim = existing
@@ -939,7 +952,7 @@ mod tests {
                 std::ptr::replace(&raw mut s2sdk::__s2sdk_RemoveEntity, Some(remove)),
             )
         };
-        let rounds = funrounds_core::RoundController::new(None, Default::default()).unwrap();
+        let rounds = funrounds_core::v2::RoundController::new(None, Default::default()).unwrap();
         let mut players = funrounds_core::PlayerTracker::default();
         players.connect(2);
         let task = PlayerTask {
@@ -967,6 +980,8 @@ mod tests {
                 pose: BuildPose::snap(WoodPiece::Wall, [0.0; 3], 0.0),
                 placed: 10.0,
                 phase: 0,
+                stage_health: [42, 90, 150],
+                stage_interval: 0.40,
                 retiring: false,
             }],
             ..State::default()
@@ -1070,6 +1085,8 @@ mod tests {
                 pose: BuildPose::snap(WoodPiece::Wall, [0.0; 3], 0.0),
                 placed: 0.0,
                 phase: 0,
+                stage_health: [42, 90, 150],
+                stage_interval: 0.40,
                 retiring: true,
             });
             if advance == 2 {
@@ -1078,6 +1095,8 @@ mod tests {
                     pose: BuildPose::snap(WoodPiece::Wall, [0.0; 3], 0.0),
                     placed: 0.0,
                     phase: 0,
+                    stage_health: [42, 90, 150],
+                    stage_interval: 0.40,
                     retiring: true,
                 });
             }
@@ -1094,7 +1113,7 @@ mod tests {
             }
         }
         let mut state = State::default();
-        let rounds = funrounds_core::RoundController::new(None, Default::default()).unwrap();
+        let rounds = funrounds_core::v2::RoundController::new(None, Default::default()).unwrap();
         let mut players = funrounds_core::PlayerTracker::default();
         players.connect(2);
         let task = PlayerTask {
@@ -1218,6 +1237,8 @@ mod tests {
             pose,
             placed: 0.0,
             phase: 0,
+            stage_health: [42, 90, 150],
+            stage_interval: 0.40,
             retiring: false,
         };
         piece.advance(1);

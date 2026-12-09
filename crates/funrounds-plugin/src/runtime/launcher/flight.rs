@@ -38,7 +38,7 @@ pub(crate) fn precache() {
 pub(super) fn feedback_available() -> bool {
     let mut probe = crate::capability::Probe::default();
     crate::capability::imports!(probe; __s2sdk_Precache, __s2sdk_DispatchSpawn2, __s2sdk_SetEntityModel,
-        __s2sdk_GetEntityModel, __s2sdk_SetEntityMoveType, __s2sdk_GetEntityMoveType,
+        __s2sdk_SetEntityMoveType, __s2sdk_GetEntityMoveType,
         __s2sdk_GetEntSchema2, __s2sdk_SetEntSchema2, __s2sdk_GetEntSchemaEnt2);
     probe.schema(BASE_ENTITY, "m_nNextThinkTick");
     probe.schema(BASE_ENTITY, "m_pCollision");
@@ -163,9 +163,6 @@ fn prepare_shell(handle: i32, at: Vec3, angles: Vec3) -> Result<(), &'static str
     let render_color = Str::from_str("m_clrRender");
     s2sdk::SetEntSchemaColor(handle, &class, &render_color, &SHELL_TINT, true, 0);
     s2sdk::TeleportEntity(handle, &at, &angles, &ZERO);
-    if s2sdk::GetEntityModel(handle).as_str() != ICE_SHELL || s2sdk::GetEntSchemaColor(handle, &class, &render_color, 0) != SHELL_TINT {
-        return Err("stock ice model or tint did not apply");
-    }
     Ok(())
 }
 

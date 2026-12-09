@@ -82,21 +82,7 @@ fn choose_periodic(
     mode.or(defaults).map(|setting| setting.resolve(name)).transpose().map(Option::flatten)
 }
 
-pub(super) fn equipment_input_error(owner: &str, item: &str) -> String {
-    if item == "knife" || item == "weapon_knife" {
-        return format!("{owner}: knife is configured separately from equipment; use give_knife");
-    }
-    if let Some(id) = item.strip_prefix("weapon_")
-        && item_classname(id).is_some()
-    {
-        return format!("{owner}: use canonical item ID '{id}' without the 'weapon_' prefix");
-    }
-    format!("{owner}: equipment item '{item}' is not in the supported CS2 item whitelist")
-}
-
-pub(super) fn supported_equipment_id(item: &str) -> bool {
-    weapon_slot(item).is_some() && item != "knife"
-}
+pub(crate) use crate::shared_config::{equipment_input_error, supported_equipment_id};
 
 fn choose<T>(mode: Option<T>, defaults: Option<T>, fallback: T) -> T {
     mode.or(defaults).unwrap_or(fallback)
@@ -562,6 +548,8 @@ impl ModeSettings {
                 .and_then(BossModeInput::resolve),
             boss_battle,
             boss_abilities: None,
+            vip: None,
+            skill_pick: None,
             kill_loadout,
             lifesteal: choose(self.lifesteal, defaults.lifesteal, false),
             reflect_damage: choose_optional(self.reflect_damage, defaults.reflect_damage.clone(), "reflect_damage")?,

@@ -8,7 +8,7 @@ use crate::{
     game::LivePlayer,
     s2sdk,
 };
-use funrounds_core::{Ammo, KnifeFan, Mode};
+use funrounds_core::{Ammo, v2};
 use plugify::Str;
 
 pub(crate) mod fire_rate;
@@ -346,22 +346,29 @@ impl WeaponRules {
         fan.then_some(weapon)
     }
 
-    pub(super) fn sample_knife_fan(&mut self, player: LivePlayer, settings: KnifeFan, weapon: Option<i32>, full: bool, now: f32) -> Option<i32> {
+    pub(super) fn sample_knife_fan(
+        &mut self,
+        player: LivePlayer,
+        settings: v2::KnifeFanSettings,
+        weapon: Option<i32>,
+        full: bool,
+        now: f32,
+    ) -> Option<i32> {
         let down = s2sdk::GetClientButtons(player.slot, 0) & IN_ATTACK2 != 0;
         let fire = self.fan_input.sample(down, weapon.is_some() && !full, now, settings.cooldown_seconds);
         weapon.filter(|_| fire)
     }
 
-    pub(super) fn takeover(&mut self, player: LivePlayer, mode: &Mode) {
+    pub(super) fn takeover(&mut self, player: LivePlayer, fast_switch: bool, ammo: Ammo) {
         self.fan_input = FanInput::default();
-        if mode.fast_switch {
+        if fast_switch {
             let active = s2sdk::GetClientActiveWeapon(player.slot);
             self.switch = SwitchTiming {
                 active: (s2sdk::IsValidEntHandle(active) && s2sdk::GetEntityOwner(active) == player.pawn_handle).then_some(active),
                 observed_at: None,
             };
         }
-        self.reload_pressed = self.effective_ammo(mode.ammo) == Ammo::SingleShot && s2sdk::GetClientButtons(player.slot, 0) & IN_RELOAD != 0;
+        self.reload_pressed = self.effective_ammo(ammo) == Ammo::SingleShot && s2sdk::GetClientButtons(player.slot, 0) & IN_RELOAD != 0;
     }
 
     pub(crate) fn prepare_ammo(&mut self, player: LivePlayer, round_ammo: Ammo, recovery: &mut AmmoRecovery) -> Option<plugify::Arr<i32>> {
@@ -492,11 +499,11 @@ impl WeaponRules {
         if tick < 0 || !self.switch.due(owned.then_some(active), tick) {
             return Ok(());
         }
-        let pointer = weapon_pointer(active).map_err(|error| Fault::mechanism(Mechanism::FastSwitch, error))?;
+        let pointer = weapon_pointer(active).map_err(|error| Fault::operation_for_slot("fast_switch.update", player.slot, error))?;
         let pawn = s2sdk::EntHandleToEntPointer(player.pawn_handle);
         let services = s2sdk::GetEntSchema2(pawn, &Str::from_str("CBasePlayerPawn"), &Str::from_str("m_pWeaponServices"), 0) as usize;
         if services == 0 {
-            return Err(Fault::mechanism(Mechanism::FastSwitch, "weapon services missing"));
+            return Err(Fault::operation_for_slot("fast_switch.update", player.slot, "weapon services missing"));
         }
         let now = f64::from(s2sdk::GetGameTime());
         let [external_primary, external_secondary] = deadlines(active);

@@ -7,7 +7,8 @@ mod discovery;
 use super::map_geometry::{GROUND_MASK, trace};
 use crate::{game::LivePlayer, s2sdk};
 use discovery::BallSource;
-use funrounds_core::{FootballGoals, FootballSettings, FootballSite, Mode, PlayerTracker, RoundGeneration};
+use funrounds_core::v2::{FootballSettingsV2, Mode};
+use funrounds_core::{FootballGoals, FootballSite, PlayerTracker, RoundGeneration};
 use plugify::{Any, Arr, Str, Vec3};
 use rand::seq::SliceRandom;
 
@@ -182,9 +183,9 @@ impl State {
         for mode in modes {
             if mode.enabled
                 && !matches!(query, LayoutQuery::Named(id) if mode.id != id)
-                && let Some(settings) = &mode.football
-                && settings.field_for_map(map).is_none()
-                && let Some(strategy) = settings.auto
+                && let Some(settings) = &mode.world.football
+                && settings.base.field_for_map(map).is_none()
+                && let Some(strategy) = settings.base.auto
             {
                 required[strategy.index()] = true;
             }
@@ -205,12 +206,14 @@ impl State {
     pub(crate) fn update(
         &mut self,
         round: RoundGeneration,
-        settings: &FootballSettings,
+        settings: &FootballSettingsV2,
         map: &str,
         now: f64,
         players: &PlayerTracker,
         rng: &mut impl rand::Rng,
     ) -> Result<Option<Event>, String> {
+        let carry_settings = settings.carry;
+        let settings = &settings.base;
         let (goals, fixed, source, random) = if let Some(field) = settings.field_for_map(map) {
             (field.goals(), Some(Kickoff::fixed(field.kickoff, None)), BallSource::Owned, false)
         } else if let Some(strategy) = settings.auto
@@ -235,7 +238,7 @@ impl State {
         }
         if matches!(self.round_ball, BallSource::Map(_)) {
             let Some(handle) = self.current_borrowed_ball() else {
-                self.carry.ball_lost(now);
+                self.carry.ball_lost(now, carry_settings);
                 return Ok(None);
             };
             if random && self.recovering {
@@ -246,7 +249,7 @@ impl State {
             }
             let sample = read_ball(handle, now);
             if !sample.valid() {
-                self.carry.ball_lost(now);
+                self.carry.ball_lost(now, carry_settings);
             }
             if !self.carry.holding() {
                 if self.drop_floor.is_some_and(|floor| sample.position[2] >= floor)
@@ -263,7 +266,7 @@ impl State {
             }
             if sample.valid()
                 && carry::available()
-                && let Some(motion) = self.carry.plan(sample, handle, round, players)
+                && let Some(motion) = self.carry.plan(sample, handle, round, players, carry_settings)
             {
                 let action = Action::Carry { round, handle, motion };
                 self.pending = Some(action);
@@ -274,7 +277,7 @@ impl State {
         if let Some(handle) = self.ball {
             if !s2sdk::IsValidEntHandle(handle) {
                 self.ball = None;
-                self.carry.ball_lost(now);
+                self.carry.ball_lost(now, carry_settings);
                 self.previous = None;
                 self.drop_floor = None;
                 self.peak = None;
@@ -305,7 +308,7 @@ impl State {
         };
         let sample = read_ball(handle, now);
         if !sample.valid() {
-            self.carry.ball_lost(now);
+            self.carry.ball_lost(now, carry_settings);
         }
         if !self.carry.holding()
             && let Some(winner) = self.sample(goals, sample, settings.goal_grace_seconds, settings.reset_drop_height, || {
@@ -317,7 +320,7 @@ impl State {
         if !self.recovering
             && sample.valid()
             && carry::available()
-            && let Some(motion) = self.carry.plan(sample, handle, round, players)
+            && let Some(motion) = self.carry.plan(sample, handle, round, players, carry_settings)
         {
             let action = Action::Carry { round, handle, motion };
             self.pending = Some(action);
@@ -546,7 +549,7 @@ impl State {
                 // Neither the pickup/follow nor the drop teleport is a scoring segment.
                 self.previous = match motion {
                     carry::Motion::Hold { .. } => None,
-                    carry::Motion::Drop { position, at } => Some(BallSample {
+                    carry::Motion::Drop { position, at, .. } => Some(BallSample {
                         position,
                         time: at,
                         velocity: [0.0; 3],
@@ -722,10 +725,6 @@ pub(crate) fn execute(action: Action, current: impl Fn() -> bool) -> Result<Outc
             if !s2sdk::IsValidEntHandle(handle) {
                 return Err("map ball disappeared during kickoff".into());
             }
-            let actual: [f32; 3] = s2sdk::GetEntityAbsOrigin(handle).into();
-            if !(0..3).all(|axis| (actual[axis] - kickoff.position[axis]).abs() <= 1.0) {
-                return Err("map ball kickoff move was not acknowledged".into());
-            }
             Ok(Outcome::Reset)
         }
         Action::Carry { handle, motion, .. } => {
@@ -747,10 +746,6 @@ pub(crate) fn execute(action: Action, current: impl Fn() -> bool) -> Result<Outc
             s2sdk::TeleportEntity(handle, &Vec3::from(position), &unchanged, &Vec3::default());
             if !s2sdk::IsValidEntHandle(handle) {
                 return Ok(Outcome::Missing);
-            }
-            let actual: [f32; 3] = s2sdk::GetEntityAbsOrigin(handle).into();
-            if !(0..3).all(|axis| (actual[axis] - position[axis]).abs() <= 1.0) {
-                return Err("football carry move was not acknowledged".into());
             }
             Ok(Outcome::Carried)
         }
@@ -774,7 +769,8 @@ pub(crate) fn execute(action: Action, current: impl Fn() -> bool) -> Result<Outc
 #[cfg(test)]
 mod tests {
     use super::*;
-    use funrounds_core::{Capabilities, FootballGoal, RoundController};
+    use funrounds_core::FootballGoal;
+    use funrounds_core::v2::{Capabilities, RoundController};
 
     fn goals() -> FootballGoals {
         FootballGoals {
@@ -878,6 +874,7 @@ mod tests {
             motion: carry::Motion::Drop {
                 position: [110.0, 0.0, 201.0],
                 at: 31.0,
+                cooldown_seconds: 2.0,
             },
         };
         let mut state = State {

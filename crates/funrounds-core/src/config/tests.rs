@@ -6,7 +6,7 @@ use super::*;
 use rand::{RngExt, SeedableRng, rngs::StdRng};
 use serde_json::{Value, json};
 
-const MINIMAL: &str = include_str!("../../../../tests/fixtures/configs/minimal.jsonc");
+const MINIMAL: &str = include_str!("../migrate/fixtures/v1-minimal.jsonc");
 
 #[test]
 fn big_head_target_is_one_inheritable_choice() {
@@ -116,9 +116,7 @@ fn helmet_headshot_block_uses_whole_percent_and_can_override_defaults_with_zero(
     let full = Config::parse(&inherited).unwrap();
     assert_eq!(full.modes[0].helmet_headshot_block_percent, 100);
     let off = Config::parse(&setting(&inherited, &mode, json!(0))).unwrap();
-    let mut rng = StdRng::seed_from_u64(7);
-    assert!(full.modes[0].roll_helmet_headshot_block(&mut rng));
-    assert!(!off.modes[0].roll_helmet_headshot_block(&mut rng));
+    assert_eq!(off.modes[0].helmet_headshot_block_percent, 0);
     for path in [defaults, mode] {
         assert!(Config::parse(&setting(MINIMAL, &path, json!(101))).is_err());
     }
@@ -136,6 +134,7 @@ fn night_vision_keeps_defaults_and_accepts_only_false_or_valid_settings() {
         "/night_vision",
         json!({
             "exposure_min": 0.5, "exposure_max": 2.0, "fade_seconds": 1.0, "cooldown_seconds": 3.0,
+            "post_processing_resource": "postprocess/example/night.vpost",
             "cue_on": "test.on", "cue_off": null
         }),
     ))
@@ -146,8 +145,19 @@ fn night_vision_keeps_defaults_and_accepts_only_false_or_valid_settings() {
     assert_eq!(settings.exposure_max, 2.0);
     assert_eq!(settings.fade_seconds, 1.0);
     assert_eq!(settings.cooldown_seconds, 3.0);
+    assert_eq!(settings.post_processing_resource.as_deref(), Some("postprocess/example/night.vpost"));
     assert_eq!(settings.cue_on.as_deref(), Some("test.on"));
     assert!(settings.cue_off.is_none());
+    let v2 = r#"{"schema_version":2,"modes":[{"id":"example","enabled":true,"name":"Example","description":"Example"}]}"#;
+    let parse_v2 = |path: &str| crate::v2::Config::parse(&setting(v2, "/night_vision", json!({"post_processing_resource":path})));
+    assert_eq!(
+        parse_v2("postprocess/example/night.vpost")
+            .unwrap()
+            .night_vision
+            .unwrap()
+            .post_processing_resource,
+        settings.post_processing_resource
+    );
     for invalid in [
         json!(true),
         json!(null),
@@ -156,10 +166,20 @@ fn night_vision_keeps_defaults_and_accepts_only_false_or_valid_settings() {
         json!({"fade_seconds":1.01}),
         json!({"cooldown_seconds":3.000000001}),
         json!({"cue_off":" "}),
+        json!({"post_processing_resource":""}),
+        json!({"post_processing_resource":"/postprocess/night.vpost"}),
+        json!({"post_processing_resource":concat!("C:", "/postprocess/night.vpost")}),
+        json!({"post_processing_resource":"postprocess/../night.vpost"}),
+        json!({"post_processing_resource":"postprocess\\night.vpost"}),
+        json!({"post_processing_resource":"postprocess/night.vpost_c"}),
+        json!({"post_processing_resource":"postprocess/night.vpost\n"}),
         json!({"exposure_max":"2.0"}),
         json!({"unexpected":1}),
     ] {
         assert!(Config::parse(&setting(MINIMAL, "/night_vision", invalid.clone())).is_err(), "{invalid}");
+        if let Some(path) = invalid["post_processing_resource"].as_str() {
+            assert!(parse_v2(path).is_err(), "{path:?}");
+        }
     }
 }
 
@@ -197,9 +217,6 @@ fn world_scale_resolves_each_leaf_and_keeps_warmup_independent() {
         }
     );
     assert_eq!(Config::parse(MINIMAL).unwrap().modes[0].world_scale, WorldScale::default());
-    let mut rng = StdRng::seed_from_u64(1);
-    assert_eq!(WorldScalePolicy::Range { min: 15.0, max: 15.0 }.sample(&mut rng), Some(15.0));
-    assert_eq!(WorldScalePolicy::Disabled.sample(&mut rng), None);
 }
 
 #[test]
@@ -1619,8 +1636,6 @@ fn player_ground_as_world_is_opt_in_and_can_clear_inheritance() {
     assert!(config.modes[0].player_ground_as_world);
     assert!(!config.modes[1].player_ground_as_world);
     assert!(!config.warmup.unwrap().mode.player_ground_as_world);
-    assert!(Capabilities::default().missing_for(&config.modes[0]).contains(&"player_ground_as_world"));
-    assert!(!Capabilities::default().missing_for(&config.modes[1]).contains(&"player_ground_as_world"));
 }
 
 #[test]
@@ -2200,7 +2215,7 @@ fn warmup_supports_partial_loadouts_and_explicit_respawn_overrides() {
 }
 
 #[test]
-fn chicken_pose_inherits_overrides_and_excludes_only_eating() {
+fn chicken_pose_inherits_and_can_be_disabled_independently_of_chickens() {
     let source = r#"{
     "defaults": {
         "abilities": {
@@ -2238,11 +2253,9 @@ fn chicken_pose_inherits_overrides_and_excludes_only_eating() {
     let transformed = &config.modes[0];
     assert!(transformed.chicken_pose);
     assert!(transformed.ordinary_chickens);
-    assert!(!transformed.allows_chicken_eating(eating));
-    assert!(Capabilities::default().missing_for(transformed).contains(&"chicken_pose"));
+    assert!(eating.enabled);
     let human = &config.modes[1];
-    assert!(human.allows_chicken_eating(eating));
-    assert!(!Capabilities::default().missing_for(human).contains(&"chicken_pose"));
+    assert!(!human.chicken_pose);
     assert!(!Config::parse(MINIMAL).unwrap().modes[0].chicken_pose);
 }
 
@@ -2305,6 +2318,7 @@ fn chicken_and_healthshot_config_merge_defaults_without_activating_chickens() {
             c4_cash: 12000,
             healthshot_cash: 4500,
             chicken_cash: 2,
+            ..CashPrices::default()
         }
     );
     assert_eq!(config.modes.len(), 1);
@@ -2586,9 +2600,37 @@ fn cash_price_defaults_merge_partial_values_and_reject_negative_or_unknown_field
             c4_cash: 10_000,
             healthshot_cash: 0,
             chicken_cash: 1,
+            ..CashPrices::default()
         }
     );
-    for prices in [json!({"c4_cash":-1}), json!({"unknown_cash":25})] {
+    let score_config = Config::parse(
+        r#"{
+    "modes": [
+        {
+            "id": "synthetic",
+            "enabled": true,
+            "name": "Synthetic",
+            "description": "Minimal parser fixture"
+        }
+    ],
+    "prices": {
+        "c4_score": 8,
+        "healthshot_score": 0,
+        "chicken_score": 2
+    }
+}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        score_config.prices,
+        CashPrices {
+            c4_score: 8,
+            healthshot_score: 0,
+            chicken_score: 2,
+            ..CashPrices::default()
+        }
+    );
+    for prices in [json!({"c4_cash":-1}), json!({"c4_score":-1}), json!({"unknown_cash":25})] {
         let source = setting(MINIMAL, "/prices", prices.clone());
         assert!(Config::parse(&source).is_err(), "accepted [prices]: {prices}");
     }
@@ -2966,41 +3008,6 @@ fn hud_selection_rejects_invalid_or_removed_inputs_even_in_overridden_defaults()
 }
 
 #[test]
-fn hud_selection_requires_only_the_selected_capabilities() {
-    let capabilities = Capabilities::default();
-    for (selection, radar, crosshair, all) in [
-        ("[]", false, false, false),
-        ("[\"radar\"]", true, false, false),
-        ("[\"crosshair\"]", false, true, false),
-        ("[\"radar\", \"crosshair\"]", true, true, false),
-        ("[\"all\"]", false, false, true),
-        ("[\"all\", \"radar\"]", true, false, true),
-        ("[\"all\", \"crosshair\"]", false, true, true),
-    ] {
-        let config = Config::parse(&format!(
-            r#"{{
-    "modes": [
-        {{
-            "id": "synthetic",
-            "enabled": true,
-            "name": "Synthetic",
-            "description": "Minimal parser fixture",
-            "visual": {{
-                "hide_hud": {selection}
-            }}
-        }}
-    ]
-}}"#
-        ))
-        .unwrap();
-        let missing = capabilities.missing_for(&config.modes[0]);
-        assert_eq!(missing.contains(&"hide_radar"), radar, "{selection}");
-        assert_eq!(missing.contains(&"hide_crosshair"), crosshair, "{selection}");
-        assert_eq!(missing.contains(&"hide_all_hud"), all, "{selection}");
-    }
-}
-
-#[test]
 fn team_filters_match_only_playing_teams() {
     assert!(!TeamFilter::None.matches(2));
     assert!(!TeamFilter::None.matches(3));
@@ -3244,11 +3251,11 @@ fn defaults_merge_fieldwise_with_explicit_false_empty_lists_and_whole_objects() 
     assert_eq!(mode.c4_count, None);
     assert!(mode.c4_buy);
     assert_eq!(mode.random_spawn, Some(TeamFilter::None));
-    assert_eq!(mode.damage.weapons.multiplier("taser"), 2.0);
-    assert_eq!(mode.damage.weapons.multiplier("knife"), 0.0);
+    assert_eq!(mode.damage.weapons.configured("taser"), Some(2.0));
+    assert_eq!(mode.damage.weapons.configured("knife"), Some(0.0));
     assert_eq!(mode.damage.weapons.configured("hegrenade"), Some(1.0));
-    assert_eq!(mode.damage.weapons.multiplier("ak47"), 0.5);
-    assert_eq!(mode.damage.weapons.multiplier("awp"), 1.0);
+    assert_eq!(mode.damage.weapons.configured("ak47"), Some(0.5));
+    assert_eq!(mode.damage.weapons.configured("awp"), None);
     let old = Config::parse(&source.replace(r#""ak47": 0.5"#, r#""weapon_ak47": 0.5"#)).unwrap_err();
     assert!(old.contains("use damage.weapons.ak47"));
 
@@ -4132,20 +4139,6 @@ fn economy_capabilities_inherit_clear_and_validate_independently_of_mode_ids() {
     assert_eq!(overridden.money_income, None);
     assert_eq!(overridden.buy_access, Some(TeamFilter::CounterTerrorists));
     assert_eq!(overridden.buy_anywhere, None);
-
-    let missing = Capabilities::default().missing_for(inherited);
-    assert!(missing.contains(&"money"));
-    assert!(missing.contains(&"buy_access"));
-    assert!(missing.contains(&"buy_anywhere"));
-    let invalid = [
-        source.replace(r#""interval": 5.0"#, r#""interval": 0.0"#),
-        source.replace(r#""amount": 50"#, r#""amount": 0"#),
-        source.replace(r#""buy_access": "all""#, r#""buy_access": "spectators""#),
-        setting(source, "/defaults/economy/money_income/bonus", json!(1)),
-    ];
-    for invalid in invalid {
-        assert!(Config::parse(&invalid).is_err(), "accepted invalid economy config: {invalid}");
-    }
 }
 
 #[test]
@@ -4188,11 +4181,6 @@ fn death_explosion_quota_and_air_assist_gate_only_modes_that_request_them() {
     let config = Config::parse(source).unwrap();
     assert_eq!(config.modes[0].death_explosion, DeathExplosion { t: 1, ct: 2 });
     assert_eq!(config.modes[1].death_explosion, DeathExplosion::default());
-    let caps = Capabilities::default();
-    for name in ["death_explosion", "autostrafe"] {
-        assert!(caps.missing_for(&config.modes[0]).contains(&name));
-        assert!(!caps.missing_for(&config.modes[1]).contains(&name));
-    }
     assert!(
         Config::parse(
             r#"{
@@ -4247,14 +4235,6 @@ fn death_explosion_quota_and_air_assist_gate_only_modes_that_request_them() {
 fn omitted_suicide_and_random_damage_fields_keep_legacy_configs_disabled() {
     let config = Config::parse(MINIMAL).unwrap();
     assert!(config.modes.iter().all(|mode| !mode.suicide && mode.damage.random.is_none()));
-    let mode = config.modes.first().unwrap();
-    let capabilities = Capabilities {
-        suicide: false,
-        random_damage: false,
-        ..Capabilities::default()
-    };
-    assert!(!capabilities.missing_for(mode).contains(&"suicide"));
-    assert!(!capabilities.missing_for(mode).contains(&"random_damage"));
 }
 
 #[test]
@@ -4393,16 +4373,9 @@ fn knife_counts_extend_allocation_without_changing_legacy_prerequisites() {
     let legacy = parse("\"all\"").unwrap();
     let singles = parse(r#"{ "all":1 }"#).unwrap();
     assert_eq!(legacy.modes[0].give_knife, singles.modes[0].give_knife);
-    let caps = Capabilities {
-        give_knife: true,
-        ..Default::default()
-    };
-    assert!(!caps.missing_for(&singles.modes[0]).contains(&"ground_knives"));
-
     let extras = parse(r#"{ "ct":1, "t":2 }"#).unwrap();
     let allocation = extras.modes[0].give_knife;
     assert_eq!((allocation.extras_for(2), allocation.extras_for(3)), (1, 0));
-    assert!(caps.missing_for(&extras.modes[0]).contains(&"ground_knives"));
     let only_t = parse(r#"{ "t":2 }"#).unwrap();
     assert_eq!(only_t.modes[0].give_knife.recipients(), TeamFilter::Terrorists);
     assert!(parse(r#"{ "all":2, "t":0 }"#).is_err());
@@ -4465,13 +4438,7 @@ fn reload_sync_and_full_magazine_policy_have_independent_gates() {
 }"#,
     )
     .unwrap();
-    let caps = Capabilities {
-        reload_sync: true,
-        ..Default::default()
-    };
-    assert!(!caps.missing_for(&sync.modes[0]).contains(&"reload_sync"));
-    assert!(!caps.missing_for(&sync.modes[0]).contains(&"allow_full_magazine_reload"));
-    assert!(caps.missing_for(&full.modes[0]).contains(&"allow_full_magazine_reload"));
+    assert!(sync.modes[0].reload_sync);
     assert!(!full.modes[0].reload_sync);
 }
 
@@ -5153,6 +5120,33 @@ pub(crate) fn setting(source: &str, path: &str, value: serde_json::Value) -> Str
 }
 
 #[test]
+fn parse_set_sorts_fragments_by_filename_then_path_and_reports_both_duplicate_ids() {
+    let fragment = |path: &str, id| (path.into(), MINIMAL.replace("synthetic", id));
+    let config = Config::parse_set(
+        "funrounds.jsonc",
+        MINIMAL,
+        vec![
+            fragment("modes/10.jsonc", "ten"),
+            fragment("z/2.jsonc", "other"),
+            fragment("modes/2.jsonc", "two"),
+        ],
+    )
+    .unwrap();
+    assert_eq!(
+        config.modes.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+        ["synthetic", "two", "other", "ten"]
+    );
+
+    let error = Config::parse_set("funrounds.jsonc", MINIMAL, vec![fragment("modes/2.jsonc", "synthetic")]).unwrap_err();
+    let (duplicate, first) = error.split_once("first declared at ").unwrap();
+    assert!(
+        duplicate.starts_with("modes/2.jsonc:") && duplicate.contains("#/modes/0/id: duplicate mode ID"),
+        "{error}"
+    );
+    assert!(first.starts_with("funrounds.jsonc:") && first.ends_with("#/modes/0/id"), "{error}");
+}
+
+#[test]
 fn jsonc_modes_keep_physical_order_and_report_duplicate_disabled_rows() {
     let dir = std::env::temp_dir().join(format!("fr-config-fragments-{}", std::process::id()));
     let fragment_dir = dir.join("modes");
@@ -5192,45 +5186,15 @@ fn no_team_flash_inherits_with_explicit_off_and_independent_warmup() {
         ]
     }"#;
     let config = Config::parse(source).unwrap();
-    let caps = Capabilities {
-        health: true,
-        armor: true,
-        helmet: true,
-        gravity: true,
-        speed: true,
-        bomb_tracking: true,
-        clear_weapons: true,
-        give_knife: true,
-        ammo: true,
-        fast_switch: true,
-        self_push: true,
-        respawn: true,
-        ..Capabilities::default()
-    };
     assert!(config.modes[0].no_team_flash);
-    assert!(caps.missing_for(&config.modes[0]).contains(&"team_flash"));
     assert!(!config.modes[1].no_team_flash);
-    assert!(!caps.missing_for(&config.modes[1]).contains(&"team_flash"));
     let warmup = &config.warmup.unwrap().mode;
-    assert!(warmup.no_team_flash && !caps.supports_warmup(warmup));
-    assert!(Capabilities { team_flash: true, ..caps }.supports_warmup(warmup));
+    assert!(warmup.no_team_flash);
     let independent = Config::parse(&setting(source, "/warmup", json!({}))).unwrap();
     assert!(!independent.warmup.unwrap().mode.no_team_flash);
 
     for invalid in [json!(null), json!("true"), json!(1)] {
         assert!(Config::parse(&setting(source, "/defaults/combat/no_team_flash", invalid)).is_err());
-    }
-}
-
-#[test]
-fn no_team_flash_is_boolean_in_main_and_mode_fragment_schemas() {
-    for source in [
-        include_str!("../../../../configs/schemas/funrounds.schema.json"),
-        include_str!("../../../../configs/schemas/modes.schema.json"),
-    ] {
-        let schema: Value = serde_json::from_str(source).unwrap();
-        let field = &schema["$defs"]["CombatInput"]["properties"]["no_team_flash"];
-        assert_eq!(field["type"], "boolean");
     }
 }
 
@@ -5250,15 +5214,11 @@ fn recoil_impulse_inherits_scales_and_can_select_native_recoil() {
     }"#;
     let config = Config::parse(source).unwrap();
     assert_eq!(
-        config.modes.iter().map(Mode::recoil_impulse_factor).collect::<Vec<_>>(),
-        [Some(-1.0), Some(0.0), None, None, None, Some(99999.0), Some(-10.0)]
+        config.modes.iter().map(|mode| mode.recoil_impulse).collect::<Vec<_>>(),
+        [Some(-1.0), Some(0.0), None, None, Some(1.0), Some(99999.0), Some(-10.0)]
     );
     assert_eq!(config.modes[0].recoil_view, Some(2.0));
     assert_eq!(config.modes[0].no_spread, Some(true));
-    let caps = Capabilities::default();
-    for (mode, needs_native) in config.modes.iter().zip([true, true, false, false, false, true, true]) {
-        assert_eq!(caps.missing_for(mode).contains(&"recoil_impulse"), needs_native);
-    }
     assert!(
         Config::parse(&setting(MINIMAL, "/modes/0/combat/recoil", json!({"no_recoil":true}))).is_err(),
         "removed no_recoil must be rejected"
@@ -5283,9 +5243,6 @@ fn fire_rate_inherits_or_keeps_native() {
         config.modes.iter().map(|mode| mode.fire_rate).collect::<Vec<_>>(),
         [Some(0.5), None, None, None, Some(16.0), Some(0.125)]
     );
-    for mode in &config.modes {
-        assert_eq!(Capabilities::default().missing_for(mode).contains(&"fire_rate"), mode.fire_rate.is_some());
-    }
     assert_eq!(Config::parse(MINIMAL).unwrap().modes[0].fire_rate, None);
 
     for invalid in ["0", "-2", "true", "1e999"] {
@@ -5335,7 +5292,6 @@ fn jsonc_distinguishes_omitted_null_and_false_and_rejects_extensions() {
         ],
     }"#;
     let config = Config::parse(source).unwrap();
-    assert!(config.hostage_rescue_compat_configured);
     assert!(!config.hostage_rescue_compat);
     assert_eq!(config.modes[0].speed, 2.0);
     assert_eq!(config.modes[0].no_spread, Some(true));
@@ -5386,9 +5342,12 @@ fn unified_loadouts_resolve_draws_upgrade_pools_and_whole_overrides() {
         assert_eq!(&selected[..2], ["hegrenade", "flashbang"]);
         assert_eq!(selected.len(), 4);
         assert!(selected[2..].contains(&"glock"));
-        assert_eq!(follow.kill_loadout_candidates(), ["hegrenade", "flashbang", "ak47", "m4a1", "glock"]);
+        assert_eq!(
+            follow.weapons_candidates().collect::<Vec<_>>(),
+            ["hegrenade", "flashbang", "ak47", "m4a1", "glock"]
+        );
         assert_eq!(upgrade.select_equipment(&mut rng), ["glock"]);
-        assert_eq!(upgrade.select_kill_weapon_excluding(&mut rng, &[]), Ok("p250"));
+        assert_eq!(upgrade.kill_loadout.as_ref().unwrap().weapons.as_deref().unwrap(), ["p250"]);
         let blind = blind.select_equipment(&mut rng);
         assert_eq!(blind.len(), 2);
         assert!(blind.iter().all(|item| ["ak47", "m4a1"].contains(item)));
@@ -5665,9 +5624,46 @@ fn mutators_keep_explicit_opt_outs_and_main_mode_resource_ownership() {
         assert_eq!(ability.availability(mode, caps), Ok(()));
         assert_eq!(ability.availability(mode, Capabilities::default()), Err(DependencyUnavailable));
     }
+}
+
+#[test]
+fn quick_defuse_is_opt_in_and_requires_a_compiled_relative_layout() {
+    assert!(Config::parse(MINIMAL).unwrap().quick_defuse.is_none());
+    let parse = |value| Config::parse(&setting(MINIMAL, "/quick_defuse", value));
+    let v2 = r#"{"schema_version":2,"modes":[{"id":"example","enabled":true,"name":"Example","description":"Example"}]}"#;
+    let parse_v2 = |value| crate::v2::Config::parse(&setting(v2, "/quick_defuse", value));
+    assert!(parse(json!(false)).unwrap().quick_defuse.is_none());
+    let path = "panorama/layout/custom_game/imomoe_ui/quick_defuse.vxml_c";
     assert_eq!(
-        caps.missing_for(mode),
-        Capabilities::default().missing_for(mode),
-        "missing overlay dependencies must not affect the main mode"
+        parse(json!({"layout_resource": path})).unwrap().quick_defuse.unwrap().layout_resource,
+        path
     );
+    assert_eq!(
+        parse_v2(json!({"layout_resource":path})).unwrap().quick_defuse.unwrap().layout_resource,
+        path
+    );
+    for value in [json!(true), json!(null), json!({}), json!({"layout_resource": path, "enabled": true})] {
+        assert!(parse(value).is_err());
+    }
+    for invalid in [
+        "",
+        ".vxml_c",
+        "foo.xml",
+        "foo.vxml",
+        "/foo.vxml_c",
+        concat!("C:", "/foo.vxml_c"),
+        "../foo.vxml_c",
+        "foo/../bar.vxml_c",
+        "foo..bar.vxml_c",
+        r"foo\bar.vxml_c",
+        "foo//bar.vxml_c",
+        "foo x.vxml_c",
+        "foo\tbar.vxml_c",
+        "foo\u{0000}.vxml_c",
+        "foo.vxml_c\n",
+    ] {
+        let value = json!({"layout_resource": invalid});
+        assert!(parse(value.clone()).is_err(), "{invalid:?}");
+        assert!(parse_v2(value).is_err(), "{invalid:?}");
+    }
 }

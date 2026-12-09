@@ -198,7 +198,7 @@ fn roll(rng: &mut impl Rng, chance: u8) -> bool {
 }
 
 impl Runtime {
-    fn knife_bullet_parry(&self) -> Option<KnifeBulletParry> {
+    fn knife_bullet_parry(&self, slot: i32) -> Option<KnifeBulletParry> {
         if !self.effects_ready
             || !self.controller.enabled()
             || !super::active_combat_phase(self.controller.phase())
@@ -206,7 +206,7 @@ impl Runtime {
         {
             return None;
         }
-        self.controller.current_mode()?.knife_bullet_parry
+        self.life_state(slot)?.mechanisms.knife_bullet_parry
     }
 
     fn advance_parry_guard(&mut self, slot: i32, settings: KnifeBulletParry, now: f32, equipped_event: bool) {
@@ -225,13 +225,13 @@ impl Runtime {
     }
 
     pub(super) fn parry_item_equip(&mut self, slot: i32) {
-        if let Some(settings) = self.knife_bullet_parry() {
+        if let Some(settings) = self.knife_bullet_parry(slot) {
             self.advance_parry_guard(slot, settings, s2sdk::GetGameTime(), true);
         }
     }
 
     pub(super) fn record_primary_knife_swing(&mut self, slot: i32) {
-        let Some(settings) = self.knife_bullet_parry() else { return };
+        let Some(settings) = self.knife_bullet_parry(slot) else { return };
         let Some(player) = LivePlayer::resolve(slot).filter(|player| player.pawn_controller().is_some()) else {
             return;
         };
@@ -284,8 +284,10 @@ impl Runtime {
     }
 
     pub(crate) fn blocks_knife_parried_bullet(&mut self, damage: &Damage, players: &DamagePlayers, incoming: f32) -> bool {
-        let Some(settings) = self.knife_bullet_parry() else { return false };
         let (Some(defender), Some(shooter)) = (players.victim, players.attacker) else {
+            return false;
+        };
+        let Some(settings) = self.knife_bullet_parry(defender.slot) else {
             return false;
         };
         let Some(guard) = self.combat.parry.guards.get(&defender.slot).copied() else {
@@ -359,16 +361,20 @@ impl Runtime {
     }
 
     pub(super) fn collect_knife_parry(&mut self, now: f32, tick: i32, actions: &mut Vec<EngineAction>) {
-        let Some(settings) = self.knife_bullet_parry() else {
+        if !self.demands("knife_bullet_parry") {
             self.combat.parry = State::default();
             return;
-        };
+        }
         self.combat
             .parry
             .guards
             .retain(|slot, guard| self.players.identity(*slot) == Some(guard.task.player));
         for slot in self.combat.parry.guards.keys().copied().collect::<Vec<_>>() {
-            self.advance_parry_guard(slot, settings, now, false);
+            if let Some(settings) = self.knife_bullet_parry(slot) {
+                self.advance_parry_guard(slot, settings, now, false);
+            } else {
+                self.combat.parry.guards.remove(&slot);
+            }
         }
         // Keep all pellets in the same tick together even if update runs more than once.
         actions.extend(self.combat.parry.batches.extract_if(.., |batch| batch.shot.tick < tick).map(|batch| {
@@ -380,7 +386,7 @@ impl Runtime {
     }
 
     pub(super) fn knife_parry_action_current(&self, action: &Action) -> bool {
-        self.knife_bullet_parry().is_some() && self.combat_life_current(action.defender.0, action.defender.1)
+        self.knife_bullet_parry(action.defender.1.slot).is_some() && self.combat_life_current(action.defender.0, action.defender.1)
     }
 }
 
@@ -511,7 +517,9 @@ mod tests {
     use std::sync::atomic::{AtomicI32, Ordering};
 
     fn life(slot: i32) -> (PlayerTask, LivePlayer) {
-        let round = funrounds_core::RoundController::new(None, Capabilities::default()).unwrap().generation();
+        let round = funrounds_core::v2::RoundController::new(None, Capabilities::default())
+            .unwrap()
+            .generation();
         let mut players = funrounds_core::PlayerTracker::default();
         players.connect(slot);
         let pawn_handle = 0x20000 + slot;

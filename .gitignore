@@ -1,14 +1,32 @@
+# Local build, package, scratch and private runtime state
 /target/
 /.work/
+/.tmp/
 /dist/
 /local/
+player-preferences.toml*
+fr_players.toml*
+players.jsonc*
+
+# Generated caches and crash dumps
 __pycache__/
-*.log
+*.py[cod]
 *.dmp
 *.mdmp
 *.core
+
+# Raw runtime logs stay local; reproducible fixtures are tracked explicitly
+*.log
+
+# Credentials and game installations
 .env
 .env.*
 !.env.example
 **/server/
 **/steamapps/
+
+# Keep operator-owned configurations local.
+/configs/funrounds.jsonc
+/configs/modes/*
+/configs/presets/*
+/configs/world_presets/*

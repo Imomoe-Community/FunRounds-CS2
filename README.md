@@ -3,8 +3,8 @@
 # FunRounds-CS2
 
 [![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL--3.0-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/Version-0.7.0--beta.test.1-informational.svg)](Cargo.toml)
-[![Rust Version](https://img.shields.io/badge/Rust-1.100.0-orange.svg)](rust-toolchain.toml)
+[![Version](https://img.shields.io/badge/Version-0.8.3--beta.test.1.1-informational.svg)](Cargo.toml)
+[![Rust Version](https://img.shields.io/badge/Rust-1.100.1-orange.svg)](rust-toolchain.toml)
 ![Platform: Windows and Linux x64](https://img.shields.io/badge/Platform-Windows%20%7C%20Linux%20x64-lightgrey.svg)
 [![Framework](https://img.shields.io/badge/Framework-Plugify%20%2B%20S2SDK-success.svg)](https://github.com/untrustedmodders/plugify)
 
@@ -18,7 +18,9 @@
 
 ### 项目简介 / Overview
 
-**FunRounds-CS2** 是基于 [Plugify](https://github.com/untrustedmodders/plugify) 的 Rust 服务端插件。把配装、移速、伤害或回合目标组合成模式后，插件会在开局选择可用模式，管理员也可以指定下一回合。发布包提供一个通用示例，服务器可以在此基础上配置自己的玩法。<br><sub><sup>**FunRounds-CS2** is a Rust server plugin for [Plugify](https://github.com/untrustedmodders/plugify). Combine loadouts, movement, damage and objectives into modes. The plugin picks an eligible mode at the start of the round, or an admin can choose the next one. The release includes a single example to build on.</sup></sub>
+**FunRounds-CS2** 是基于 [Plugify](https://github.com/untrustedmodders/plugify) 的 Rust 服务端插件。用 JSONC v2 把配装、移速、伤害或回合目标组合成模式。插件会在开局选择可用模式，管理员也可以指定下一回合。发布包提供一个通用示例。<br><sub><sup>**FunRounds-CS2** is a Rust server plugin for [Plugify](https://github.com/untrustedmodders/plugify). Use JSONC v2 to combine loadouts, movement, damage, and objectives into modes. The plugin picks an eligible mode at the start of the round, or an admin can choose the next one. The release includes one generic example.</sup></sub>
+
+0.8.3-Beta Test 1.1 搭配 Rust 语言模块 `1.3.0`、NativeBase `0.8.0` 和 S2SDK `3.5.2`。下载和安装顺序见[快速开始](docs/quickstart.md)。<br><sub><sup>Use 0.8.3-Beta Test 1.1 with Rust language module `1.3.0`, NativeBase `0.8.0`, and S2SDK `3.5.2`. See the [quickstart](docs/quickstart.md) for downloads and installation order.</sup></sub>
 
 ---
 
@@ -26,8 +28,9 @@
 
 | 指南 / Guide | 适合什么时候看 / When to use it |
 | --- | --- |
-| [快速开始 / Quickstart](docs/quickstart.md) | 安装并跑第一个回合；也可直接看[从 0.4 升级](docs/quickstart.md#upgrade)或[常见排错](docs/quickstart.md#troubleshooting)。<br><sub><sup>Install and play your first round, or jump to [upgrading from 0.4](docs/quickstart.md#upgrade) or [troubleshooting](docs/quickstart.md#troubleshooting).</sup></sub> |
-| [配置指南 / Configuration Guide](docs/configuration.md) | 自定义配装和规则、拆分模式、添加翻译并校验配置。<br><sub><sup>Customize loadouts and rules, split modes into files, translate labels, and validate your config.</sup></sub> |
+| [快速开始 / Quickstart](docs/quickstart.md) | 安装依赖、跑第一个回合和排查常见问题。<br><sub><sup>Install the dependencies, play your first round, and troubleshoot common problems.</sup></sub> |
+| [升级指南 / Upgrade Guide](docs/migration.md) | 把 JSONC v1 或旧 TOML 迁到 v2，再切换服务器。<br><sub><sup>Move from JSONC v1 or legacy TOML to v2, then switch the server over.</sup></sub> |
+| [配置指南 / Configuration Guide](docs/configuration.md) | 用 JSONC v2 改配装、按队叠加设置、复用预设和校验配置。<br><sub><sup>Change loadouts, layer team settings, reuse presets, and validate your JSONC v2 config.</sup></sub> |
 | [贡献指南 / Contributing](CONTRIBUTING.md) | 报告问题、修改代码和提交 PR。<br><sub><sup>Report bugs, make changes, and submit a pull request.</sup></sub> |
 
 ---
@@ -48,10 +51,10 @@
 <details>
 <summary><b>展开查看操作和配置细节 / Controls and configuration details</b></summary>
 
-- 在启用该能力的模式中，按住开火可以蓄力（`abilities.weapon_charge`）；下挂发射器（`abilities.grenade_launcher`）用检视键切换模式。<br><sub><sup>In modes with the ability enabled, hold fire to charge a shot (`abilities.weapon_charge`). Use inspect to switch into or out of the underbarrel launcher (`abilities.grenade_launcher`).</sup></sub>
+- 在启用该能力的模式里，按住开火可以蓄力；用检视键切换下挂发射器。两项设置都在 `base.mechanisms`。<br><sub><sup>In modes with these abilities, hold fire to charge a shot and use inspect to toggle the underbarrel launcher. Both are configured under `base.mechanisms`.</sup></sub>
 - 自动连跳、空中辅助转向和自推可独立组合。挂墙时按住跳跃；抓钩时瞄准场景表面并按住使用键。<br><sub><sup>Bunnyhopping, air steering and shot knockback can be combined independently. Hold Jump to hang on a wall; aim at a world surface and hold Use to grapple.</sup></sub>
-- 手雷追踪用 `abilities.grenade_guidance`，默认适用于高爆手雷；可用 `loadout.replenish` 补充已配发的手雷。<br><sub><sup>Use `abilities.grenade_guidance` for homing grenades; it defaults to HE grenades. Use `loadout.replenish` for grenades already in the effective loadout.</sup></sub>
-- 可用 `triggers` 和 `recipes` 把事件和效果组合起来，例如在一次实际开火后触发配置中的动作。<br><sub><sup>Use `triggers` and `recipes` to connect events with effects, such as running a configured action after an actual shot.</sup></sub>
+- 用 `world.grenade_guidance` 配置手雷追踪，用 `base.loadout.replenish` 补充已配发的手雷。<br><sub><sup>Configure homing grenades under `world.grenade_guidance` and refill grenades already in the loadout with `base.loadout.replenish`.</sup></sub>
+- 用 `base.rules` 把事件和效果连起来，或用 `grants` 给选中的玩家发放能力。<br><sub><sup>Use `base.rules` to connect events to effects, or `grants` to give abilities to selected players.</sup></sub>
 
 </details>
 
@@ -68,8 +71,11 @@ configs/
 crates/
 ├── funrounds-core/
 └── funrounds-plugin/
+docs/
 packaging/
+runtime/               # Runtime version pins
 scripts/
+ui-addon/              # Optional HUD sources
 ```
 
 <details>
@@ -100,17 +106,19 @@ scripts/
 
 | 控制台<br><sub><sup>Console</sup></sub> | 聊天<br><sub><sup>Chat</sup></sub> | 参数<br><sub><sup>Arguments</sup></sub> | 作用<br><sub><sup>Use</sup></sub> |
 | --- | --- | --- | --- |
-| `fr_info` | `!info` / `!frinfo` | — | 查看当前模式和玩法说明。<br><sub><sup>Show the current mode and its description.</sup></sub> |
-| `fr_help` | `!help` / `!frhelp` | — | 查看玩家指令。<br><sub><sup>Show player commands.</sup></sub> |
+| `fr_info` | `!info` | — | 查看当前模式和玩法说明。<br><sub><sup>Show the current mode and its description.</sup></sub> |
+| `fr_menu` | `!fr` | — | 打开 FunRounds 图形菜单，需要额外的 HUD 资源。<br><sub><sup>Open the FunRounds graphical menu. Requires optional HUD assets.</sup></sub> |
+| `fr_pick` | `!pick` | `[1–4 \| random]` | 查看或选择当前提供的能力；如果允许随机，可用 `random`。<br><sub><sup>Review or select a currently offered ability. Use `random` when random selection is allowed.</sup></sub> |
 | `fr_knock` | `!knock` | `[0\|1\|2]` | 设置开火自推偏好：`0` 关闭，`1` 地面和空中，`2` 仅空中（默认）；不带参数时轮换。模式可以强制开启自推。<br><sub><sup>Set shot knockback preference: `0` off, `1` ground and air, `2` airborne only (default); omit the value to cycle. A mode can force knockback.</sup></sub> |
 | `fr_c4` | `!c4` | — | 模式允许时，T 队可用游戏现金购买 C4。<br><sub><sup>Buy C4 as a Terrorist when the mode allows it.</sup></sub> |
 | `fr_suicide` | `!suicide` | — | 模式允许时启动 C4 自爆。<br><sub><sup>Start C4 self-detonation when the mode allows it.</sup></sub> |
 | `fr_chicken` | `!chicken` | — | 条件满足时购买一只普通小鸡。<br><sub><sup>Buy an ordinary chicken when available.</sup></sub> |
 | `fr_healthshot` | `!healthshot` | — | 条件满足时购买一支医疗针。<br><sub><sup>Buy a healthshot when available.</sup></sub> |
 | `fr_nvg` | `!nvg` | — | 切换夜视仪。<br><sub><sup>Toggle night vision.</sup></sub> |
-| `fr_wire` | `!wire` | `<color>` | 选择安包或拆包时操作的引线颜色：`blue`、`yellow`、`red` 或 `green`。<br><sub><sup>Choose a wire color for planting or defusing: `blue`, `yellow`, `red`, or `green`.</sup></sub> |
 
 ---
+
+<a name="build-from-source"></a>
 
 ### 源码编译 / Building from Source
 

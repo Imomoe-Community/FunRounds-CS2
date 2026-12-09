@@ -7,12 +7,13 @@ use super::{
 };
 use crate::game;
 use crate::{process_delayed_damage, process_reflection};
-use funrounds_core::Headshots;
+use funrounds_core::v2::{CombatLife, HeadshotsSettings, Mode};
+use rand::RngExt;
 use std::collections::HashMap;
 
 #[derive(Default)]
 pub(super) struct State {
-    pub(super) lives: HashMap<i32, (PlayerTask, funrounds_core::CombatLife)>,
+    pub(super) lives: HashMap<i32, (PlayerTask, CombatLife)>,
     pub(super) reflections: Vec<crate::damage::Reflection>,
     pub(super) delayed_damage: Vec<crate::damage::DelayedDamage>,
     pub(super) random_heals: Vec<RandomHealReceipt>,
@@ -133,7 +134,7 @@ impl State {
         actions.extend(
             self.delayed_damage
                 .extract_if(.., |hit| hit.is_due(now))
-                .map(|hit| EngineAction::Combat(Action::DelayedDamage(hit))),
+                .map(|hit| EngineAction::Combat(Action::DelayedDamage(Box::new(hit)))),
         );
     }
 }
@@ -201,20 +202,20 @@ fn mode65_self_damage(damage: &crate::damage::Damage, pawn: i32, health: i32) ->
         || damage.weapon_kind == 1 && damage_type & crate::damage::DMG_BULLET != 0
 }
 
-fn self_damage_allowed(mode: &funrounds_core::Mode, damage: &crate::damage::Damage, pawn: i32, health: i32) -> bool {
-    if damage.damage_type & 32 != 0 {
+fn self_damage_allowed(mode: &Mode, damage: &crate::damage::Damage, pawn: i32, health: i32) -> bool {
+    if damage.damage_type & crate::damage::DMG_FALL != 0 {
         return false;
     }
-    match mode.self_damage {
+    match mode.world.self_damage {
         Some(SelfDamage::MissPenalty) => mode65_self_damage(damage, pawn, health),
         Some(SelfDamage::Native { amount }) => amount > 0.0,
         None => false,
     }
 }
 
-fn rain_self_damage(mode: &funrounds_core::Mode, damage: &crate::damage::Damage, pawn: i32) -> bool {
+fn rain_self_damage(mode: &Mode, damage: &crate::damage::Damage, pawn: i32) -> bool {
     damage.damage_type & crate::damage::DMG_BURN != 0
-        && mode.grenade_rain.is_some_and(|settings| settings.forces_own_inferno_damage())
+        && mode.world.grenade_rain.is_some_and(|settings| settings.forces_own_inferno_damage())
         && super::grenade_rain::bypass_self_damage(damage.inflictor, pawn)
 }
 
@@ -236,7 +237,7 @@ impl Runtime {
             && self
                 .controller
                 .current_mode()
-                .is_some_and(|mode| matches!(mode.self_damage, Some(SelfDamage::Native { amount }) if amount > 0.0))
+                .is_some_and(|mode| matches!(mode.world.self_damage, Some(SelfDamage::Native { amount }) if amount > 0.0))
             && let Some(task) = self.combat_task(player)
             && let Some(weapon) = super::fired_weapon(player, weapon)
         {
@@ -255,26 +256,26 @@ impl Runtime {
         }
     }
 
-    pub fn headshots(&self) -> Headshots {
-        if self.controller.phase() == Phase::Idle {
-            return Headshots::Normal;
-        }
-        self.controller.current_mode().map_or(Headshots::Normal, |mode| mode.headshots)
+    pub(crate) fn headshots_for(&self, player: Option<LivePlayer>) -> HeadshotsSettings {
+        player
+            .and_then(|player| self.player_state(player))
+            .map_or_else(Default::default, |state| state.modifiers.headshots)
     }
 
     pub(crate) fn helmet_blocks_headshot(&mut self, damage: &crate::damage::Damage, players: &game::DamagePlayers) -> bool {
         if !active_combat_phase(self.controller.phase()) {
             return false;
         }
-        let Some(mode) = self.controller.current_mode().filter(|mode| mode.helmet_headshot_block_percent > 0) else {
-            return false;
-        };
         let Some(victim) = players.victim.filter(|_| damage.has_head_contact()) else {
             return false;
         };
+        let chance = self.player_state(victim).map_or(0, |state| state.modifiers.helmet_headshot_block_percent);
+        if chance == 0 {
+            return false;
+        }
         match victim.helmet() {
             Ok(true) => {
-                let blocked = mode.roll_helmet_headshot_block(&mut self.rng);
+                let blocked = self.rng.random_ratio(u32::from(chance), 100);
                 if blocked && self.diagnostics() {
                     crate::logging::emit!(
                         Debug,
@@ -303,11 +304,7 @@ impl Runtime {
     }
 
     pub(crate) fn classifies_native_he(&self) -> bool {
-        self.classic_round()
-            && self
-                .controller
-                .current_mode()
-                .is_some_and(|mode| mode.hegrenade_impulse.is_some() || !mode.damage.weapons.is_empty())
+        self.classic_round() && (self.demands("hegrenade_impulse") || self.demands("weapon_damage"))
     }
 
     pub fn classic_damage_scale(&self, damage: &crate::damage::Damage, players: &game::DamagePlayers, native_he: bool) -> Option<f32> {
@@ -318,42 +315,33 @@ impl Runtime {
         let game::DamagePlayers { victim, attacker } = *players;
         let self_damage = victim.is_some() && victim == attacker;
         let mode = self.controller.current_mode()?;
-        let he_multiplier = native_he.then(|| mode.damage.weapons.configured("hegrenade")).flatten();
+        let from = attacker.and_then(|player| self.player_state(player));
+        let he_multiplier = if native_he {
+            from.and_then(|state| state.modifiers.weapon_damage.get("hegrenade").copied())
+        } else {
+            None
+        };
         let self_damage_allowed = he_multiplier.is_some()
             || victim.is_some_and(|player| self_damage && rain_self_damage(mode, damage, player.pawn_handle))
-            || matches!(mode.self_damage, Some(SelfDamage::Native { amount }) if amount > 0.0)
-            || matches!(mode.self_damage, Some(SelfDamage::MissPenalty))
+            || matches!(mode.world.self_damage, Some(SelfDamage::Native { amount }) if amount > 0.0)
+            || matches!(mode.world.self_damage, Some(SelfDamage::MissPenalty))
                 && victim.is_some_and(|player| mode65_self_damage(damage, player.pawn_handle, s2sdk::GetClientHealth(player.slot)));
-        let attacker_health = if !mode.health_damage {
-            None
-        } else {
-            attacker
-                .filter(|player| {
-                    LivePlayer::resolve(player.slot) == Some(*player)
-                        && self.controllers.get(&player.slot) == Some(&player.controller_handle)
-                        && self.effects.get(&player.slot).is_some_and(|effect| {
-                            Some(effect.identity) == self.players.identity(player.slot)
-                                && effect.identity.pawn_handle == player.pawn_handle as u32
-                                && !effect.has_pending_loadout()
-                        })
-                })
-                .map(|player| (s2sdk::GetClientHealth(player.slot), self.effects[&player.slot].attributes.health))
-        };
-        let suicide_scale = if players.victim.is_some_and(|victim| self.suicides.active(victim)) {
-            5.0
-        } else {
-            1.0
-        };
-        let global = if victim.is_some() && attacker.is_some() && !self_damage && damage_type & crate::damage::DMG_FALL == 0 {
-            attacker
-                .and_then(|player| self.player_overlay(player).damage_multiplier)
-                .unwrap_or(mode.damage.multiplier)
+        let suicide_scale = victim
+            .filter(|player| self.suicides.active(*player))
+            .and_then(|player| self.player_state(player)?.mechanisms.suicide)
+            .map_or(1.0, |settings| settings.incoming_damage_multiplier);
+        let fall = damage_type & crate::damage::DMG_FALL != 0;
+        if self_damage && !fall && !self_damage_allowed {
+            return None;
+        }
+        let global = if victim.is_some() && !self_damage && !fall {
+            from.map_or(1.0, |state| state.modifiers.damage_multiplier)
         } else {
             1.0
         };
         let weapon_scale = if native_he {
             he_multiplier.unwrap_or(1.0)
-        } else if mode.damage.weapons.is_empty() || attacker.is_none() || self_damage || damage_type & crate::damage::DMG_FALL != 0 {
+        } else if from.is_none_or(|state| state.modifiers.weapon_damage.is_empty()) || self_damage || fall {
             1.0
         } else {
             let weapon = (damage.weapon != -1 && s2sdk::IsValidEntHandle(damage.weapon))
@@ -367,19 +355,37 @@ impl Runtime {
                         .unwrap_or_else(|| class.to_string())
                 })
                 .or_else(|| damage.weapon_class.clone());
-            funrounds_core::weapon_damage_scale(
-                mode,
-                weapon.as_deref().map(crate::damage::weapon_scale_id).filter(|id| *id != "hegrenade"),
-                true,
-            )
+            weapon
+                .as_deref()
+                .map(crate::damage::weapon_scale_id)
+                .filter(|id| *id != "hegrenade")
+                .and_then(|id| from?.modifiers.weapon_damage.get(id).copied())
+                .unwrap_or(1.0)
         };
-        let health_scale = mode.health_curve.damage_scale(
-            attacker_health,
-            self_damage,
-            damage_type & crate::damage::DMG_FALL != 0,
-            self_damage_allowed,
-        )?;
+        let health_scale = if let Some((player, (state, curve))) = attacker.zip(from.and_then(|state| {
+            state
+                .mechanisms
+                .health_curve
+                .as_ref()
+                .filter(|curve| curve.damage)
+                .map(|curve| (state, curve))
+        })) {
+            curve.curve.damage_scale(
+                Some((s2sdk::GetClientHealth(player.slot), state.modifiers.health)),
+                self_damage,
+                fall,
+                self_damage_allowed,
+            )?
+        } else {
+            1.0
+        };
         Some(global * weapon_scale * health_scale * suicide_scale)
+    }
+
+    pub(crate) fn damage_protected(&self, players: &game::DamagePlayers) -> bool {
+        self.combat_protected(players)
+            || self.personal_invulnerable(players)
+            || players.victim.is_some_and(|player| self.rule_invulnerable(player, s2sdk::GetGameTime()))
     }
 
     pub fn combat_protected(&self, players: &game::DamagePlayers) -> bool {
@@ -391,17 +397,17 @@ impl Runtime {
         })
     }
 
-    pub(crate) fn absorbs_parry_return(&mut self, players: &game::DamagePlayers, amount: f32) -> bool {
-        let Some(victim) = players.victim else { return false };
-        let Some(task) = self.combat_task(victim) else { return false };
+    pub(crate) fn absorb_parry_return(&mut self, victim: LivePlayer, amount: f32) -> f32 {
+        let Some(task) = self.combat_task(victim) else { return amount };
         let Some((_, life)) = self.combat.lives.get_mut(&victim.slot).filter(|(expected, _)| *expected == task) else {
-            return false;
+            return amount;
         };
-        let blocked = life.absorb(amount);
-        if let Some(armor) = life.shield().filter(|&armor| blocked || armor == 0) {
+        let before = life.shield();
+        let remaining = life.absorb_v2(amount);
+        if let Some(armor) = life.shield().filter(|&armor| Some(armor) != before || armor == 0) {
             sync_shield_armor(victim, armor);
         }
-        blocked
+        remaining
     }
 
     pub fn record_native_player_hit(&mut self, damage: &crate::damage::Damage, players: &game::DamagePlayers) {
@@ -428,7 +434,7 @@ impl Runtime {
             || !self
                 .controller
                 .current_mode()
-                .is_some_and(|mode| matches!(mode.self_damage, Some(SelfDamage::Native { amount }) if amount > 0.0))
+                .is_some_and(|mode| matches!(mode.world.self_damage, Some(SelfDamage::Native { amount }) if amount > 0.0))
         {
             return false;
         }
@@ -449,12 +455,19 @@ impl Runtime {
         &mut self,
         damage: &crate::damage::Damage,
         players: &game::DamagePlayers,
-        common_scale: f32,
+        common_scale: &mut f32,
         allow_reflection: bool,
         native_he: bool,
     ) -> bool {
         let Some(victim) = players.victim else { return false };
         let Some(task) = self.combat_task(victim) else { return false };
+        let victim_modifiers = self.player_state(victim);
+        let reflect = victim_modifiers.and_then(|state| state.mechanisms.reflect_damage);
+        let suppress_lifesteal = players
+            .attacker
+            .and_then(|player| self.player_state(player))
+            .is_some_and(|state| state.mechanisms.lifesteal.is_some());
+        let he_override = victim_modifiers.is_some_and(|state| state.modifiers.weapon_damage.contains_key("hegrenade"));
         let Some((expected, life)) = self.combat.lives.get_mut(&victim.slot).filter(|(expected, _)| *expected == task) else {
             return false;
         };
@@ -462,23 +475,26 @@ impl Runtime {
         if players.attacker.is_some_and(|attacker| s2sdk::GetClientTeam(attacker.slot) as i32 == 1) {
             return true;
         }
-        let eligible = players.attacker.is_some_and(|attacker| attacker != victim) && damage.damage_type & 32 == 0;
+        let eligible = players.attacker.is_some_and(|attacker| attacker != victim) && damage.damage_type & crate::damage::DMG_FALL == 0;
         let allowed_self =
             players.attacker == Some(victim) && self_damage_allowed(mode, damage, victim.pawn_handle, s2sdk::GetClientHealth(victim.slot));
-        let he_self = native_he && players.attacker == Some(victim) && mode.damage.weapons.configured("hegrenade").is_some();
+        let he_self = native_he && players.attacker == Some(victim) && he_override;
         let rain_self = players.attacker == Some(victim) && rain_self_damage(mode, damage, victim.pawn_handle);
-        let knife = damage.weapon_kind == 2
-            || damage.weapon_class.as_deref().is_some_and(crate::projectiles::knife_fire_event)
-            || damage.weapon != -1
-                && s2sdk::IsValidEntHandle(damage.weapon)
-                && matches!(s2sdk::GetEntityClassname(damage.weapon).as_str(), "weapon_knife" | "weapon_knife_t");
-        let incoming = damage.amount * common_scale;
+        let incoming = damage.amount * *common_scale;
         if !incoming.is_finite() {
             return true;
         }
         let shield_before = life.shield();
-        let (blocked, reflected) = funrounds_core::combat_hit(mode, life, eligible, allowed_self || he_self || rain_self, knife, incoming);
-        let suppress_lifesteal = mode.lifesteal;
+        let remaining = if eligible || allowed_self || he_self || rain_self {
+            life.absorb_v2(incoming)
+        } else {
+            incoming
+        };
+        let blocked = incoming > 0.0 && remaining == 0.0;
+        if !blocked && remaining != incoming {
+            *common_scale = remaining / damage.amount;
+        }
+        let reflected = reflect.filter(|_| eligible).map(|ratio| remaining * ratio).filter(|damage| *damage > 0.0);
         let source = *expected;
         let armor = life.shield().filter(|&armor| Some(armor) != shield_before || (armor == 0 && !blocked));
         // Record the HP path, not the post-hit shield: the breaking hit is fully absorbed.
@@ -517,14 +533,17 @@ impl Runtime {
         headshot: bool,
         random_heal: i32,
     ) -> Option<crate::damage::DelayedDamage> {
-        let mode = self.controller.current_mode()?;
-        if !active_combat_phase(self.controller.phase()) || !mode.delayed_damage {
+        if !active_combat_phase(self.controller.phase()) {
             return None;
         }
         let (target, source) = (players.victim?, players.attacker?);
-        if s2sdk::GetClientTeam(source.slot) as i32 == 1
-            || !crate::damage::delayed_damage_eligible(target.slot, source.slot, damage.damage_type, amount)
-        {
+        let settings = self.player_state(target)?.mechanisms.delayed_damage?;
+        let damage_type = if settings.include_fall_damage {
+            damage.damage_type & !crate::damage::DMG_FALL
+        } else {
+            damage.damage_type
+        };
+        if s2sdk::GetClientTeam(source.slot) as i32 == 1 || !crate::damage::delayed_damage_eligible(target.slot, source.slot, damage_type, amount) {
             return None;
         }
         let target_task = self.combat_task(target)?;
@@ -547,6 +566,7 @@ impl Runtime {
             crate::damage::DamageOutcome { amount, headshot },
             now,
         );
+        hit.set_due(now + settings.delay_seconds);
         hit.set_random_heal(random_heal);
         Some(hit)
     }
@@ -567,13 +587,13 @@ impl Runtime {
         let Some((_, life)) = self.combat.lives.get(&victim.slot).filter(|(expected, _)| *expected == task) else {
             return;
         };
-        let Some(mode) = self.controller.current_mode() else { return };
+        let Some(state) = self.player_state(victim) else { return };
         let current = s2sdk::GetClientHealth(victim.slot);
         if let Some(target) = funrounds_core::healing_target(
             life.attributes().health,
             current,
             (-effective).floor() as i32,
-            mode.healing_cap_base_multiple,
+            state.modifiers.healing_cap_base_multiple,
         ) {
             s2sdk::SetClientHealth(victim.slot, target);
         }
@@ -586,17 +606,19 @@ impl Runtime {
         amount: f32,
     ) -> Option<funrounds_core::RandomDamage> {
         let mode = self.controller.current_mode()?;
-        let settings = mode.damage.random.as_ref().or_else(|| {
-            if self.boss_random_damage() {
-                mode.boss_evolution.as_ref()?.random_damage.as_ref()
-            } else {
-                None
-            }
-        })?;
         if !active_combat_phase(self.controller.phase()) || damage.damage_type & crate::damage::DMG_FALL != 0 {
             return None;
         }
         let (victim, attacker) = (players.victim?, players.attacker?);
+        let settings = self
+            .player_state(attacker)
+            .and_then(|state| state.modifiers.random_damage.as_ref())
+            .or_else(|| {
+                self.boss_random_damage()
+                    .then(|| mode.world.boss_evolution.as_ref()?.random_damage.as_ref())
+                    .flatten()
+            })?
+            .clone();
         if victim == attacker
             || self.combat_task(victim).is_none()
             || self.combat_task(attacker).is_none()
@@ -649,7 +671,7 @@ impl Runtime {
             Some(self.combat.random_heals.remove(index))
         };
         let receipt = receipt?;
-        if !(self.controller.current_mode().is_some_and(|mode| mode.damage.random.is_some()) || self.boss_random_damage())
+        if !(self.life_state(attacker).is_some_and(|state| state.modifiers.random_damage.is_some()) || self.boss_random_damage())
             || !self
                 .players
                 .validates_damage_source(receipt.target, self.controller.generation(), receipt.target_live.pawn_handle as u32)
@@ -670,17 +692,18 @@ impl Runtime {
     }
 
     pub(super) fn refresh_combat(&mut self) {
-        if !self.controller.current_mode().is_some_and(|mode| mode.energy_shield) {
+        if !self.demands("energy_shield") {
             return;
         }
         let now = s2sdk::GetGameTime();
         for (task, life) in self.combat.lives.values_mut() {
-            if !life.shield().is_some_and(|shield| shield > 0) {
+            if life.shield().is_none() {
                 continue;
             }
-            let Some(player) = LivePlayer::resolve(task.player.slot) else { continue };
-            if !self.players.validates(*task, self.controller.generation(), player.pawn_handle as u32)
-                || self.controllers.get(&player.slot) != Some(&player.controller_handle)
+            let Some(player) = Self::resolve_owned_live_player(task.player, &self.players, &self.controllers) else {
+                continue;
+            };
+            if task.round != self.controller.generation()
                 || !self
                     .effects
                     .get(&player.slot)
@@ -696,9 +719,10 @@ impl Runtime {
     }
 
     pub(super) fn lifesteal(&mut self, event: usize, attacker: i32, victim: i32) -> Option<i32> {
-        if self.controller.phase() == Phase::Idle || !self.controller.current_mode().is_some_and(|mode| mode.lifesteal) {
+        if self.controller.phase() == Phase::Idle {
             return None;
         }
+        let settings = self.life_state(attacker)?.mechanisms.lifesteal?;
         let player = LivePlayer::resolve(attacker);
         if !lifesteal_eligible(attacker, victim, player.is_some()) {
             return None;
@@ -714,9 +738,9 @@ impl Runtime {
         }
         let health = s2sdk::GetEventInt(event, &Str::from_str("dmg_health"));
         let armor = s2sdk::GetEventInt(event, &Str::from_str("dmg_armor"));
-        let energy_shield = self.controller.current_mode().is_some_and(|mode| mode.energy_shield);
+        let energy_shield = self.life_state(attacker).is_some_and(|state| state.mechanisms.energy_shield.is_some());
         let effect = self.effects.get_mut(&attacker)?;
-        if let Err(error) = effect.lifesteal(player, health, armor, energy_shield) {
+        if let Err(error) = effect.lifesteal(player, health, armor, energy_shield, settings) {
             let fault = error.into_fault(effect.identity);
             self.handle_fault(fault);
             return None;
@@ -734,20 +758,20 @@ impl Runtime {
         Some(attacker)
     }
 
-    pub(super) fn delayed_damage_current(&self, hit: &crate::damage::DelayedDamage) -> bool {
+    pub(crate) fn delayed_damage_current(&self, hit: &crate::damage::DelayedDamage) -> bool {
         self.classic_round()
             && active_combat_phase(self.controller.phase())
-            && self.controller.current_mode().is_some_and(|mode| {
-                mode.delayed_damage
-                    && delayed_damage_protection_valid(
-                        mode.spawn_protection || mode.kill_protection,
-                        hit.target,
-                        self.combat
-                            .lives
-                            .get(&hit.target.player.slot)
-                            .map(|(task, life)| (*task, life.protected(s2sdk::GetGameTime()))),
-                    )
-            })
+            && self
+                .player_state(hit.target_live)
+                .is_some_and(|state| state.mechanisms.delayed_damage.is_some())
+            && delayed_damage_protection_valid(
+                true,
+                hit.target,
+                self.combat
+                    .lives
+                    .get(&hit.target.player.slot)
+                    .map(|(task, life)| (*task, life.protected(s2sdk::GetGameTime()))),
+            )
             && hit.validates_players(
                 self.controller.generation(),
                 &self.players,
@@ -759,7 +783,9 @@ impl Runtime {
 
     pub(super) fn reflection_current(&self, hit: &crate::damage::Reflection) -> bool {
         self.classic_round()
-            && self.controller.current_mode().is_some_and(|mode| mode.reflect_damage.is_some())
+            && self
+                .life_state(hit.source.player.slot)
+                .is_some_and(|state| state.mechanisms.reflect_damage.is_some())
             && LivePlayer::resolve(hit.target.player.slot) == Some(hit.target_live)
             && LivePlayer::resolve_present(hit.source.player.slot) == Some(hit.source_live)
             && self
@@ -779,7 +805,7 @@ impl Runtime {
 
 pub enum Action {
     Reflection(crate::damage::Reflection),
-    DelayedDamage(crate::damage::DelayedDamage),
+    DelayedDamage(Box<crate::damage::DelayedDamage>),
 }
 
 impl Action {
@@ -802,7 +828,7 @@ impl Runtime {
 
 pub(crate) fn execute(action: Action) {
     match action {
-        Action::DelayedDamage(hit) => process_delayed_damage(hit),
+        Action::DelayedDamage(hit) => process_delayed_damage(*hit),
         Action::Reflection(hit) => process_reflection(hit),
     }
 }
@@ -812,7 +838,7 @@ mod tests {
     use super::{Action, EngineAction, LivePlayer, PlayerTask, RandomHealReceipt, State};
 
     fn pending_hits() -> State {
-        let round = funrounds_core::RoundController::new(None, funrounds_core::Capabilities::default())
+        let round = funrounds_core::v2::RoundController::new(None, funrounds_core::Capabilities::default())
             .unwrap()
             .generation();
         let mut players = funrounds_core::PlayerTracker::default();
@@ -978,7 +1004,7 @@ mod tests {
 
     #[test]
     fn mode65_self_damage_enters_shield_settlement_without_reflection() {
-        let mut mode = funrounds_core::Config::parse(
+        let mode = crate::runtime::parse_test_config(
             r#"{
     "modes": [
         {
@@ -986,7 +1012,10 @@ mod tests {
             "enabled": true,
             "name": "Shield settlement",
             "description": "Synthetic self-damage settlement case",
+            "stats": {"armor":10},
             "combat": {
+                "energy_shield":true,
+                "reflect_damage":0.95,
                 "self_damage": {
                     "kind": "miss_penalty"
                 }
@@ -998,9 +1027,6 @@ mod tests {
         .unwrap()
         .modes
         .remove(0);
-        mode.energy_shield = true;
-        mode.armor = funrounds_core::AttributeValue::Fixed(10);
-        mode.reflect_damage = Some(0.95);
         let damage = crate::damage::Damage {
             victim: 42,
             attacker: 42,
@@ -1016,12 +1042,11 @@ mod tests {
         };
 
         let allowed = super::self_damage_allowed(&mode, &damage, 42, 450);
-        let mut life = funrounds_core::CombatLife::new(&mode, 0.0, &mut <rand::rngs::StdRng as rand::SeedableRng>::seed_from_u64(1));
+        let mut rng = <rand::rngs::StdRng as rand::SeedableRng>::seed_from_u64(1);
+        let state = funrounds_core::v2::OverlayStack::team_base(&mode, false).resolve(&mut rng);
+        let mut life = funrounds_core::v2::CombatLife::from_v2(&state, 0.0);
         assert!(allowed);
-        assert_eq!(
-            funrounds_core::combat_hit(&mode, &mut life, false, allowed, false, damage.amount),
-            (true, None)
-        );
+        assert_eq!(life.absorb_v2(damage.amount), 0.0);
         assert_eq!(life.shield(), Some(4));
     }
 
@@ -1037,7 +1062,7 @@ mod tests {
     #[test]
     fn delayed_damage_due_action_is_cancelled_for_target_protection() {
         let mut players = funrounds_core::PlayerTracker::default();
-        let round = funrounds_core::RoundController::new(None, funrounds_core::Capabilities::default())
+        let round = funrounds_core::v2::RoundController::new(None, funrounds_core::Capabilities::default())
             .unwrap()
             .generation();
         players.connect(1);
@@ -1073,7 +1098,7 @@ mod tests {
         };
         let task = funrounds_core::PlayerTask {
             player: identity,
-            round: funrounds_core::RoundController::new(None, funrounds_core::Capabilities::default())
+            round: funrounds_core::v2::RoundController::new(None, funrounds_core::Capabilities::default())
                 .unwrap()
                 .generation(),
         };

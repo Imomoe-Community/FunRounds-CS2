@@ -3,7 +3,9 @@
 
 use serde::Deserialize;
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(default, deny_unknown_fields)]
 pub struct AfterburnSettings {
     pub duration_seconds: f32,
     pub damage_fraction: f32,
@@ -45,21 +47,19 @@ impl AfterburnSettings {
     }
 }
 
+#[cfg(feature = "legacy-v1-migrate")]
 #[derive(Clone, Debug, Default, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct AfterburnInput {
-    #[serde(default, deserialize_with = "crate::config::present")]
-    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
+    #[serde(default, deserialize_with = "crate::jsonc::present")]
     duration_seconds: Option<f32>,
-    #[serde(default, deserialize_with = "crate::config::present")]
-    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
+    #[serde(default, deserialize_with = "crate::jsonc::present")]
     damage_fraction: Option<f32>,
-    #[serde(default, deserialize_with = "crate::config::present")]
-    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
+    #[serde(default, deserialize_with = "crate::jsonc::present")]
     minimum_damage: Option<f32>,
 }
 
+#[cfg(feature = "legacy-v1-migrate")]
 impl AfterburnInput {
     pub(crate) fn resolve(self, base: AfterburnSettings) -> Result<AfterburnSettings, String> {
         let settings = AfterburnSettings {
@@ -72,12 +72,12 @@ impl AfterburnInput {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "legacy-v1-migrate"))]
 mod tests {
     use super::*;
-    use crate::{Capabilities, Config};
+    use crate::Config;
 
-    const MINIMAL: &str = include_str!("../../../tests/fixtures/configs/minimal.jsonc");
+    const MINIMAL: &str = include_str!("migrate/fixtures/v1-minimal.jsonc");
 
     #[test]
     fn afterburn_is_opt_in_merges_fields_and_can_clear_an_inherited_profile() {
@@ -181,38 +181,6 @@ mod tests {
             )
             .is_err()
         );
-    }
-
-    #[test]
-    fn only_modes_requesting_afterburn_need_the_new_capability() {
-        let config = Config::parse(
-            r#"{
-    "modes": [
-        {
-            "id": "synthetic",
-            "enabled": true,
-            "name": "Synthetic",
-            "description": "Minimal parser fixture",
-            "abilities": {
-                "afterburn": {}
-            }
-        }
-    ]
-}"#,
-        )
-        .unwrap();
-        let mode = &config.modes[0];
-        assert!(Capabilities::default().missing_for(mode).contains(&"afterburn"));
-        assert!(
-            !Capabilities {
-                afterburn: true,
-                ..Capabilities::default()
-            }
-            .missing_for(mode)
-            .contains(&"afterburn")
-        );
-        let old = Config::parse(MINIMAL).unwrap();
-        assert!(!Capabilities::default().missing_for(&old.modes[0]).contains(&"afterburn"));
     }
 
     #[test]

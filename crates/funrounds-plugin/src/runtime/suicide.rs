@@ -5,7 +5,7 @@ use super::{
     Effect, EngineAction, Fault, LivePlayer, Mechanism, PendingAction, Phase, PlayerIdentity, PlayerTask, Runtime, Str, active_combat_phase, s2sdk,
 };
 use crate::{RUNTIME, callbacks_active, engine_action_current, execute_valid_action, process_suicide_action};
-use funrounds_core::{PlayerTracker, RoundKey};
+use funrounds_core::{PlayerTracker, RoundKey, v2};
 use plugify::Vec3;
 use rand::seq::SliceRandom;
 use std::collections::HashMap;
@@ -94,6 +94,7 @@ pub struct DeathBlast {
     pub player: LivePlayer,
     pub origin: Vec3,
     round_key: RoundKey,
+    pub blast: v2::BlastSettings,
 }
 
 fn round_end_finish_valid(
@@ -166,12 +167,7 @@ impl Runtime {
                     .pending_loadout_confirmation()
                     .is_some_and(|pending| pending.team == s2sdk::GetClientTeam(player.slot) as i32)
         });
-        if !pending
-            || !self.classic_round()
-            || !self.players.validates(task, self.controller.generation(), player.pawn_handle as u32)
-            || LivePlayer::resolve(player.slot) != Some(player)
-            || self.controllers.get(&player.slot) != Some(&player.controller_handle)
-        {
+        if !pending || !self.classic_round() || self.owned_live_task_player(task) != Some(player) {
             return false;
         }
         if !self
@@ -194,10 +190,10 @@ impl Runtime {
         {
             return;
         }
-        let Some(count) = self.controller.current_mode().and_then(|mode| mode.c4_count) else {
+        let Some(count) = self.controller.current_mode().and_then(|mode| mode.world.c4_count) else {
             return;
         };
-        let count = usize::from(count);
+        let count = count as usize;
         let phase = self.controller.phase();
         let mut players = Vec::new();
         let mut candidates = Vec::new();
@@ -245,14 +241,18 @@ impl Runtime {
     }
 
     pub(super) fn suicide_enabled(&self) -> bool {
-        self.classic_enabled() && active_combat_phase(self.controller.phase()) && self.controller.current_mode().is_some_and(|mode| mode.suicide)
+        self.classic_enabled() && active_combat_phase(self.controller.phase()) && self.demands("suicide")
+    }
+
+    pub(super) fn suicide_settings(&self, player: LivePlayer) -> Option<v2::SuicideSettings> {
+        self.player_state(player)?.mechanisms.suicide
     }
 
     pub(super) fn c4_purchase_enabled(&self, start: bool) -> bool {
         if start {
             return self.suicide_enabled();
         }
-        self.classic_enabled() && active_combat_phase(self.controller.phase()) && self.controller.current_mode().is_some_and(|mode| mode.c4_buy)
+        self.classic_enabled() && active_combat_phase(self.controller.phase()) && self.controller.current_mode().is_some_and(|mode| mode.world.c4_buy)
     }
 
     pub(super) fn qualifying_c4(&self, player: LivePlayer) -> Option<i32> {
@@ -266,7 +266,8 @@ impl Runtime {
         let Some(player) = LivePlayer::resolve(slot) else {
             return Ok(String::new());
         };
-        if !self.c4_purchase_enabled(start) {
+        let settings = self.suicide_settings(player);
+        if !self.c4_purchase_enabled(start) || (start && settings.is_none()) {
             return Err(self.text(slot, "c4.unavailable", &[]));
         }
         let task = self.combat_task(player).ok_or(self.text(slot, "player.life_pending", &[]))?;
@@ -280,8 +281,8 @@ impl Runtime {
             if self.c4_purchase_enabled(true) {
                 self.suicides.qualify(task, player, c4);
             }
-            if start {
-                self.suicides.begin(slot, s2sdk::GetGameTickCount(), s2sdk::GetGameTime())?;
+            if start && let Some(settings) = settings {
+                self.suicides.begin(slot, s2sdk::GetGameTickCount(), s2sdk::GetGameTime(), settings)?;
                 return Ok(String::new());
             }
             return Ok(if self.c4_purchase_enabled(true) {
@@ -296,7 +297,13 @@ impl Runtime {
         if s2sdk::GetClientTeam(slot) as i32 != 2 {
             return Err(self.text(slot, "c4.t_required", &[]));
         }
-        let price = self.controller.config().map_or(10_000, |config| config.prices.c4_cash);
+        let price = self.controller.config().map_or_else(
+            || crate::cash::PurchasePrice { cash: 10_000, score: 5 },
+            |config| crate::cash::PurchasePrice {
+                cash: config.prices.c4_cash,
+                score: config.prices.c4_score,
+            },
+        );
         self.suicides.buying.insert(slot, task);
         self.suicides
             .pending
@@ -337,7 +344,10 @@ impl Runtime {
                 // A new life may reuse the same pawn; its fresh properties are not ours.
                 self.suicides.discard_entry(slot);
             }
-            if let Some(c4) = self.qualifying_c4(player) {
+            let settings = self.suicide_settings(player);
+            if settings.is_some()
+                && let Some(c4) = self.qualifying_c4(player)
+            {
                 self.suicides.qualify(task, player, c4);
             }
             let Some(entry) = self.suicides.entries.get_mut(&slot) else { continue };
@@ -353,7 +363,8 @@ impl Runtime {
                 entry.look_down = look == 1;
                 if edge
                     && s2sdk::GetClientActiveWeapon(slot) == entry.c4
-                    && let Err(error) = self.suicides.begin(slot, tick, now)
+                    && let Some(settings) = settings
+                    && let Err(error) = self.suicides.begin(slot, tick, now, settings)
                 {
                     failure = Some(error);
                     break;
@@ -370,11 +381,15 @@ impl Runtime {
     }
 
     pub fn blocks_suicide_pickup(&self, pawn: i32, controller: i32) -> bool {
+        if self.devour.is_victim_pawn(pawn) {
+            return true;
+        }
         self.suicide_enabled()
             && self.suicides.entries.values().any(|entry| {
                 entry.player.pawn_handle == pawn
                     && entry.player.controller_handle == controller
                     && entry.sequence.is_some()
+                    && entry.owned.is_some_and(|owned| owned.settings.disarm)
                     && self.combat_task(entry.player) == Some(entry.task)
             })
     }
@@ -389,8 +404,8 @@ impl Runtime {
             && self.controllers.get(&action.player().slot) == Some(&action.player().controller_handle)
     }
 
-    pub fn finish_suicide_purchase(&mut self, action: crate::suicide::Action, result: Result<i32, crate::cash::PurchaseError>) {
-        let crate::suicide::Action::Purchase { task, player, start, price } = action else {
+    pub fn finish_suicide_purchase(&mut self, action: crate::suicide::Action, result: Result<(i32, crate::cash::Paid), crate::cash::PurchaseError>) {
+        let crate::suicide::Action::Purchase { task, player, start, .. } = action else {
             return;
         };
         if self.suicides.buying.get(&player.slot) == Some(&task) {
@@ -400,21 +415,26 @@ impl Runtime {
             return;
         }
         let message = match result {
-            Ok(c4) => {
+            Ok((c4, paid)) => {
                 if self.c4_purchase_enabled(true) {
                     self.suicides.qualify(task, player, c4);
                 }
-                if start && let Err(error) = self.suicides.begin(player.slot, s2sdk::GetGameTickCount(), s2sdk::GetGameTime()) {
+                if start
+                    && let Some(settings) = self.suicide_settings(player)
+                    && let Err(error) = self
+                        .suicides
+                        .begin(player.slot, s2sdk::GetGameTickCount(), s2sdk::GetGameTime(), settings)
+                {
                     self.handle_fault(Fault::mechanism(Mechanism::Suicide, error));
                 }
-                crate::i18n::Message::new(if start {
-                    "c4.purchased_start"
-                } else if self.c4_purchase_enabled(true) {
-                    "c4.purchased_inspect"
-                } else {
-                    "c4.purchased"
-                })
-                .arg("price", price)
+                let inspect = !start && self.c4_purchase_enabled(true);
+                let key = match (inspect, paid) {
+                    (true, crate::cash::Paid::Cash(_)) => "c4.purchased_inspect",
+                    (false, crate::cash::Paid::Cash(_)) => "c4.purchased",
+                    (true, crate::cash::Paid::Score(_)) => "c4.purchased_inspect_score",
+                    (false, crate::cash::Paid::Score(_)) => "c4.purchased_score",
+                };
+                crate::i18n::Message::new(key).arg("price", paid.amount())
             }
             Err(error) => self.purchase_error(player.slot, error),
         };
@@ -422,7 +442,11 @@ impl Runtime {
     }
 
     pub(super) fn start_death_explosives(&mut self) {
-        if !self.controller.current_mode().is_some_and(|mode| mode.death_explosion.enabled()) {
+        if !self
+            .controller
+            .current_mode()
+            .is_some_and(|mode| mode.world.death_explosion.is_some_and(|settings| settings.enabled()))
+        {
             return;
         }
         // Fix the roster at freeze end, even if a round-start respawn delays the draw.
@@ -459,7 +483,7 @@ impl Runtime {
         let Some(quota) = self
             .controller
             .current_mode()
-            .map(|mode| mode.death_explosion)
+            .and_then(|mode| mode.world.death_explosion)
             .filter(|quota| quota.enabled())
         else {
             return;
@@ -515,7 +539,7 @@ impl Runtime {
                 .filter_map(|(candidate_team, task)| (*candidate_team == team).then_some(*task))
                 .collect::<Vec<_>>();
             eligible.shuffle(&mut self.rng);
-            for task in eligible.into_iter().take(usize::from(count)) {
+            for task in eligible.into_iter().take(count as usize) {
                 self.death_explosives.armed.insert(task.player.slot, task);
                 self.say(task.player.slot, "death_explosion.armed", &[]);
                 if self.diagnostics() {
@@ -562,12 +586,18 @@ impl Runtime {
         };
         self.death_explosives.forget(slot);
         self.players.death(slot);
-        if let (Some(player), Some(round_key), Some(victim)) = (nominated, self.round, self.players.connection_identity(slot)) {
+        let blast = self
+            .controller
+            .current_mode()
+            .and_then(|mode| mode.world.death_explosion)
+            .map(|settings| settings.blast);
+        if let (Some(player), Some(round_key), Some(victim), Some(blast)) = (nominated, self.round, self.players.connection_identity(slot), blast) {
             self.engine_actions.push(EngineAction::Suicide(Action::DeathBlast(DeathBlast {
                 victim,
                 player,
                 origin: s2sdk::GetEntityAbsOrigin(player.pawn_handle),
                 round_key,
+                blast,
             })));
         }
     }
@@ -623,7 +653,18 @@ impl Runtime {
         });
     }
 
-    pub fn prepare_blast_targets(&mut self, source: LivePlayer, origin: Vec3) -> Result<Vec<(PlayerTask, LivePlayer, f32)>, Fault> {
+    pub fn suicide_blast_settings(&self, player: LivePlayer) -> Option<(v2::BlastSettings, bool)> {
+        let settings = self.suicides.entries.get(&player.slot)?.owned?.settings;
+        Some((settings.blast, settings.chain_detonate))
+    }
+
+    pub fn prepare_blast_targets(
+        &mut self,
+        source: LivePlayer,
+        origin: Vec3,
+        settings: v2::BlastSettings,
+        chain: bool,
+    ) -> Result<Vec<(PlayerTask, LivePlayer, f32)>, Fault> {
         let tick = s2sdk::GetGameTickCount();
         let mut targets = Vec::new();
         for slot in 0..s2sdk::GetMaxClients() {
@@ -631,13 +672,16 @@ impl Runtime {
                 continue;
             };
             let Some(task) = self.combat_task(player) else { continue };
+            if !settings.damage_teammates && !super::knife_strike::enemies(source, player) {
+                continue;
+            }
             let position = s2sdk::GetEntityAbsOrigin(player.pawn_handle);
             let distance = ((origin.x - position.x).powi(2) + (origin.y - position.y).powi(2) + (origin.z - position.z).powi(2)).sqrt();
-            let amount = funrounds_core::suicide_blast_damage(s2sdk::GetClientHealth(slot), distance);
+            let amount = settings.player_damage(s2sdk::GetClientHealth(slot), distance);
             if amount <= 0.0 {
                 continue;
             }
-            if let Some(sequence) = self.suicides.entries.get_mut(&slot).and_then(|entry| entry.sequence.as_mut()) {
+            if chain && let Some(sequence) = self.suicides.entries.get_mut(&slot).and_then(|entry| entry.sequence.as_mut()) {
                 sequence.chain_next_tick(tick);
                 continue;
             }
@@ -668,7 +712,7 @@ impl Runtime {
     }
 
     pub fn blast_target_valid(&self, task: PlayerTask, player: LivePlayer) -> bool {
-        active_combat_phase(self.controller.phase()) && self.combat_task(player) == Some(task) && LivePlayer::resolve(player.slot) == Some(player)
+        active_combat_phase(self.controller.phase()) && self.owned_live_task_player(task) == Some(player)
     }
 
     pub(super) fn suicide_hurt(&mut self, event: usize, victim: i32, attacker: i32) {
@@ -696,11 +740,7 @@ impl Runtime {
     pub(super) fn self_destruct_action_current(&self, action: &crate::suicide::Action) -> bool {
         match action {
             crate::suicide::Action::Purchase { start, .. } => {
-                self.c4_purchase_enabled(*start)
-                    && self
-                        .players
-                        .validates(action.task(), self.controller.generation(), action.player().pawn_handle as u32)
-                    && LivePlayer::resolve(action.player().slot) == Some(action.player())
+                self.c4_purchase_enabled(*start) && self.owned_live_task_player(action.task()) == Some(action.player())
             }
             crate::suicide::Action::Finish {
                 after_round_end: true,
@@ -713,15 +753,9 @@ impl Runtime {
                 *task,
                 *player,
                 self.players.identity(player.slot),
-                LivePlayer::resolve(player.slot),
+                self.owned_live_player(task.player),
             ),
-            _ => {
-                self.suicide_enabled()
-                    && self
-                        .players
-                        .validates(action.task(), self.controller.generation(), action.player().pawn_handle as u32)
-                    && LivePlayer::resolve(action.player().slot) == Some(action.player())
-            }
+            _ => self.suicide_enabled() && self.owned_live_task_player(action.task()) == Some(action.player()),
         }
     }
 }
@@ -793,16 +827,9 @@ impl Runtime {
                         .effects
                         .get(&player.slot)
                         .is_some_and(|effect| effect.identity == task.player && effect.round == task.round && effect.has_pending_loadout())
-                    && self.players.validates(*task, self.controller.generation(), player.pawn_handle as u32)
-                    && LivePlayer::resolve(player.slot) == Some(*player)
-                    && self.controllers.get(&player.slot) == Some(&player.controller_handle)
+                    && self.owned_live_task_player(*task) == Some(*player)
             }
-            Action::RemoveC4(task, player, _) => {
-                self.classic_round()
-                    && self.players.validates(*task, self.controller.generation(), player.pawn_handle as u32)
-                    && LivePlayer::resolve(player.slot) == Some(*player)
-                    && self.controllers.get(&player.slot) == Some(&player.controller_handle)
-            }
+            Action::RemoveC4(task, player, _) => self.classic_round() && self.owned_live_task_player(*task) == Some(*player),
             Action::SelfDestruct(action) => self.self_destruct_action_current(action),
             Action::DeathBlast(blast) => self.death_blast_current(*blast),
             Action::RemoveFeedback(_) => true,
@@ -842,6 +869,7 @@ pub(crate) fn execute(action: Action) -> Result<(), Box<dyn std::error::Error>> 
             blast.origin,
             EngineAction::Suicide(Action::DeathBlast(blast)),
             Mechanism::DeathExplosion,
+            Some((blast.blast, true)),
         ),
         Action::RemoveFeedback(handle) => crate::remove_tracked_feedback(handle),
     }
@@ -850,9 +878,11 @@ pub(crate) fn execute(action: Action) -> Result<(), Box<dyn std::error::Error>> 
 
 #[cfg(test)]
 mod tests {
+    use crate::{fault::Mechanism, game::LivePlayer};
     #[test]
     fn round_end_finish_runs_one_tick_later_only_for_the_same_enabled_life() {
-        use funrounds_core::{Capabilities, Phase, PlayerTask, PlayerTracker, RoundController};
+        use funrounds_core::v2::RoundController;
+        use funrounds_core::{Capabilities, Phase, PlayerTask, PlayerTracker};
 
         let round = RoundController::new(None, Capabilities::default()).unwrap().generation();
         let mut players = PlayerTracker::default();
@@ -912,50 +942,51 @@ mod tests {
             Some(crate::game::LivePlayer { pawn_handle: 201, ..player }),
         ));
     }
-}
-#[test]
-fn c4_without_kills_has_its_own_chat_line() {
-    crate::runtime::tests::with_feedback_scene(|runtime, take_chat| {
-        runtime.texts = funrounds_core::TextBundle::load("zh-CN", []).unwrap();
-        runtime.announce_player_blast_result(Mechanism::Suicide, "Mai", 0);
-        assert_eq!(take_chat(), ["Mai 引爆了 C4，却没拉到一个垫背的。"]);
 
-        runtime.announce_player_blast_result(Mechanism::Suicide, "Mai", 2);
-        assert_eq!(take_chat(), ["Mai 自爆，炸倒 2 人。"]);
+    #[test]
+    fn c4_without_kills_has_its_own_chat_line() {
+        crate::runtime::tests::with_feedback_scene(|runtime, take_chat| {
+            runtime.texts = funrounds_core::TextBundle::load("zh-CN", []).unwrap();
+            runtime.announce_player_blast_result(Mechanism::Suicide, "Mai", 0);
+            assert_eq!(take_chat(), ["Mai 引爆了 C4，却没拉到一个垫背的。"]);
 
-        runtime.announce_player_blast_result(Mechanism::DeathExplosion, "Mai", 0);
-        assert_eq!(take_chat(), ["Mai 阵亡时引爆，炸倒 0 人。"]);
+            runtime.announce_player_blast_result(Mechanism::Suicide, "Mai", 2);
+            assert_eq!(take_chat(), ["Mai 自爆，炸倒 2 人。"]);
 
-        runtime.texts = funrounds_core::TextBundle::load("en", []).unwrap();
-        runtime.announce_player_blast_result(Mechanism::Suicide, "Mai", 0);
-        assert_eq!(take_chat(), ["Mai detonated their C4 but took no one down with them."]);
-    });
-}
+            runtime.announce_player_blast_result(Mechanism::DeathExplosion, "Mai", 0);
+            assert_eq!(take_chat(), ["Mai 阵亡时引爆，炸倒 0 人。"]);
 
-#[test]
-fn only_an_armed_countdown_announces_death_as_an_interruption() {
-    crate::runtime::tests::with_feedback_scene(|runtime, take_chat| {
-        let player = LivePlayer::resolve(2).unwrap();
-        let task = runtime.combat_task(player).unwrap();
-        runtime.announce_suicide_interruption(2);
-        assert!(take_chat().is_empty());
-        let mut sequence = funrounds_core::SuicideSequence::begin(task, 5.0, 1).unwrap();
-        runtime.suicides.entries.insert(
-            2,
-            crate::suicide::Entry {
-                task,
-                player,
-                c4: -1,
-                look_down: false,
-                sequence: Some(sequence),
-                owned: None,
-            },
-        );
-        runtime.announce_suicide_interruption(2);
-        assert_eq!(take_chat(), ["#2 在倒计时内阵亡，自爆中断。"]);
-        assert!(sequence.take_due(1, 5.0));
-        runtime.suicides.entries.get_mut(&2).unwrap().sequence = Some(sequence);
-        runtime.announce_suicide_interruption(2);
-        assert!(take_chat().is_empty());
-    });
+            runtime.texts = funrounds_core::TextBundle::load("en", []).unwrap();
+            runtime.announce_player_blast_result(Mechanism::Suicide, "Mai", 0);
+            assert_eq!(take_chat(), ["Mai detonated their C4 but took no one down with them."]);
+        });
+    }
+
+    #[test]
+    fn only_an_armed_countdown_announces_death_as_an_interruption() {
+        crate::runtime::tests::with_feedback_scene(|runtime, take_chat| {
+            let player = LivePlayer::resolve(2).unwrap();
+            let task = runtime.combat_task(player).unwrap();
+            runtime.announce_suicide_interruption(2);
+            assert!(take_chat().is_empty());
+            let mut sequence = funrounds_core::SuicideSequence::begin(task, 5.0, 1).unwrap();
+            runtime.suicides.entries.insert(
+                2,
+                crate::suicide::Entry {
+                    task,
+                    player,
+                    c4: -1,
+                    look_down: false,
+                    sequence: Some(sequence),
+                    owned: None,
+                },
+            );
+            runtime.announce_suicide_interruption(2);
+            assert_eq!(take_chat(), ["#2 在倒计时内阵亡，自爆中断。"]);
+            assert!(sequence.take_due(1, 5.0));
+            runtime.suicides.entries.get_mut(&2).unwrap().sequence = Some(sequence);
+            runtime.announce_suicide_interruption(2);
+            assert!(take_chat().is_empty());
+        });
+    }
 }

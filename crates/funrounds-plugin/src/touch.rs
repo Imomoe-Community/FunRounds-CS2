@@ -48,15 +48,6 @@ pub fn clear() {
     }
 }
 
-#[cfg(test)]
-pub fn owns(handle: i32) -> bool {
-    OWNERS
-        .lock()
-        .expect("FunRounds touch registry poisoned")
-        .as_ref()
-        .is_some_and(|owners| owners.projectiles.contains(&handle))
-}
-
 pub fn track_rescue_zone(handle: i32) {
     OWNERS
         .lock()

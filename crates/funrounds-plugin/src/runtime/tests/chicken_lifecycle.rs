@@ -46,6 +46,7 @@ fn player_attributed_chicken_blast_uses_the_real_damage_decision_before_self_and
 }"#,
         "blast",
     );
+    capture_test_life(&mut runtime, 2);
     let round = runtime.controller.generation();
     let actor = runtime.combat_task(crate::game::LivePlayer::resolve(2).unwrap()).unwrap();
     for _ in 0..2 {
@@ -396,7 +397,7 @@ fn on_event_prestart_then_round_start_submits_cleanup_after_reload_removes_globa
 
     let mut runtime = running_chicken_runtime(WITH_CHICKEN, "chicken-on");
     assert!(runtime.ordinary_chickens.entities.track(500, runtime.controller.generation()));
-    runtime.controller.queue_reload(WITHOUT_CHICKEN).unwrap();
+    runtime.controller.queue_config(super::parse_test_config(WITHOUT_CHICKEN).unwrap());
     runtime.pending_texts = Some(funrounds_core::TextBundle::embedded("zh-CN").unwrap());
     runtime.controller.force_next(NextMode::Id("chicken-on".into())).unwrap();
 
@@ -427,7 +428,7 @@ fn on_event_prestart_then_round_start_submits_cleanup_after_reload_removes_globa
 #[test]
 fn ordinary_chicken_exit_restores_its_scale_without_retaking_external_ownership() {
     use crate::s2sdk;
-    use funrounds_core::{NextMode, Phase, WorldScalePolicy};
+    use funrounds_core::{NextMode, Phase};
     use std::sync::atomic::Ordering;
     let _imports = crate::NATIVE_IMPORT_TEST.lock().unwrap();
     crate::test_support::init_plugify_strings();
@@ -471,7 +472,7 @@ fn ordinary_chicken_exit_restores_its_scale_without_retaking_external_ownership(
         runtime.public_properties.scale_model(
             500,
             public_properties::ScaleKind::OrdinaryChicken,
-            WorldScalePolicy::Range { min: 0.75, max: 0.75 },
+            Some(&funrounds_core::v2::DrawValue::Fixed(0.75)),
             &mut runtime.rng,
         );
         assert_eq!(runtime.public_properties.model_scale_snapshot(500), Some((1.4, 0.75)));
@@ -480,7 +481,9 @@ fn ordinary_chicken_exit_restores_its_scale_without_retaking_external_ownership(
             DROP_SCALE.store(scale.to_bits(), Ordering::Relaxed);
         }
         if remove_config {
-            runtime.controller.queue_reload(CONFIG.replace(r#""chicken": {},"#, "").as_str()).unwrap();
+            runtime
+                .controller
+                .queue_config(super::parse_test_config(CONFIG.replace(r#""chicken": {},"#, "").as_str()).unwrap());
             runtime.pending_texts = Some(funrounds_core::TextBundle::embedded("zh-CN").unwrap());
         }
         runtime
@@ -535,7 +538,7 @@ fn chicken_follow_blocking_remains_enabled_when_eating_is_disabled() {
     ]
 }"#;
     let mut runtime = running_chicken_runtime(source, "no-eating");
-    assert!(!runtime.controller.current_mode().unwrap().chicken_eating.unwrap_or(false));
+    assert!(!runtime.controller.current_mode().unwrap().world.chicken_eating.unwrap_or(false));
     assert!(runtime.chicken_follow_block_supported());
     assert!(runtime.chicken_follow_block_desired());
 
@@ -898,12 +901,13 @@ fn ordinary_chicken_policy_gates_population_purchase_and_eating_and_cleans_owned
     ]
 }"#;
     const NO_GLOBAL_CHICKEN: &str = r#"{
+    "schema_version": 2,
     "modes": [
         {
             "id": "chicken-on",
             "enabled": true,
             "name": "Chicken on",
-            "description": "The per-mode default does not enable the global feature"
+            "description": "Without top-level chicken settings the mode cannot opt in"
         }
     ]
 }"#;
@@ -925,7 +929,7 @@ fn ordinary_chicken_policy_gates_population_purchase_and_eating_and_cleans_owned
     let _ground = crate::runtime::chickens::placement::mock_ground_traces();
     let mut runtime = running_chicken_runtime(CONFIG, "chicken-on");
     let first_round = runtime.controller.generation();
-    assert!(runtime.controller.current_mode().unwrap().ordinary_chickens);
+    assert!(runtime.controller.current_mode().unwrap().world.ordinary_chickens);
     assert!(runtime.ordinary_chickens_enabled());
 
     // Exercise the real population and purchase request paths using a single live T slot.
@@ -956,6 +960,7 @@ fn ordinary_chicken_policy_gates_population_purchase_and_eating_and_cleans_owned
         .iter()
         .find_map(|action| match action {
             crate::runtime::EngineAction::Chicken(crate::runtime::chickens::Action::Purchase { task, player, price, origin }) => {
+                assert_eq!(*origin, plugify::Vec3 { x: 10.0, y: 20.0, z: 30.0 });
                 Some(crate::runtime::EngineAction::Chicken(crate::runtime::chickens::Action::Purchase {
                     task: *task,
                     player: *player,
@@ -1126,9 +1131,9 @@ fn ordinary_chicken_policy_gates_population_purchase_and_eating_and_cleans_owned
     assert!(crowded.take_chicken_cleanup().is_empty());
     assert!(crowded.engine_actions.is_empty(), "remaining external excess neither deletes nor refills");
 
-    // The per-mode default remains true, but no global [chicken] means no population/use/purchase.
+    // No top-level chicken settings means no population, use or purchase.
     let mut no_global = running_chicken_runtime(NO_GLOBAL_CHICKEN, "chicken-on");
-    assert!(no_global.controller.current_mode().unwrap().ordinary_chickens);
+    assert!(!no_global.controller.current_mode().unwrap().world.ordinary_chickens);
     assert!(!no_global.ordinary_chickens_enabled());
     let no_global_round = no_global.controller.generation();
     let no_global_identity = no_global.players.identity(2).expect("connected test player");
@@ -1169,7 +1174,7 @@ fn ordinary_chicken_policy_gates_population_purchase_and_eating_and_cleans_owned
     let mut reload_off = running_chicken_runtime(CONFIG, "chicken-on");
     let reload_round = reload_off.controller.generation();
     reload_off.ordinary_chickens.entities.track(903, reload_round);
-    reload_off.controller.queue_reload(NO_GLOBAL_CHICKEN).unwrap();
+    reload_off.controller.queue_config(super::parse_test_config(NO_GLOBAL_CHICKEN).unwrap());
     reload_off.pending_texts = Some(funrounds_core::TextBundle::embedded("zh-CN").unwrap());
     reload_off
         .controller
@@ -1242,6 +1247,7 @@ fn ordinary_chicken_cleanup_paths_preserve_healthshot_base() {
     let mut runtime = running_chicken_runtime(HEALTHSHOT_ONLY, "healthshot-only");
     runtime.healthshot = healthshot::State::active_fixture();
     runtime.spawn(2, 2, false);
+    capture_test_life(&mut runtime, 2);
     let task = PlayerTask {
         round: runtime.controller.generation(),
         player: runtime.players.identity(2).expect("spawn captures the current life"),
@@ -1264,6 +1270,7 @@ fn ordinary_chicken_cleanup_paths_preserve_healthshot_base() {
     let mut ordinary_off = running_chicken_runtime(ORDINARY_CHICKENS_OFF, "chicken-off");
     ordinary_off.healthshot = healthshot::State::active_fixture();
     ordinary_off.spawn(2, 3, false);
+    capture_test_life(&mut ordinary_off, 2);
     let task = PlayerTask {
         round: ordinary_off.controller.generation(),
         player: ordinary_off.players.identity(2).expect("spawn captures the current life"),
@@ -1335,15 +1342,15 @@ fn chicken_purchase_refunds_same_identity_after_ordinary_opt_out_invalidates_del
     let action = crate::runtime::EngineAction::Chicken(crate::runtime::chickens::Action::Purchase {
         task,
         player,
-        price: 100,
+        price: crate::cash::PurchasePrice::cash_only(100),
         origin: plugify::Vec3 { x: 10.0, y: 20.0, z: 30.0 },
     });
     assert!(runtime.action_valid(&action));
     let runtime = RefCell::new(runtime);
 
-    let result: Result<(), crate::cash::PurchaseError> = crate::cash::purchase(
+    let result = crate::cash::purchase(
         player,
-        100,
+        crate::cash::PurchasePrice::cash_only(100),
         crate::cash::PurchaseItem::Chicken,
         || runtime.borrow().chicken_buyer_identity_current(task, player),
         || {
@@ -1353,7 +1360,7 @@ fn chicken_purchase_refunds_same_identity_after_ordinary_opt_out_invalidates_del
             assert!(runtime.select_round(next_round, false, true));
             assert!(!runtime.action_valid(&action));
             assert!(runtime.chicken_buyer_identity_current(task, player));
-            Err("普通鸡在模式切换后不可交付".into())
+            Err::<(), _>("普通鸡在模式切换后不可交付".into())
         },
     );
 
@@ -1361,6 +1368,7 @@ fn chicken_purchase_refunds_same_identity_after_ordinary_opt_out_invalidates_del
         result,
         Err(crate::cash::PurchaseError::Delivery {
             detail: "普通鸡在模式切换后不可交付".into(),
+            currency: crate::cash::Currency::Cash,
             refund: crate::cash::RefundStatus::Refunded
         })
     );

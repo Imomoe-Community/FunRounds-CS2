@@ -15,7 +15,7 @@ use crate::{
     },
     engine_action_current,
     fault::{Fault, Mechanism},
-    game::LivePlayer,
+    game::{LivePlayer, live_entity_pointer},
     imomoe_native_base as native,
     projectiles::forward,
     s2sdk,
@@ -47,6 +47,7 @@ fn payload_key(payload: LauncherPayload) -> &'static str {
 #[derive(Default)]
 pub(crate) struct Input {
     armed: Option<(i32, AttackDeadline)>,
+    arm_generation: u64,
     command_shot: Option<(i32, Shot)>,
     inspect: Option<bool>,
     attack: Option<bool>,
@@ -70,13 +71,18 @@ impl Input {
     pub(crate) fn clear(&mut self) {
         self.command_shot = None;
         if let Some((weapon, mut deadline)) = self.armed.take() {
-            deadline.restore(weapon_ptr(weapon), PRIMARY);
+            deadline.restore(live_entity_pointer(weapon), PRIMARY);
         }
+    }
+
+    fn arm(&mut self, weapon: i32) {
+        self.arm_generation = self.arm_generation.wrapping_add(1);
+        self.armed = Some((weapon, AttackDeadline::default()));
     }
 
     fn hold_weapon_gate(&mut self) -> Option<i32> {
         let (weapon, deadline) = self.armed.as_mut()?;
-        let ptr = weapon_ptr(*weapon)?;
+        let ptr = live_entity_pointer(*weapon)?;
         let current = s2sdk::GetEntSchema2(ptr, &Str::from_str(WEAPON), &Str::from_str(PRIMARY), 0);
         deadline.block(ptr, PRIMARY, current);
         Some(*weapon)
@@ -130,23 +136,16 @@ pub(crate) struct Shot {
     pub(super) task: PlayerTask,
     source: LivePlayer,
     weapon: i32,
+    arm_generation: u64,
     payload: LauncherPayload,
     projectile_speed: f32,
     eye: Vec3,
     aim: Vec3,
 }
 
-fn weapon_ptr(weapon: i32) -> Option<usize> {
-    if !s2sdk::IsValidEntHandle(weapon) {
-        return None;
-    }
-    let ptr = s2sdk::EntHandleToEntPointer(weapon);
-    (ptr != 0 && s2sdk::EntPointerToEntHandle(ptr) == weapon).then_some(ptr)
-}
-
 fn active_weapon(source: LivePlayer) -> Option<i32> {
     let weapon = s2sdk::GetClientActiveWeapon(source.slot);
-    weapon_ptr(weapon)?;
+    live_entity_pointer(weapon)?;
     (s2sdk::GetEntityOwner(weapon) == source.pawn_handle).then_some(weapon)
 }
 
@@ -162,9 +161,6 @@ fn mounted(weapon: i32, settings: &GrenadeLauncher) -> Option<i32> {
 
 impl Runtime {
     pub(super) fn update_launcher(&mut self, now: f32, tick: i32) -> Vec<EngineAction> {
-        let Some(settings) = self.controller.current_mode().and_then(|mode| mode.grenade_launcher.as_ref()) else {
-            return Vec::new();
-        };
         if !super::active_combat_phase(self.controller.phase()) || !self.classic_round() || tick < 0 {
             return Vec::new();
         }
@@ -172,6 +168,12 @@ impl Runtime {
         let mut feedback = Vec::new();
         for effect in self.effects.values_mut() {
             effect.launcher.expire_command_shot(tick);
+            let Some(settings) = effect.state.mechanisms.grenade_launcher.clone() else {
+                if effect.launcher.is_armed() {
+                    effect.disarm_launcher();
+                }
+                continue;
+            };
             let slot = effect.identity.slot;
             if self.players.identity(slot) != Some(effect.identity) || effect.has_pending_loadout() {
                 continue;
@@ -213,15 +215,14 @@ impl Runtime {
             if let Some((armed, _)) = effect.launcher.armed
                 && (!may_use || Some(armed) != weapon || toggle || (effect.launcher.used >= settings.shots_per_life && !attack))
             {
-                effect.launcher.clear();
-                effect.release_recipe_resource(lease);
+                effect.disarm_launcher();
                 feedback.push((slot, "launcher.normal"));
                 continue;
             }
             if toggle
                 && may_use
                 && effect.launcher.used < settings.shots_per_life
-                && let Some(weapon) = weapon.and_then(|weapon| mounted(weapon, settings))
+                && let Some(weapon) = weapon.and_then(|weapon| mounted(weapon, &settings))
             {
                 // Return charge's weapon state before acquiring the launcher gate.
                 if let Err(error) = self.weapon_charge.yield_fire_gate(slot, weapon) {
@@ -230,7 +231,7 @@ impl Runtime {
                 }
                 if effect.claim_recipe_resource(lease) {
                     effect.fire_rate().cancel();
-                    effect.launcher.armed = Some((weapon, AttackDeadline::default()));
+                    effect.launcher.arm(weapon);
                     feedback.push((slot, "launcher.armed"));
                 }
             }
@@ -261,6 +262,7 @@ impl Runtime {
                     task,
                     source,
                     weapon,
+                    arm_generation: effect.launcher.arm_generation,
                     payload,
                     projectile_speed: settings.projectile_speed,
                     eye: s2sdk::GetClientEyePosition(slot),
@@ -285,34 +287,40 @@ impl Runtime {
 
     pub(super) fn launcher_current(&self, shot: Shot) -> bool {
         self.combat_life_current(shot.task, shot.source)
-            && self
-                .effects
-                .get(&shot.source.slot)
-                .is_some_and(|effect| !effect.ice_frozen() && effect.launcher.armed.as_ref().map(|(weapon, _)| *weapon) == Some(shot.weapon))
+            && self.effects.get(&shot.source.slot).is_some_and(|effect| {
+                let launcher = &effect.launcher;
+                effect
+                    .state
+                    .mechanisms
+                    .grenade_launcher
+                    .as_ref()
+                    .is_some_and(|settings| launcher.used < settings.shots_per_life)
+                    && effect.recipe_resource_owner(Resource::FireGate) == Some(Mechanism::GrenadeLauncher)
+                    && launcher.arm_generation == shot.arm_generation
+                    && launcher.armed.as_ref().map(|(weapon, _)| *weapon) == Some(shot.weapon)
+            })
             && active_weapon(shot.source) == Some(shot.weapon)
     }
 
     pub(super) fn take_launcher_command(&mut self, slot: i32, pawn: i32, tick: i32) -> Option<Shot> {
-        let effect = self.effects.get_mut(&slot)?;
-        if effect.ice_frozen() {
-            return None;
-        }
-        effect.launcher.take_command_shot(pawn, tick)
+        let shot = self.effects.get_mut(&slot)?.launcher.take_command_shot(pawn, tick)?;
+        self.launcher_current(shot).then_some(shot)
     }
 
     fn launcher_spend(&mut self, shot: Shot) {
         if !self.launcher_current(shot) {
             return;
         }
-        let settings = self
-            .controller
-            .current_mode()
-            .and_then(|mode| mode.grenade_launcher.as_ref())
-            .expect("current launcher settings");
-        let state = &mut self.effects.get_mut(&shot.source.slot).expect("current launcher effect").launcher;
+        let Some(effect) = self.effects.get_mut(&shot.source.slot) else { return };
+        let Some(settings) = &effect.state.mechanisms.grenade_launcher else {
+            return;
+        };
+        let cooldown = settings.cooldown_seconds;
+        let limit = settings.shots_per_life;
+        let state = &mut effect.launcher;
         state.used += 1;
-        state.ready = s2sdk::GetGameTime() + settings.cooldown_seconds;
-        let remaining = settings.shots_per_life - state.used;
+        state.ready = s2sdk::GetGameTime() + cooldown;
+        let remaining = limit - state.used;
         if self.diagnostics() {
             crate::logging::emit!(
                 Debug,
@@ -354,7 +362,7 @@ fn point(eye: Vec3, aim: Vec3, range: f32) -> Vec3 {
 
 pub(crate) fn execute(shot: Shot) {
     let action = EngineAction::GrenadeLauncher(shot);
-    if !engine_action_current(&action) || trace(shot.source, shot.eye, point(shot.eye, shot.aim, 1.0)).is_none() {
+    if !engine_action_current(&action) {
         return;
     }
     match shot.payload {
@@ -365,6 +373,9 @@ pub(crate) fn execute(shot: Shot) {
             }
         }
         LauncherPayload::NativeShot { weapon, .. } => {
+            if trace(shot.source, shot.eye, point(shot.eye, shot.aim, 1.0)).is_none() {
+                return;
+            }
             if !native_weapon_shot::fire(shot.task, shot.source, weapon) {
                 crate::logging::emit!(
                     Warn,
@@ -391,9 +402,17 @@ pub(crate) fn execute(shot: Shot) {
     }
 }
 
+fn native_muzzle(source: LivePlayer, eye: Vec3, aim: Vec3) -> Option<Vec3> {
+    let muzzle = point(eye, aim, PROJECTILE_MUZZLE_OFFSET);
+    let (blocked, _) = trace(source, eye, muzzle)?;
+    Some(if blocked { eye } else { muzzle })
+}
+
 fn launch_native(shot: Shot, kind: GrenadeKind, action: &EngineAction) -> bool {
-    let origin = point(shot.eye, shot.aim, PROJECTILE_MUZZLE_OFFSET);
-    if !matches!(trace(shot.source, shot.eye, origin), Some((false, _))) || !engine_action_current(action) {
+    let Some(origin) = native_muzzle(shot.source, shot.eye, shot.aim) else {
+        return false;
+    };
+    if !engine_action_current(action) {
         return false;
     }
     let forward = forward(shot.aim);
@@ -467,7 +486,7 @@ impl Runtime {
         }) else {
             return Ok(false);
         };
-        let no_scope = self.controller.current_mode().is_some_and(|mode| mode.no_scope);
+        let no_scope = effect.state.mechanisms.no_scope.is_some();
         self.target_attack_callback_attempted = true;
         if !set_target_attack_callback(true) {
             return Err(Fault::operation_for_slot(
@@ -485,7 +504,8 @@ impl Runtime {
 #[cfg(test)]
 mod tests {
     use super::{Input, LauncherPayload, LivePlayer, PlayerTask, Shot};
-    use funrounds_core::{PlayerTracker, RoundController, StockFirearm};
+    use funrounds_core::v2::RoundController;
+    use funrounds_core::{PlayerTracker, StockFirearm};
     use serde::{
         Deserialize,
         de::value::{Error, StrDeserializer},
@@ -500,6 +520,60 @@ mod tests {
         assert_eq!(input.input_edges(true, false), (false, false));
         assert_eq!(input.input_edges(true, true), (false, true));
         assert_eq!(input.input_edges(true, true), (false, false));
+    }
+
+    #[test]
+    fn stock_grenade_muzzle_stays_in_front_of_a_close_enemy() {
+        use super::{SHOT_MASK, Vec3, native_muzzle, s2sdk};
+        use std::sync::atomic::{AtomicI32, Ordering::Relaxed};
+        static MASK: AtomicI32 = AtomicI32::new(0);
+        static TRACE: AtomicI32 = AtomicI32::new(0);
+        unsafe extern "C" fn trace(
+            _: &Vec3,
+            end: &Vec3,
+            mask: i32,
+            _: i32,
+            at: &mut Vec3,
+            fraction: &mut f64,
+            hit: &mut bool,
+            entity: &mut i32,
+            solid: &mut bool,
+        ) -> bool {
+            let scenario = TRACE.load(Relaxed);
+            MASK.store(mask, Relaxed);
+            *hit = scenario == 1 && mask == SHOT_MASK;
+            *solid = scenario == 2;
+            *entity = if *hit { 99 } else { -1 };
+            *fraction = match scenario {
+                1 => 0.5,
+                2 => 0.0,
+                3 => f64::NAN,
+                _ => 1.0,
+            };
+            *at = *end;
+            *hit
+        }
+        let _imports = crate::NATIVE_IMPORT_TEST.lock().unwrap();
+        let previous = unsafe {
+            let previous = s2sdk::__s2sdk_TraceLine;
+            s2sdk::__s2sdk_TraceLine = Some(trace);
+            previous
+        };
+        let source = LivePlayer {
+            slot: 2,
+            controller_handle: 102,
+            pawn_handle: 200,
+        };
+        let eye = Vec3::from([0.0, 0.0, 64.0]);
+        let results = [0, 1, 2, 3].map(|scenario| {
+            TRACE.store(scenario, Relaxed);
+            native_muzzle(source, eye, Vec3::default())
+        });
+        unsafe {
+            s2sdk::__s2sdk_TraceLine = previous;
+        }
+        assert_eq!(MASK.load(Relaxed), SHOT_MASK);
+        assert_eq!(results, [Some([24.0, 0.0, 64.0].into()), Some(eye), None, None]);
     }
 
     #[test]
@@ -518,6 +592,7 @@ mod tests {
             },
             source,
             weapon: 222,
+            arm_generation: 1,
             payload: LauncherPayload::NativeShot {
                 weight: 1,
                 weapon: StockFirearm::deserialize(StrDeserializer::<Error>::new("nova")).unwrap(),

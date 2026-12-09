@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::{commands::Command, fault::Fault, logging};
-use funrounds_core::{Capabilities, Config, LogLevel, LoggingConfig, Phase};
+use funrounds_core::{Capabilities, LogLevel, LoggingConfig, Phase};
 use std::sync::{Mutex, atomic::Ordering::Relaxed};
 
 static LOG: Mutex<Vec<String>> = Mutex::new(Vec::new());
@@ -104,7 +104,7 @@ fn mode_is_logged_once_at_actual_start_and_player_repeats_are_summarized_at_roun
 
     runtime.event("round_end", 0);
     runtime.command(Command::Enable(true), -1).unwrap();
-    let unavailable = Config::parse(
+    let unavailable = super::parse_test_config(
         r#"{"modes":[{"id":"site-a","enabled":true,"name":"Football","description":"A site required","abilities":{"football":{"auto":"a"}}}]}"#,
     )
     .unwrap();
@@ -124,8 +124,8 @@ fn mode_is_logged_once_at_actual_start_and_player_repeats_are_summarized_at_roun
     runtime.controller.set_football_sites([true, false, false]);
     let config = runtime.controller.config().unwrap();
     assert!(matches!(
-        runtime.controller.mode_eligibility(&config.modes[0], false),
-        funrounds_core::ModeEligibility::Eligible
+        runtime.controller.mode_eligibility(&config.modes[0], config),
+        funrounds_core::v2::ModeEligibility::Eligible
     ));
     DEFERRED_TEST_TICK.store(131, Relaxed);
     runtime.event("round_start", 0);

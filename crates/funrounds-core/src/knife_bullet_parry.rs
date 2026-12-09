@@ -127,7 +127,7 @@ impl KnifeBulletParry {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "legacy-v1-migrate"))]
 mod tests {
     use super::*;
     use crate::Config;
@@ -168,8 +168,6 @@ mod tests {
         let parry = config.modes[0].knife_bullet_parry.unwrap();
         assert_eq!(parry.deflect.unwrap().precision_seconds, parry.window_seconds);
         assert_eq!(parry.fumble, Some(ParryFumble::Disarm { chance_percent: 1 }));
-        let missing = crate::Capabilities::default().missing_for(&config.modes[0]);
-        assert!(missing.contains(&"knife_bullet_parry.deflect") && missing.contains(&"knife_bullet_parry.fumble.disarm"));
         let replaced = Config::parse(&setting(&on, override_path, recipe.clone())).unwrap();
         let parry = replaced.modes[0].knife_bullet_parry.unwrap();
         assert_eq!((parry.deflect, parry.fumble), (None, None));
@@ -223,9 +221,7 @@ mod tests {
         let mut recovery = full;
         recovery["deflect"] = json!(false);
         recovery["fumble"] = json!({"kind":"empty_swing_recovery","recovery_seconds":0.50});
-        let recovery = Config::parse(&setting(modes, path, recovery)).unwrap();
-        let missing = crate::Capabilities::default().missing_for(&recovery.modes[0]);
-        assert!(!missing.contains(&"knife_bullet_parry.deflect") && !missing.contains(&"knife_bullet_parry.fumble.disarm"));
+        assert!(Config::parse(&setting(modes, path, recovery)).is_ok());
         let warmup = Config::parse(&setting(modes, "/warmup/abilities/knife_bullet_parry", recipe))
             .unwrap()
             .warmup

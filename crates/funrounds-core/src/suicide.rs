@@ -5,7 +5,6 @@ use crate::PlayerTask;
 use serde::Deserialize;
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(default, deny_unknown_fields)]
 pub struct DeathExplosion {
     pub t: u8,
@@ -16,20 +15,6 @@ impl DeathExplosion {
     pub fn enabled(self) -> bool {
         self.t != 0 || self.ct != 0
     }
-}
-
-const FULL_DAMAGE_RADIUS: f32 = 400.0;
-const FALLOFF_BASE: f32 = 1000.0;
-const PI: f32 = std::f32::consts::PI;
-
-pub fn suicide_blast_damage(victim_health: i32, distance: f32) -> f32 {
-    if !distance.is_finite() || distance < 0.0 || victim_health <= 0 {
-        return 0.0;
-    }
-    if distance <= FULL_DAMAGE_RADIUS {
-        return victim_health as f32 * 10.0;
-    }
-    (FALLOFF_BASE - (distance - FULL_DAMAGE_RADIUS) * PI).max(0.0)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -97,7 +82,7 @@ impl SuicideSequence {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Capabilities, PlayerTracker, RoundController};
+    use crate::{Capabilities, PlayerTracker, v2::RoundController};
 
     fn task() -> PlayerTask {
         let round = RoundController::new(None, Capabilities::default()).unwrap().generation();
@@ -107,16 +92,6 @@ mod tests {
             player: players.spawn(0, 1, 0x4001).unwrap(),
             round,
         }
-    }
-
-    #[test]
-    fn blast_damage_matches_the_full_radius_and_pi_falloff_boundaries() {
-        assert_eq!(suicide_blast_damage(100, 400.0), 1000.0);
-        assert!((suicide_blast_damage(100, 400.001) - (1000.0 - 0.001 * PI)).abs() < 0.001);
-        assert_eq!(suicide_blast_damage(100, 400.0 + 1000.0 / PI), 0.0);
-        assert!(suicide_blast_damage(100, 400.0 + 999.0 / PI) > 0.0);
-        assert_eq!(suicide_blast_damage(0, 0.0), 0.0);
-        assert_eq!(suicide_blast_damage(100, f32::NAN), 0.0);
     }
 
     #[test]

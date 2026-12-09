@@ -4,15 +4,13 @@
 use super::input::*;
 
 #[derive(Clone, Debug, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(untagged)]
 pub(super) enum WeaponPool {
     List(Vec<String>),
-    Group(#[cfg_attr(feature = "schema", schemars(regex(pattern = "^@.+$")))] String),
+    Group(String),
 }
 
 #[derive(Clone, Debug, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(untagged)]
 pub(super) enum WeaponLoadoutInput {
     Shorthand(WeaponPool),
@@ -20,7 +18,6 @@ pub(super) enum WeaponLoadoutInput {
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(default, deny_unknown_fields)]
 pub(super) struct WeaponLoadoutFields {
     /// Exact canonical equipment IDs granted together.
@@ -32,26 +29,22 @@ pub(super) struct WeaponLoadoutFields {
 }
 
 #[derive(Clone, Debug, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub(super) struct WeaponPickInput {
     from: WeaponPool,
     #[serde(default)]
     per_slot: bool,
     #[serde(default, deserialize_with = "crate::config::present")]
-    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null, range(min = 1, max = 16)))]
     count: Option<usize>,
     #[serde(default)]
     distinct_slots: bool,
 }
 
 #[derive(Clone, Debug, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub(super) struct KillLoadoutInput {
     /// Dedicated upgrade pool; omit to use the spawn loadout candidates.
     #[serde(default, deserialize_with = "crate::config::present")]
-    #[cfg_attr(feature = "schema", schemars(transform = crate::config::non_null))]
     weapons: Option<WeaponPool>,
 }
 
@@ -152,7 +145,6 @@ impl KillLoadoutInput {
 }
 
 #[derive(Debug, Default, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(default, deny_unknown_fields)]
 pub(super) struct LoadoutInput {
     /// Per-slot shorthand or explicit equipment plan; replaces the whole inherited plan.

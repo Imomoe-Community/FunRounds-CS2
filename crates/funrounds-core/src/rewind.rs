@@ -6,11 +6,9 @@ use serde::Deserialize;
 use std::collections::VecDeque;
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct TemporalRewind {
     /// How far back to look within the player's current life.
-    #[cfg_attr(feature = "schema", schemars(range(max = 10.0), transform = crate::config::positive))]
     pub seconds_ago: f64,
     /// Leave a world chicken at the starting point after a successful move.
     #[serde(default)]
@@ -132,7 +130,7 @@ impl TemporalHistory {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{PlayerTracker, RoundController};
+    use crate::{PlayerTracker, v2::RoundController};
 
     fn player() -> (PlayerTracker, PlayerTask) {
         let round = RoundController::new(None, Default::default()).unwrap().generation();

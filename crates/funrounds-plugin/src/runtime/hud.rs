@@ -42,6 +42,7 @@ enum Item {
     Charge(f64),
     BossHealth(i32),
     Bosses(usize),
+    DevourHolding(usize, f32),
     Flag(&'static str),
 }
 
@@ -64,6 +65,10 @@ impl HudSnapshot {
         self.items.push(Item::Bosses(count));
     }
 
+    pub(super) fn devour_holding(&mut self, count: usize, remaining: f32) {
+        self.items.push(Item::DevourHolding(count, remaining));
+    }
+
     fn render(self, text: impl Fn(&'static str, &[(&str, &str)]) -> String) -> String {
         self.items
             .into_iter()
@@ -76,6 +81,10 @@ impl HudSnapshot {
                     Item::Charge(_) => text("hud.charge.ready", &[]),
                     Item::BossHealth(hp) => text("hud.boss.health", &[("hp", &hp.to_string())]),
                     Item::Bosses(count) => text("hud.boss.enemies", &[("count", &count.to_string())]),
+                    Item::DevourHolding(count, remaining) => text(
+                        "hud.devour.holding",
+                        &[("count", &count.to_string()), ("seconds", &format!("{:.0}", remaining.ceil()))],
+                    ),
                     Item::Flag(key) => text(key, &[]),
                 })
             })
@@ -94,7 +103,6 @@ impl Runtime {
         if let Some(charge) = self.hud_charge(player, actor.task, now) {
             hud.items.push(Item::Charge(charge));
         }
-        self.hud_recipes(actor, now, &mut hud);
         if let Some(effect) = self
             .effects
             .get(&player.slot)
@@ -105,6 +113,7 @@ impl Runtime {
             }
         }
         self.chrono.hud(actor.task, now, &mut hud);
+        self.devour.hud(actor.task, now, &mut hud);
         self.public_properties.hud_body(actor.task, now, &mut hud);
         hud
     }
@@ -148,10 +157,7 @@ impl Runtime {
     }
 
     pub(super) fn hud_running(&self) -> bool {
-        self.effects_ready
-            && self.controller.phase() == Phase::Running
-            && self.classic_enabled()
-            && self.controller.current_mode().is_some_and(|mode| !mode.hide_all_hud)
+        self.effects_ready && self.controller.phase() == Phase::Running && self.classic_enabled() && self.controller.current_mode().is_some()
     }
 }
 

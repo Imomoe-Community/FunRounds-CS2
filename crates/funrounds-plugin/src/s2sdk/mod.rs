@@ -16,6 +16,7 @@ pub mod filesystem;
 pub mod gameconfig;
 pub mod gamerules;
 pub mod listeners;
+pub mod menus;
 pub mod models;
 pub mod protobuf;
 pub mod schema;
@@ -52,6 +53,8 @@ pub use gameconfig::*;
 pub use gamerules::*;
 #[allow(unused_imports)]
 pub use listeners::*;
+#[allow(unused_imports)]
+pub use menus::*;
 #[allow(unused_imports)]
 pub use models::*;
 #[allow(unused_imports)]

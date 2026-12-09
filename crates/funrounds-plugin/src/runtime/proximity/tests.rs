@@ -342,30 +342,34 @@ fn guidance_fuse_restore_resumes_remaining_time_and_yields_to_native_deadlines()
     let source = test_source(test_round(), 1, 100, 10);
     let mut fuse_pause = guidance_fuse_pause(12.0, 10.0, 4.0).unwrap();
     fuse_pause.confirmed = true;
-    let action = GuidanceFuseRestoreAction {
+    let mut action = GuidanceFuseRestoreAction {
         source,
         handle: -800,
         fuse_pause,
         restore_deadline: None,
     };
     GUIDANCE_GAME_TIME.store(12.0f32.to_bits(), Ordering::Relaxed);
+    *GUIDANCE_FUSE_DEADLINE.lock().unwrap() = f64::NAN;
+    let error = execute_guidance_fuse_restore(&mut action, |_| true).unwrap_err();
+    assert_eq!(error.scope, crate::fault::Scope::Operation("grenade_guidance.restore"));
+    GUIDANCE_GAME_TIME.store(12.5f32.to_bits(), Ordering::Relaxed);
     *GUIDANCE_FUSE_DEADLINE.lock().unwrap() = fuse_pause.held_deadline;
-    execute_guidance_fuse_restore(action, || true).unwrap();
+    execute_guidance_fuse_restore(&mut action, |_| true).unwrap();
     assert!(same_fuse_deadline(*GUIDANCE_FUSE_DEADLINE.lock().unwrap(), 14.0));
 
     // A deadline changed by proximity or native fuse logic is not overwritten.
     *GUIDANCE_FUSE_DEADLINE.lock().unwrap() = 12.0;
-    execute_guidance_fuse_restore(action, || true).unwrap();
+    execute_guidance_fuse_restore(&mut action, |_| true).unwrap();
     assert!(same_fuse_deadline(*GUIDANCE_FUSE_DEADLINE.lock().unwrap(), 12.0));
 
     // A randomized fuse restores its current effective deadline (which may
     // be due already), not the captured stock deadline or guidance budget.
-    let randomized = GuidanceFuseRestoreAction {
+    let mut randomized = GuidanceFuseRestoreAction {
         restore_deadline: Some(8.0),
         ..action
     };
     *GUIDANCE_FUSE_DEADLINE.lock().unwrap() = fuse_pause.held_deadline;
-    execute_guidance_fuse_restore(randomized, || true).unwrap();
+    execute_guidance_fuse_restore(&mut randomized, |_| true).unwrap();
     assert!(same_fuse_deadline(*GUIDANCE_FUSE_DEADLINE.lock().unwrap(), 8.0));
 }
 
@@ -853,4 +857,29 @@ fn shockwave_adds_to_current_velocity_each_time_instead_of_replaying_a_snapshot(
     VELOCITY.lock().unwrap().x = f32::NAN;
     assert!(execute_shockwave(action).is_err());
     assert_eq!(WRITES.load(Ordering::Relaxed), 2, "invalid velocity must not be overwritten");
+}
+
+#[test]
+fn unusable_shockwave_velocity_is_local_to_the_victim() {
+    unsafe extern "C" fn velocity(_: i32) -> Vec3 {
+        [f32::NAN, 0.0, 0.0].into()
+    }
+    let _lock = crate::NATIVE_IMPORT_TEST.lock().unwrap();
+    let previous = unsafe {
+        let previous = s2sdk::__s2sdk_GetEntityAbsVelocity;
+        s2sdk::__s2sdk_GetEntityAbsVelocity = Some(velocity);
+        previous
+    };
+    let source = test_source(test_round(), 1, 100, 10);
+    let result = execute_shockwave(ShockwaveAction {
+        task: source.task,
+        player: source.player,
+        delta: [0.0, 0.0, 20.0].into(),
+    });
+    unsafe {
+        s2sdk::__s2sdk_GetEntityAbsVelocity = previous;
+    }
+    let error = result.unwrap_err();
+    assert_eq!(error.scope, crate::fault::Scope::Operation("he_shockwave.velocity"));
+    assert_eq!(error.slot, Some(source.player.slot));
 }

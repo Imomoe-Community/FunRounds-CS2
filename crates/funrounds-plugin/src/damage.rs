@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 use crate::s2sdk;
-use funrounds_core::Headshots;
+use funrounds_core::v2::{HeadshotsMode as Headshots, HeadshotsSettings};
 
 pub type DamagePreCallback = crate::imomoe_native_base::DamagePreCallback;
 pub const DMG_BULLET: u32 = 1 << 1;
@@ -34,7 +34,7 @@ struct InternalDamage {
     suppress_lifesteal: bool,
     random_heal: Option<crate::runtime::RandomHealReceipt>,
     frame_token: Option<u64>,
-    delayed_recipe: Option<(crate::runtime::recipe_hurt::Receipt, i32)>,
+    delayed_recipe: Option<crate::runtime::recipe_hurt::Contact>,
     death_weapon: Option<String>,
 }
 
@@ -192,7 +192,7 @@ pub fn internal_random_heal_hurt(victim: i32, attacker: i32) -> Option<crate::ru
     })
 }
 
-pub(crate) fn take_delayed_recipe_receipt(frame: u64, victim: i32, attacker: i32) -> Option<(crate::runtime::recipe_hurt::Receipt, i32)> {
+pub(crate) fn take_delayed_recipe_receipt(frame: u64, victim: i32, attacker: i32) -> Option<crate::runtime::recipe_hurt::Contact> {
     INTERNAL_DAMAGE.with(|active| {
         let mut active = active.borrow_mut();
         let expected = active.as_mut()?;
@@ -341,15 +341,24 @@ impl Damage {
             && (self.hit_group <= 1 && self.traced_head || self.hit_group == 1 && self.damage_type & DMG_HEADSHOT == 0)
     }
 
-    pub fn headshot_policy(&self, policy: Headshots, player_attributed: bool, classic: bool) -> (i32, f32, bool) {
+    pub fn headshot_policy(&self, policy: impl Into<HeadshotsSettings>, player_attributed: bool, classic: bool) -> (i32, f32, bool) {
         let head = self.is_head_hit(player_attributed);
-        match policy {
+        let policy = policy.into();
+        match policy.mode {
             Headshots::Normal => (0, 1.0, head),
             Headshots::Disabled => (i32::from(head), 1.0, false),
             // Inferno and owned afterburn are blocked even without an attacker.
             Headshots::Only if self.damage_type & DMG_BURN != 0 => (1, 1.0, false),
             Headshots::Only if !player_attributed || (classic && self.damage_type & DMG_FALL != 0) => (0, 1.0, false),
-            Headshots::Only if head => (0, if matches!(self.weapon_kind, 2 | 3) { 1.5 } else { 1.0 }, true),
+            Headshots::Only if head => (
+                0,
+                if matches!(self.weapon_kind, 2 | 3) && self.weapon_class.as_deref() != Some(crate::projectiles::KNIFE_WEAPON_CLASS) {
+                    policy.melee_taser_multiplier
+                } else {
+                    1.0
+                },
+                true,
+            ),
             Headshots::Only => (1, 1.0, false),
         }
     }
@@ -552,6 +561,8 @@ pub struct DelayedDamage {
     pub weapon_class: Option<String>,
     pub amount: f32,
     pub damage_type: u32,
+    pub(crate) weapon_kind: i32,
+    pub(crate) hit_group: i32,
     pub headshot: bool,
     pub random_heal: i32,
     pub(crate) recipe_receipt: Option<crate::runtime::recipe_hurt::Receipt>,
@@ -596,6 +607,8 @@ impl DelayedDamage {
             weapon_class: damage.weapon_class.clone(),
             amount: outcome.amount,
             damage_type: damage.damage_type,
+            weapon_kind: damage.weapon_kind,
+            hit_group: damage.hit_group,
             headshot: outcome.headshot,
             random_heal: 0,
             recipe_receipt: None,
@@ -605,6 +618,10 @@ impl DelayedDamage {
 
     pub fn native_handles(&self, is_valid: impl FnMut(i32) -> bool) -> Option<(i32, i32)> {
         native_handles(self.inflictor, self.source_live.pawn_handle, self.weapon, is_valid)
+    }
+
+    pub fn set_due(&mut self, due: f32) {
+        self.due_at = due;
     }
 
     pub fn is_due(&self, now: f32) -> bool {
@@ -657,9 +674,7 @@ impl DelayedDamage {
             },
             InternalDamageKind::Replay,
         );
-        replay.delayed_recipe = self
-            .recipe_receipt
-            .map(|receipt| (receipt, s2sdk::GetClientHealth(self.target.player.slot)));
+        replay.delayed_recipe = self.recipe_receipt.map(crate::runtime::recipe_hurt::Contact::capture);
         let _guard = InternalDamageGuard::enter(replay);
         let result = {
             apply_native_damage(
@@ -874,7 +889,7 @@ mod tests {
     #[test]
     fn suicide_and_random_heal_events_require_the_exact_native_frame_and_consume_healing_once() {
         let mut players = funrounds_core::PlayerTracker::default();
-        let round = funrounds_core::RoundController::new(None, funrounds_core::Capabilities::default())
+        let round = funrounds_core::v2::RoundController::new(None, funrounds_core::Capabilities::default())
             .unwrap()
             .generation();
         players.connect(0);
@@ -1218,7 +1233,7 @@ mod tests {
     #[test]
     fn delayed_damage_stores_the_final_headshot_decision() {
         let mut players = funrounds_core::PlayerTracker::default();
-        let round = funrounds_core::RoundController::new(None, funrounds_core::Capabilities::default())
+        let round = funrounds_core::v2::RoundController::new(None, funrounds_core::Capabilities::default())
             .unwrap()
             .generation();
         players.connect(0);
@@ -1332,7 +1347,7 @@ mod tests {
             RESULT.load(Ordering::Relaxed)
         }
         let mut players = funrounds_core::PlayerTracker::default();
-        let round = funrounds_core::RoundController::new(None, funrounds_core::Capabilities::default())
+        let round = funrounds_core::v2::RoundController::new(None, funrounds_core::Capabilities::default())
             .unwrap()
             .generation();
         players.connect(0);
@@ -1467,7 +1482,7 @@ mod tests {
     #[test]
     fn delayed_damage_deadlines_are_independent_game_time_deadlines() {
         let mut players = funrounds_core::PlayerTracker::default();
-        let round = funrounds_core::RoundController::new(None, funrounds_core::Capabilities::default())
+        let round = funrounds_core::v2::RoundController::new(None, funrounds_core::Capabilities::default())
             .unwrap()
             .generation();
         players.connect(0);
@@ -1521,7 +1536,7 @@ mod tests {
     #[test]
     fn delayed_damage_retains_a_dead_source_but_rejects_changed_lives_and_rounds() {
         let mut players = funrounds_core::PlayerTracker::default();
-        let round = funrounds_core::RoundController::new(None, funrounds_core::Capabilities::default())
+        let round = funrounds_core::v2::RoundController::new(None, funrounds_core::Capabilities::default())
             .unwrap()
             .generation();
         players.connect(0);
@@ -1580,7 +1595,7 @@ mod tests {
     #[test]
     fn delayed_damage_cancels_when_target_dies_or_respawns() {
         let mut players = funrounds_core::PlayerTracker::default();
-        let round = funrounds_core::RoundController::new(None, funrounds_core::Capabilities::default())
+        let round = funrounds_core::v2::RoundController::new(None, funrounds_core::Capabilities::default())
             .unwrap()
             .generation();
         players.connect(0);
@@ -1624,7 +1639,7 @@ mod tests {
     #[test]
     fn delayed_damage_cancels_on_round_change() {
         let mut players = funrounds_core::PlayerTracker::default();
-        let mut rounds = funrounds_core::RoundController::new(None, funrounds_core::Capabilities::default()).unwrap();
+        let mut rounds = funrounds_core::v2::RoundController::new(None, funrounds_core::Capabilities::default()).unwrap();
         let round = rounds.generation();
         players.connect(0);
         players.connect(1);
@@ -1901,6 +1916,26 @@ mod tests {
             assert_eq!(hit.headshot_policy(Headshots::Only, true, true), (1, 1.0, false));
             assert_eq!(hit.headshot_policy(Headshots::Disabled, true, true), (0, 1.0, false));
         }
+    }
+
+    #[test]
+    fn throwing_knife_headshots_do_not_stack_melee_taser_multiplier_in_headshots_only() {
+        let hit = Damage {
+            victim: 42,
+            attacker: 43,
+            inflictor: 44,
+            weapon_kind: 2,
+            hit_group: 1,
+            traced_head: true,
+            amount: 250.0,
+            damage_type: DMG_SLASH,
+            weapon: -1,
+            weapon_class: Some(crate::projectiles::KNIFE_WEAPON_CLASS.into()),
+            skip_plugin_rules: false,
+        };
+        assert_eq!(hit.headshot_policy(Headshots::Normal, true, true), (0, 1.0, true));
+        assert_eq!(hit.headshot_policy(Headshots::Only, true, true), (0, 1.0, true));
+        assert_eq!(hit.headshot_policy(Headshots::Disabled, true, true), (1, 1.0, false));
     }
 
     #[test]

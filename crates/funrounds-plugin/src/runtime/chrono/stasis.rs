@@ -9,7 +9,7 @@ use crate::{
     game::{FrozenView, LivePlayer, live_entity_pointer},
     s2sdk,
 };
-use funrounds_core::{PlayerTask, StasisClock, StasisStep, TemporalStasis, WeaponModeSwitch, ZeusMode};
+use funrounds_core::{PlayerTask, StasisClock, StasisStep, WeaponModeSwitch, ZeusMode};
 use plugify::{Str, Vec3};
 use std::{cell::Cell, collections::HashMap};
 
@@ -269,10 +269,6 @@ impl State {
         fault.map_or(Ok(()), Err)
     }
 
-    pub(super) fn owns_fire_gate(&self, task: PlayerTask) -> bool {
-        self.channels.iter().any(|channel| channel.finish.caster.task == task)
-    }
-
     pub(in crate::runtime) fn tints(&self, task: PlayerTask, player: LivePlayer) -> bool {
         self.channels
             .iter()
@@ -316,7 +312,8 @@ impl State {
         self.channels.iter().any(|channel| channel.finish.involves(&[slot])) || settling(slot, actions)
     }
 
-    fn targeted(&self, actor: Actor) -> bool {
+    pub(in crate::runtime) fn targets(&self, task: PlayerTask, player: LivePlayer) -> bool {
+        let actor = Actor { task, player };
         self.channels.iter().any(|channel| channel.finish.target == actor)
     }
 
@@ -416,16 +413,16 @@ impl Runtime {
         equipped_zeus(actor.player)
     }
 
-    fn stasis_config(&self) -> Option<(TemporalStasis, bool)> {
+    fn stasis_config(&self, player: LivePlayer) -> Option<(funrounds_core::v2::ChronoStasisSettings, bool)> {
         if !self.chrono_running() || !self.faults.capabilities().temporal_stasis {
             return None;
         }
-        let mode = self.controller.current_mode()?;
-        Some((mode.temporal_stasis?, mode.weapon_mode_switch))
+        let settings = self.player_state(player)?.mechanisms.chrono?;
+        Some((settings.stasis?, settings.mode_switch))
     }
 
     pub(in crate::runtime) fn stasis_routes_attack(&self, player: LivePlayer) -> bool {
-        let Some((_, switch)) = self.stasis_config() else { return false };
+        let Some((_, switch)) = self.stasis_config(player) else { return false };
         let Some(actor) = Actor::read(self, player) else { return true };
         !switch
             || self
@@ -445,9 +442,9 @@ impl Runtime {
     }
 
     pub(in crate::runtime) fn update_stasis(&mut self, now: f32, actions: &mut Vec<EngineAction>) -> Result<(), Fault> {
-        let Some((settings, switches)) = self.stasis_config() else {
+        if !self.chrono_running() || !self.faults.capabilities().temporal_stasis || !self.demands("temporal_stasis") {
             return self.chrono.stasis.cleanup();
-        };
+        }
         self.chrono
             .stasis
             .corpse_presentation
@@ -456,13 +453,23 @@ impl Runtime {
             .filter_map(LivePlayer::resolve)
             .filter_map(|player| Actor::read(self, player))
             .collect::<Vec<_>>();
-        self.chrono.stasis.inputs.retain(|_, input| actors.contains(&input.actor));
+        let caster_settings = actors
+            .iter()
+            .filter_map(|actor| self.stasis_config(actor.player).map(|settings| (actor.player.slot, settings)))
+            .collect::<HashMap<_, _>>();
+        self.chrono
+            .stasis
+            .inputs
+            .retain(|slot, input| actors.contains(&input.actor) && caster_settings.contains_key(slot));
         let mut attack_locks = Vec::new();
         for actor in actors.iter().copied() {
             let player = actor.player;
+            let Some(&(_, switches)) = caster_settings.get(&player.slot) else {
+                continue;
+            };
             let zeus = self.stasis_zeus(actor);
             let attack = attack_down(actor);
-            let targeted = self.chrono.stasis.targeted(actor);
+            let targeted = self.chrono.stasis.targets(actor.task, actor.player);
             let input = self.chrono.stasis.inputs.entry(player.slot).or_insert_with(|| Input {
                 actor,
                 switch: WeaponModeSwitch::default(),
@@ -509,10 +516,12 @@ impl Runtime {
         let mut fault = None;
         for mut channel in std::mem::take(&mut self.chrono.stasis.channels) {
             let finish = channel.finish;
-            let valid = finish.caster.current(self)
+            let rules = caster_settings.get(&finish.caster.player.slot);
+            let valid = rules.is_some()
+                && finish.caster.current(self)
                 && finish.target.current(self)
                 && self.stasis_zeus(finish.caster) == Some(finish.weapon)
-                && self.chrono.stasis.mode(finish.caster, switches) == ZeusMode::Stasis;
+                && rules.is_some_and(|(_, switches)| self.chrono.stasis.mode(finish.caster, *switches) == ZeusMode::Stasis);
             let maintained = valid
                 && matches!(channel.clock, StasisClock::Channeling { .. })
                 && !channel.hurt
@@ -523,9 +532,17 @@ impl Runtime {
                     .is_some_and(|speed| speed.current(finish.caster.player.pawn_handle, now))
                 && s2sdk::GetEntityMoveType(finish.target.player.pawn_handle) == s2sdk::MoveType::None
                 && channel.view_still_frozen()
-                && spatial_transfer::aimed_player(finish.caster.player, settings.max_distance) == Some(finish.target.player.pawn_handle);
+                && rules.is_some_and(|(settings, _)| {
+                    spatial_transfer::aimed_player(finish.caster.player, settings.max_distance) == Some(finish.target.player.pawn_handle)
+                });
             let was_channeling = matches!(channel.clock, StasisClock::Channeling { .. });
-            let step = channel.clock.advance(now, valid, maintained);
+            let step = if let Some((settings, _)) = rules {
+                channel
+                    .clock
+                    .advance_with_interrupt(now, valid, maintained, settings.interrupt_freeze_seconds)
+            } else {
+                channel.clock.advance(now, false, maintained)
+            };
             if was_channeling && matches!(step, StasisStep::Interrupted | StasisStep::Release) && finish.caster.current(self) {
                 self.say(finish.caster.player.slot, "chrono.stasis_interrupted", &[]);
             }
@@ -568,18 +585,10 @@ impl Runtime {
             return Err(fault);
         }
 
-        // Leave the pawn to its existing render owner, including a Ghost skill
-        // that Boss may grant while a channel is already active.
-        let tint_target = self.controller.current_mode().is_some_and(|mode| {
-            !mode.chicken_pose
-                && !mode.translucent
-                && mode.ghost.is_none()
-                && !mode
-                    .boss_abilities
-                    .as_ref()
-                    .is_some_and(|pool| pool.groups().any(|group| group.ghost.is_some()))
-        });
         for caster in actors.iter().copied() {
+            let Some(&(settings, switches)) = caster_settings.get(&caster.player.slot) else {
+                continue;
+            };
             if self.chrono.stasis.inputs[&caster.player.slot].consumed
                 || !attack_down(caster)
                 || self.chrono.stasis.mode(caster, switches) != ZeusMode::Stasis
@@ -625,7 +634,9 @@ impl Runtime {
                     original,
                     written: crate::game::VelocityWrite { value: written, at: now },
                 }),
-                body_tint: tint_target,
+                body_tint: self.player_state(target.player).is_some_and(|state| {
+                    state.mechanisms.chicken_pose.is_none() && state.visual.ghost.is_none() && state.visual.rgba.is_none_or(|rgba| rgba[3] == 255)
+                }),
                 frozen: true,
                 view: FrozenView::default(),
                 hurt: false,
@@ -679,11 +690,11 @@ impl Runtime {
     }
 
     pub(in crate::runtime) fn stasis_targets(&self, task: PlayerTask, player: LivePlayer) -> bool {
-        self.chrono.stasis.targeted(Actor { task, player })
+        self.chrono.stasis.targets(task, player)
     }
 
     pub(in crate::runtime) fn stasis_finish_current(&self, finish: Finish) -> bool {
-        self.stasis_config()
+        self.stasis_config(finish.caster.player)
             .is_some_and(|(_, switches)| self.chrono.stasis.mode(finish.caster, switches) == ZeusMode::Stasis)
             && finish.caster.current(self)
             && finish.target.current(self)
@@ -722,7 +733,7 @@ impl Runtime {
         match self
             .death_presentation
             .hide_body(pawn, mechanism)
-            .and_then(|()| self.death_presentation.suppress_ragdoll(pawn, mechanism))
+            .and_then(|()| self.death_presentation.suppress_ragdoll(pawn))
         {
             Ok(()) => FINISHING.set(Some((finish, Some(true)))),
             Err(fault) => {
@@ -850,7 +861,7 @@ mod tests {
                 FROZEN.store(false, Ordering::Relaxed);
             }
         }
-        let round = funrounds_core::RoundController::new(None, Default::default()).unwrap().generation();
+        let round = funrounds_core::v2::RoundController::new(None, Default::default()).unwrap().generation();
         let mut players = funrounds_core::PlayerTracker::default();
         let mut actor = |slot, pawn| {
             assert!(players.connect(slot));
@@ -890,6 +901,7 @@ mod tests {
             }],
             ..Default::default()
         };
+        crate::test_support::init_plugify_strings();
         let _imports = crate::NATIVE_IMPORT_TEST.lock().unwrap();
         FROZEN.store(true, Ordering::Relaxed);
         FLAGS.store(1, Ordering::Relaxed);

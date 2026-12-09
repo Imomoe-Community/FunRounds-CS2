@@ -49,31 +49,26 @@ fn lethal_scale(health: i32, armor: i32, raw: f32, ordinary: f32) -> Option<f32>
 
 impl Runtime {
     fn knife_strike_active(&self) -> bool {
-        self.effects_ready
-            && self.controller.enabled()
-            && self.controller.phase() == Phase::Running
-            && self.controller.capabilities().knife_strike
-            && self.controller.current_mode().is_some_and(funrounds_core::Mode::uses_knife_strike)
+        self.effects_ready && self.controller.enabled() && self.controller.phase() == Phase::Running && self.controller.capabilities().knife_strike
     }
 
-    pub(super) fn can_arm_knife_strike(&self, wielder: LivePlayer) -> bool {
-        self.knife_strike_active() && self.knife_strikes.get(&wielder.slot).is_none_or(|old| s2sdk::GetGameTime() >= old.until)
+    pub(super) fn knife_strike_participants(&self, wielder: LivePlayer, target: LivePlayer, now: f32) -> Option<(PlayerTask, PlayerTask)> {
+        if !self.knife_strike_active() || !enemies(wielder, target) {
+            return None;
+        }
+        let a = self.combat_task(wielder)?;
+        let b = self.combat_task(target)?;
+        (self.followup_life_current(a, wielder)
+            && self.followup_life_current(b, target)
+            && self.knife_strikes.get(&wielder.slot).is_none_or(|old| now >= old.until))
+        .then_some((a, b))
     }
 
     pub(super) fn grant_knife_strike(&mut self, wielder: LivePlayer, target: LivePlayer, seconds: f32) -> bool {
-        if !self.knife_strike_active() || !enemies(wielder, target) {
-            return false;
-        }
-        let (Some(a), Some(b)) = (self.combat_task(wielder), self.combat_task(target)) else {
+        let now = s2sdk::GetGameTime();
+        let Some((a, b)) = self.knife_strike_participants(wielder, target, now) else {
             return false;
         };
-        if !self.followup_life_current(a, wielder) || !self.followup_life_current(b, target) {
-            return false;
-        }
-        let now = s2sdk::GetGameTime();
-        if self.knife_strikes.get(&wielder.slot).is_some_and(|old| now < old.until) {
-            return false;
-        }
         let lease = Lease {
             wielder: a,
             target: b,
@@ -151,7 +146,7 @@ mod tests {
     #[test]
     fn a_lease_is_specific_to_both_lives_and_expires_at_the_boundary() {
         let mut lives = funrounds_core::PlayerTracker::default();
-        let round = funrounds_core::RoundController::new(None, Default::default()).unwrap().generation();
+        let round = funrounds_core::v2::RoundController::new(None, Default::default()).unwrap().generation();
         assert!(lives.connect(0) && lives.connect(1));
         let a = PlayerTask {
             round,

@@ -4,13 +4,14 @@
 use super::{EventCapabilities, Runtime};
 use crate::{
     RUNTIME, callbacks_active, contain_failure,
-    fault::{Fault, Mechanism},
+    fault::{Fault, Mechanism, Scope},
     game::{self, LivePlayer},
     imomoe_native_base,
     parameters::{self, Parameters},
     s2sdk,
 };
-use funrounds_core::{BossBattleRound, BossBattleSettings, Phase, PlayerIdentity, PlayerTask, PostBossOutcome, RoundGeneration};
+use funrounds_core::v2::{self, BossBattleRound, BossBattleSettingsV2, OverlayPriority, ResolvedPoolEntry};
+use funrounds_core::{Phase, PlayerIdentity, PlayerTask, PostBossOutcome, RoundGeneration};
 use s2sdk::{CSRoundEndReason, CSTeam};
 use std::collections::{BTreeMap, HashSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -40,6 +41,7 @@ pub(super) struct Battle {
     switching: Option<Switch>,
     params: Parameters,
     buffed: HashSet<u32>,
+    pending_skills: BTreeMap<u32, ResolvedPoolEntry>,
     deadline: Option<f32>,
     freeze_hook: bool,
 }
@@ -47,7 +49,7 @@ pub(super) struct Battle {
 // A waiting opening owns only the admitted roster, not ConVars, teams or a hook.
 pub(super) struct Opening {
     round: RoundGeneration,
-    settings: BossBattleSettings,
+    settings: BossBattleSettingsV2,
     roster: BTreeMap<i32, Entrant>,
 }
 
@@ -133,13 +135,14 @@ impl Runtime {
             switching: None,
             params: Parameters::default(),
             buffed: HashSet::new(),
+            pending_skills: BTreeMap::new(),
             deadline: None,
             freeze_hook: false,
         });
     }
 
     pub(super) fn start_boss_battle(&mut self) -> Result<(), Fault> {
-        let Some(settings) = self.controller.current_mode().and_then(|mode| mode.boss_battle) else {
+        let Some(settings) = self.controller.current_mode().and_then(|mode| mode.world.boss_battle.clone()) else {
             return Ok(());
         };
         if self.boss.battle.is_some() || self.boss.battle_opening.is_some() {
@@ -151,11 +154,12 @@ impl Runtime {
             .iter()
             .filter_map(|(&slot, &controller)| {
                 let identity = self.players.connection_identity(slot)?;
-                let reported_birth = self
-                    .combat
-                    .lives
-                    .get(&slot)
-                    .is_some_and(|(task, _)| *task == PlayerTask { round, player: identity });
+                let birth_task = PlayerTask { round, player: identity };
+                let reported_birth = self.combat.lives.get(&slot).is_some_and(|(task, _)| *task == birth_task)
+                    || self
+                        .pending
+                        .iter()
+                        .any(|(task, _, action)| *task == birth_task && *action == super::PendingAction::Loadout);
                 Some((
                     slot,
                     Entrant {
@@ -225,7 +229,7 @@ impl Runtime {
             true
         });
         let pawns = playing.iter().map(|&(_, pawn)| pawn).collect::<Vec<_>>();
-        let Some(roles) = BossBattleRound::select(opening.settings, &pawns, &mut self.rng) else {
+        let Some(roles) = BossBattleRound::select_roles(opening.settings.count, opening.settings.post_boss_outcome, &pawns, &mut self.rng) else {
             if opening.has_two_births() {
                 self.boss.battle_opening = Some(opening);
             }
@@ -244,6 +248,7 @@ impl Runtime {
             switching: None,
             params: Parameters::default(),
             buffed: HashSet::new(),
+            pending_skills: BTreeMap::new(),
             deadline: None,
             freeze_hook: false,
         });
@@ -256,8 +261,8 @@ impl Runtime {
                 .map_err(|error| Fault::mechanism(Mechanism::BossBattle, error.to_string()))?;
         }
         // Retain the cleanup obligation even if only one of the native hooks installed.
-        battle.freeze_hook = true;
-        if !imomoe_native_base::SetPlayerFreezeMovement(true, freeze_eligible) {
+        battle.freeze_hook = opening.settings.freeze_boss_during_prep;
+        if battle.freeze_hook && !imomoe_native_base::SetPlayerFreezeMovement(true, freeze_eligible) {
             return Err(Fault::mechanism(Mechanism::BossBattle, "freeze movement hook activation failed"));
         }
         Ok(())
@@ -386,18 +391,24 @@ impl Runtime {
     }
 
     pub(super) fn boss_battle_allows_respawn(&self, team: i32) -> bool {
-        self.controller.current_mode().is_none_or(|mode| mode.boss_battle.is_none())
+        self.controller.current_mode().is_none_or(|mode| mode.world.boss_battle.is_none())
             || (team == CSTeam::CT as i32 && self.boss.battle.as_ref().is_some_and(|battle| battle.stage == Stage::Fighting))
     }
 
     pub(crate) fn blocks_boss_friendly_damage(&self, players: &game::DamagePlayers) -> bool {
         self.boss.battle.as_ref().is_some_and(|battle| battle.stage == Stage::Fighting)
+            && self
+                .controller
+                .current_mode()
+                .and_then(|mode| mode.world.boss_battle.as_ref())
+                .is_some_and(|settings| settings.block_challenger_ff)
             && matches!((players.victim, players.attacker), (Some(victim), Some(attacker)) if victim != attacker &&
                 s2sdk::GetClientTeam(victim.slot) == CSTeam::CT && s2sdk::GetClientTeam(attacker.slot) == CSTeam::CT)
     }
 
     pub(super) fn boss_battle_eliminate(&mut self, identity: PlayerIdentity) {
         let Some(battle) = &mut self.boss.battle else { return };
+        battle.pending_skills.remove(&identity.pawn_handle);
         if matches!(battle.stage, Stage::Fighting | Stage::Assigning)
             && let Some(outcome) = battle.roles.eliminate(identity.pawn_handle)
         {
@@ -409,30 +420,25 @@ impl Runtime {
         }
     }
 
-    pub(super) fn renew_boss_battle_skill_for_takeover(&mut self, task: PlayerTask, now: f32) -> Result<(), Fault> {
-        if !self.boss.battle.as_ref().is_some_and(|battle| {
-            battle.stage == Stage::Fighting && battle.roles.is_boss(task.player.pawn_handle) && battle.buffed.contains(&task.player.pawn_handle)
-        }) {
-            return Ok(());
+    pub(super) fn renew_boss_battle_skill_for_takeover(&mut self, task: PlayerTask) {
+        let pawn = task.player.pawn_handle;
+        if self.boss.battle.as_ref().is_some_and(|battle| {
+            battle.stage == Stage::Fighting
+                && battle.roles.is_boss(pawn)
+                && battle.buffed.contains(&pawn)
+                && !battle.pending_skills.contains_key(&pawn)
+        }) && let Some(skill) = self.draw_battle_skill()
+        {
+            self.boss.battle.as_mut().expect("active battle").pending_skills.insert(pawn, skill);
         }
-        let Some(pool) = self.controller.current_mode().and_then(|mode| mode.boss_abilities.clone()) else {
-            return Ok(());
-        };
-        self.set_player_overlay(task, Default::default(), now)?;
-        let skill = pool.draw(&mut self.rng);
-        self.set_player_overlay(task, skill.abilities, now)?;
-        self.announce_boss_skill(task.player.slot, skill);
-        if self.diagnostics() {
-            crate::logging::emit!(
-                Debug,
-                "boss",
-                "boss_battle takeover slot={} pawn={} group={}",
-                task.player.slot,
-                task.player.pawn_handle,
-                skill.key
-            );
-        }
-        Ok(())
+    }
+
+    fn draw_battle_skill(&mut self) -> Option<ResolvedPoolEntry> {
+        let settings = self.controller.current_mode()?.world.boss_battle.as_ref()?;
+        let config = self.controller.config()?;
+        let pool = v2::expand_pool(&settings.boss_pool, &config.presets, &[], &[]);
+        let selected = v2::draw_weighted_without_replacement(&pool, 1, &mut self.rng);
+        selected.first().map(|entry| entry.sample_fixed(&mut self.rng))
     }
 
     pub(super) fn boss_battle_end_freeze(&mut self) -> Result<(), Fault> {
@@ -473,57 +479,76 @@ impl Runtime {
             return Ok(());
         }
         let round = self.controller.generation();
-        let to_buff = self
+        let bosses = self
             .effects
             .values()
-            .filter(|effect| {
-                effect.round == round
-                    && !effect.has_pending_loadout()
-                    && battle.roles.is_boss(effect.identity.pawn_handle)
-                    && !battle.buffed.contains(&effect.identity.pawn_handle)
+            .filter(|effect| effect.round == round && !effect.has_pending_loadout() && battle.roles.is_boss(effect.identity.pawn_handle))
+            .filter_map(|effect| {
+                let task = PlayerTask {
+                    round,
+                    player: effect.identity,
+                };
+                let player = self.owned_live_task_player(task)?;
+                (s2sdk::GetClientTeam(player.slot) == CSTeam::T).then_some((task, player))
             })
-            .map(|effect| effect.identity)
             .collect::<Vec<_>>();
-        let Some(mode) = self.controller.current_mode() else { return Ok(()) };
-        let Some(pool) = mode.boss_abilities.clone() else { return Ok(()) };
-        let energy_shield = mode.energy_shield;
-        for identity in to_buff {
-            let task = PlayerTask { round, player: identity };
-            let slot = identity.slot;
-            let Some(player) = LivePlayer::resolve(slot).filter(|player| self.combat_task(*player) == Some(task)) else {
-                continue;
-            };
-            if s2sdk::GetClientTeam(slot) != CSTeam::T {
+        let Some(settings) = self.controller.current_mode().and_then(|mode| mode.world.boss_battle.as_ref()) else {
+            return Ok(());
+        };
+        let (health_factor, armor_factor) = (settings.boss_health_multiplier, settings.boss_armor_multiplier);
+        for &(task, player) in &bosses {
+            let slot = player.slot;
+            let pawn = task.player.pawn_handle;
+            if self.boss.battle.as_ref().expect("active battle").buffed.contains(&pawn) {
                 continue;
             }
             let health = s2sdk::GetClientHealth(slot);
             let armor = s2sdk::GetClientArmor(slot);
-            let health = funrounds_core::capped_growth(health, i64::from(health) * 10, funrounds_core::MAX_SETTLED_HEALTH);
+            let health = funrounds_core::capped_growth(
+                health,
+                (f64::from(health) * f64::from(health_factor)) as i64,
+                funrounds_core::MAX_SETTLED_HEALTH,
+            );
             s2sdk::SetClientHealth(slot, health);
-            let armor = if energy_shield {
+            let armor = if self.player_state(player).is_some_and(|state| state.mechanisms.energy_shield.is_some()) {
                 armor // A Boss does not multiply the active energy shield's armor value.
             } else {
-                let raised = funrounds_core::capped_growth(armor, i64::from(armor) * 4, funrounds_core::MAX_NATIVE_ARMOR);
+                let raised = funrounds_core::capped_growth(
+                    armor,
+                    (f64::from(armor) * f64::from(armor_factor)) as i64,
+                    funrounds_core::MAX_NATIVE_ARMOR,
+                );
                 s2sdk::SetClientArmor(slot, raised);
                 raised
             };
-            let skill = pool.draw(&mut self.rng);
-            self.set_player_overlay(task, skill.abilities, now)?;
-            self.announce_boss_skill(task.player.slot, skill);
-            self.boss
-                .battle
-                .as_mut()
-                .ok_or_else(|| Fault::cancelled("Boss battle changed during grant"))?
-                .buffed
-                .insert(player.pawn_handle as u32);
+            self.boss.battle.as_mut().expect("active battle").buffed.insert(pawn);
+            let skill = self.draw_battle_skill();
             if self.diagnostics() {
                 crate::logging::emit!(
                     Debug,
                     "boss",
                     "boss_battle draw slot={slot} pawn={} health={health} armor={armor} group={}",
                     player.pawn_handle,
-                    skill.key
+                    skill.as_ref().map_or("none", |skill| skill.id.as_str())
                 );
+            }
+            if let Some(skill) = skill {
+                self.boss.battle.as_mut().expect("active battle").pending_skills.insert(pawn, skill);
+            }
+        }
+        for (task, _) in bosses {
+            let pawn = task.player.pawn_handle;
+            let Some(skill) = self.boss.battle.as_ref().expect("active battle").pending_skills.get(&pawn).cloned() else {
+                continue;
+            };
+            match self.set_player_pack(task, OverlayPriority::Boss, 0, Some(*skill.pack.clone()), now) {
+                Ok(()) => {
+                    self.boss.battle.as_mut().expect("active battle").pending_skills.remove(&pawn);
+                    self.boss_skill_applied(task, skill);
+                }
+                Err(fault) if fault.scope == Scope::Cancelled => continue,
+                Err(fault) if matches!(fault.scope, Scope::Operation(_)) => self.record_fault(fault),
+                Err(fault) => return Err(fault),
             }
         }
         Ok(())

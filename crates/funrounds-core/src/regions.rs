@@ -42,23 +42,29 @@ pub struct TrampolineRegion {
 }
 
 impl TrampolineRegion {
-    pub fn contains(self, position: Position) -> bool {
+    pub fn contains_with(self, position: Position, radius: f32, half_height: f32) -> bool {
         if !position.is_finite() || !self.center.is_finite() {
+            return false;
+        }
+        if !radius.is_finite() || radius < 0.0 || !half_height.is_finite() || half_height < 0.0 {
             return false;
         }
         let dx = f64::from(position.x) - f64::from(self.center.x);
         let dy = f64::from(position.y) - f64::from(self.center.y);
-        dx * dx + dy * dy <= f64::from(TRAMPOLINE_RADIUS).powi(2) && (position.z - self.center.z).abs() <= TRAMPOLINE_HALF_HEIGHT
+        dx * dx + dy * dy <= f64::from(radius).powi(2) && (position.z - self.center.z).abs() <= half_height
     }
 
-    pub fn outside_rearm(self, position: Position) -> bool {
+    pub fn outside_rearm_with(self, position: Position, radius: f32, half_height: f32) -> bool {
         if !position.is_finite() || !self.center.is_finite() {
+            return false;
+        }
+        if !radius.is_finite() || radius < 0.0 || !half_height.is_finite() || half_height < 0.0 {
             return false;
         }
         let dx = f64::from(position.x) - f64::from(self.center.x);
         let dy = f64::from(position.y) - f64::from(self.center.y);
-        let radius = f64::from(TRAMPOLINE_RADIUS + TRAMPOLINE_REARM_MARGIN);
-        dx * dx + dy * dy > radius * radius || (position.z - self.center.z).abs() > TRAMPOLINE_HALF_HEIGHT + TRAMPOLINE_REARM_MARGIN
+        let radius = f64::from(radius + TRAMPOLINE_REARM_MARGIN);
+        dx * dx + dy * dy > radius * radius || (position.z - self.center.z).abs() > half_height + TRAMPOLINE_REARM_MARGIN
     }
 }
 
@@ -85,18 +91,26 @@ impl TrampolineLatch {
     }
 
     /// Observe one live player's sampled state. A new life starts armed only outside the region.
-    pub fn observe(&mut self, identity: PlayerIdentity, position: Position, grounded: bool, region: TrampolineRegion) -> TrampolineStep {
+    pub fn observe_with(
+        &mut self,
+        identity: PlayerIdentity,
+        position: Position,
+        grounded: bool,
+        region: TrampolineRegion,
+        radius: f32,
+        half_height: f32,
+    ) -> TrampolineStep {
         if self.identity != Some(identity) {
             self.identity = Some(identity);
-            self.armed = !region.contains(position);
+            self.armed = !region.contains_with(position, radius, half_height);
             return TrampolineStep::default();
         }
 
-        let rearmed = !self.armed && grounded && region.outside_rearm(position);
+        let rearmed = !self.armed && grounded && region.outside_rearm_with(position, radius, half_height);
         if rearmed {
             self.armed = true;
         }
-        let triggered = self.armed && grounded && region.contains(position);
+        let triggered = self.armed && grounded && region.contains_with(position, radius, half_height);
         if triggered {
             self.armed = false;
         }
@@ -146,51 +160,82 @@ mod tests {
 
     #[test]
     fn trampoline_triggers_once_until_grounded_outside_the_hysteresis_band() {
+        let (radius, half_height) = (TRAMPOLINE_RADIUS, TRAMPOLINE_HALF_HEIGHT);
         let region = TrampolineRegion {
             center: Position { x: 0.0, y: 0.0, z: 0.0 },
         };
         let player = identity(2, 1, 55);
         let inside = region.center;
         let outside = Position {
-            x: region.center.x + TRAMPOLINE_RADIUS + 20.0,
+            x: region.center.x + radius + 20.0,
             ..inside
         };
         let mut latch = TrampolineLatch::default();
 
-        assert_eq!(latch.observe(player, outside, true, region), TrampolineStep::default());
-        assert!(latch.observe(player, inside, true, region).triggered);
+        assert_eq!(
+            latch.observe_with(player, outside, true, region, radius, half_height),
+            TrampolineStep::default()
+        );
+        assert!(latch.observe_with(player, inside, true, region, radius, half_height).triggered);
         assert!(
             !latch
-                .observe(
+                .observe_with(
                     player,
                     Position {
                         z: inside.z + 40.0,
                         ..inside
                     },
                     false,
-                    region
+                    region,
+                    radius,
+                    half_height,
                 )
                 .triggered
         );
-        assert!(!latch.observe(player, inside, true, region).triggered);
-        assert!(!latch.observe(player, outside, false, region).rearmed);
-        assert!(latch.observe(player, outside, true, region).rearmed);
-        assert!(latch.observe(player, inside, true, region).triggered);
+        assert!(!latch.observe_with(player, inside, true, region, radius, half_height).triggered);
+        assert!(!latch.observe_with(player, outside, false, region, radius, half_height).rearmed);
+        assert!(latch.observe_with(player, outside, true, region, radius, half_height).rearmed);
+        assert!(latch.observe_with(player, inside, true, region, radius, half_height).triggered);
         let takeover = identity(5, 1, 55);
         assert!(latch.rebind(takeover));
-        assert!(!latch.observe(takeover, outside, false, region).rearmed);
-        assert!(!latch.observe(takeover, inside, true, region).triggered);
-        assert!(latch.observe(takeover, outside, true, region).rearmed);
-        assert!(latch.observe(takeover, inside, true, region).triggered);
+        assert!(!latch.observe_with(takeover, outside, false, region, radius, half_height).rearmed);
+        assert!(!latch.observe_with(takeover, inside, true, region, radius, half_height).triggered);
+        assert!(latch.observe_with(takeover, outside, true, region, radius, half_height).rearmed);
+        assert!(latch.observe_with(takeover, inside, true, region, radius, half_height).triggered);
     }
 
     #[test]
     fn new_life_inside_region_does_not_inherit_old_bounce_latch() {
+        let (radius, half_height) = (TRAMPOLINE_RADIUS, TRAMPOLINE_HALF_HEIGHT);
         let region = TrampolineRegion {
             center: Position { x: 0.0, y: 0.0, z: 0.0 },
         };
         let mut latch = TrampolineLatch::default();
-        assert!(!latch.observe(identity(2, 1, 55), region.center, true, region).triggered);
-        assert!(!latch.observe(identity(2, 2, 56), region.center, true, region).triggered);
+        assert!(
+            !latch
+                .observe_with(identity(2, 1, 55), region.center, true, region, radius, half_height)
+                .triggered
+        );
+        assert!(
+            !latch
+                .observe_with(identity(2, 2, 56), region.center, true, region, radius, half_height)
+                .triggered
+        );
+    }
+
+    #[test]
+    fn configured_trampoline_dimensions_drive_collision_and_rearming() {
+        let region = TrampolineRegion {
+            center: Position { x: 0.0, y: 0.0, z: 0.0 },
+        };
+        let player = identity(2, 1, 55);
+        let mut latch = TrampolineLatch::default();
+        let inside = Position { x: 39.0, y: 0.0, z: 9.0 };
+        let outside = Position { x: 57.0, y: 0.0, z: 0.0 };
+
+        assert_eq!(latch.observe_with(player, outside, true, region, 40.0, 10.0), TrampolineStep::default());
+        assert!(latch.observe_with(player, inside, true, region, 40.0, 10.0).triggered);
+        assert!(!latch.observe_with(player, inside, true, region, 40.0, 10.0).triggered);
+        assert!(latch.observe_with(player, outside, true, region, 40.0, 10.0).rearmed);
     }
 }

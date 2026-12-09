@@ -72,8 +72,7 @@ fn departed_loadout_retires_only_its_receipt() {
             rt.controllers.insert(slot, player.controller_handle);
             rt.players.spawn(slot, 2, player.pawn_handle as u32).unwrap();
             let task = rt.combat_task(player).unwrap();
-            let life = funrounds_core::CombatLife::new(rt.controller.current_mode().unwrap(), 0.0, &mut rt.rng);
-            rt.combat.lives.insert(slot, (task, life));
+            rt.prepare_birth(task);
             EngineAction::Loadout(task, player, vec!["mp5sd".into()])
         };
         let leaving = loadout(2);
@@ -287,7 +286,9 @@ fn c4_grant_refusals_do_not_interrupt_the_other_recipient() {
         rt.prestarted_round = None;
         add_composed_second(&mut rt);
         let round = rt.controller.generation();
-        rt.parameters.apply_after_prestart(rt.controller.current_mode().unwrap()).unwrap();
+        rt.parameters
+            .apply_after_prestart(rt.controller.current_mode().unwrap(), Default::default())
+            .unwrap();
         assert!(!STOCK_ASSIGNMENT.load(Relaxed));
         rt.queue_c4_assignment();
         let actions = std::mem::take(&mut rt.engine_actions);
@@ -370,13 +371,13 @@ fn c4_grant_refusals_do_not_interrupt_the_other_recipient() {
             assert_eq!(REMOVES.load(Relaxed), 2);
         }
 
-        assert!(rt.command(Command::Status, -1).unwrap().contains("c4_assignment: true"));
+        assert!(!rt.command(Command::Status, -1).unwrap().contains("c4_assignment"));
         rt.command(Command::Next(NextMode::Id("assigned".into())), -1).unwrap();
         assert!(rt.controller.start_round(rt.controller.round_key(9), false, &mut rt.rng));
         assert_eq!(rt.controller.current_mode().unwrap().id, "assigned");
         rt.command(Command::Next(NextMode::Random), -1).unwrap();
         assert!(rt.controller.start_round(rt.controller.round_key(10), false, &mut rt.rng));
-        assert!(rt.controller.current_mode().unwrap().c4_count.is_some());
+        assert!(rt.controller.current_mode().unwrap().world.c4_count.is_some());
         rt.parameters.restore_c4_assignment().unwrap();
         assert!(STOCK_ASSIGNMENT.load(Relaxed));
     }
@@ -384,11 +385,14 @@ fn c4_grant_refusals_do_not_interrupt_the_other_recipient() {
     let mut rt = running_chicken_runtime_with_capabilities(source, "zero", caps);
     STOCK_ASSIGNMENT.store(true, Relaxed);
     REFUSE_CONVAR.store(true, Relaxed);
-    let fault = rt.parameters.apply_after_prestart(rt.controller.current_mode().unwrap()).unwrap_err();
+    let fault = rt
+        .parameters
+        .apply_after_prestart(rt.controller.current_mode().unwrap(), Default::default())
+        .unwrap_err();
     assert!(matches!(fault.scope, Scope::Mechanism(crate::fault::Mechanism::C4Assignment)));
     rt.handle_fault(fault);
     assert!(!rt.controller.capabilities().c4_assignment);
-    assert!(rt.command(Command::Status, -1).unwrap().contains("c4_assignment: false"));
+    assert!(rt.command(Command::Status, -1).unwrap().contains("c4_assignment"));
     for id in ["assigned", "zero"] {
         assert!(
             rt.command(Command::Next(NextMode::Id(id.into())), -1)
@@ -583,7 +587,6 @@ fn install_ammo_fixture() -> (impl Drop, impl Drop) {
 }
 
 fn preparing_ammo_runtime(rule: &str, slots: &[i32]) -> Runtime {
-    use crate::effects::Effect;
     use funrounds_core::Capabilities;
 
     let mut rt = running_chicken_runtime_with_capabilities(
@@ -611,7 +614,14 @@ fn preparing_ammo_runtime(rule: &str, slots: &[i32]) -> Runtime {
         rt.players.connect(slot);
         let identity = rt.players.spawn(slot, 2, live.pawn_handle as u32).unwrap();
         let mode = rt.controller.current_mode().unwrap();
-        let effect = Effect::capture(live, identity, rt.controller.generation(), mode, mode.sample_attributes(&mut rt.rng)).unwrap();
+        let effect = super::test_effect(
+            live,
+            identity,
+            rt.controller.generation(),
+            mode,
+            super::test_attributes(mode, &mut rt.rng),
+        )
+        .unwrap();
         assert!(!effect.has_pending_loadout());
         rt.effects.insert(slot, effect);
     }

@@ -136,6 +136,19 @@ pub(crate) fn live_entity_pointer(handle: i32) -> Option<usize> {
     (p != 0 && s2sdk::EntPointerToEntHandle(p) == handle).then_some(p)
 }
 
+/// Check liveness by exact entity handle even while neither controller has a forward link.
+pub(crate) fn pawn_is_living(handle: i32) -> bool {
+    live_entity_pointer(handle).is_some_and(|pawn| living_player_pawn(handle, pawn))
+}
+
+fn living_player_pawn(handle: i32, pawn: usize) -> bool {
+    let class = Str::from_str("CBaseEntity");
+    let field = Str::from_str("m_lifeState");
+    s2sdk::GetEntityClassname(handle).as_str() == "player"
+        && s2sdk::GetSchemaOffset(&class, &field) >= 0
+        && s2sdk::GetEntSchema2(pawn, &class, &field, 0) == 0
+}
+
 // Flags_t::FL_FROZEN in the paired SDK. The caller keeps the full pawn handle
 // and owns only this bit, never a snapshot of the other flags.
 pub(crate) const FROZEN_VIEW: i64 = 1 << 5;
@@ -276,15 +289,7 @@ impl LivePlayer {
             return None;
         }
         let (player, pawn) = Self::resolve_handles(slot)?;
-        (player.living_pawn(pawn) && Self::controller_at_pawn(pawn) == Some(player.controller_handle)).then_some(player)
-    }
-
-    fn living_pawn(self, pawn: usize) -> bool {
-        let class = Str::from_str("CBaseEntity");
-        let field = Str::from_str("m_lifeState");
-        s2sdk::GetEntityClassname(self.pawn_handle).as_str() == "player"
-            && s2sdk::GetSchemaOffset(&class, &field) >= 0
-            && s2sdk::GetEntSchema2(pawn, &class, &field, 0) == 0
+        (living_player_pawn(player.pawn_handle, pawn) && Self::controller_at_pawn(pawn) == Some(player.controller_handle)).then_some(player)
     }
 
     // Death cleanup needs the current pawn identity without treating a dead player as active.
@@ -312,7 +317,7 @@ impl LivePlayer {
             controller_handle,
             pawn_handle,
         };
-        (s2sdk::IsClientAlive(slot) || (s2sdk::GetClientHealth(slot) > 0 && player.living_pawn(pawn))).then_some(player)
+        (s2sdk::IsClientAlive(slot) || (s2sdk::GetClientHealth(slot) > 0 && living_player_pawn(player.pawn_handle, pawn))).then_some(player)
     }
 
     fn slot_in_game(slot: i32) -> bool {

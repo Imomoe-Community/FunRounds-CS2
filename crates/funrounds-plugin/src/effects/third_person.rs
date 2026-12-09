@@ -18,10 +18,11 @@ fn camera_fault(message: impl Into<String>) -> Fault {
 }
 
 #[derive(Clone, Copy)]
-pub(super) enum Placement {
+pub(crate) enum Placement {
     ThirdPerson(ThirdPersonSettings),
     ChickenEyes,
     PotatoEyes,
+    FollowTarget { target_pawn: i32, distance: f32, height: f32 },
 }
 
 impl Placement {
@@ -29,11 +30,19 @@ impl Placement {
         matches!(self, Self::ThirdPerson(_))
     }
 
-    pub(super) fn owner(self) -> Mechanism {
+    pub(crate) fn owner(self) -> Mechanism {
         match self {
             Self::ThirdPerson(_) => Mechanism::ThirdPerson,
             Self::ChickenEyes => Mechanism::ChickenPose,
             Self::PotatoEyes => Mechanism::PotatoMine,
+            Self::FollowTarget { .. } => Mechanism::Devour,
+        }
+    }
+
+    fn follow_entity(self, pawn: i32) -> i32 {
+        match self {
+            Self::FollowTarget { target_pawn, .. } => target_pawn,
+            Self::ThirdPerson(_) | Self::ChickenEyes | Self::PotatoEyes => pawn,
         }
     }
 
@@ -49,6 +58,15 @@ impl Placement {
                     ..ThirdPersonSettings::default()
                 },
                 16.0,
+            ),
+            Self::FollowTarget { distance, height, .. } => (
+                ThirdPersonSettings {
+                    distance,
+                    follow_eyes: false,
+                    clip_camera_offset: true,
+                    ..ThirdPersonSettings::default()
+                },
+                height,
             ),
         }
     }
@@ -168,6 +186,7 @@ fn referenced(camera: i32) -> Result<bool, String> {
 #[derive(Debug)]
 struct Camera {
     pawn: i32,
+    follow_entity: i32,
     handle: i32,
     previous_view: i32,
     registration_pending: bool,
@@ -204,6 +223,10 @@ impl ThirdPerson {
         }
     }
 
+    pub(crate) fn needs_target_update(&self, player: LivePlayer, follow_entity: i32) -> bool {
+        self.needs_update(player) || self.camera.as_ref().is_some_and(|camera| camera.follow_entity != follow_entity)
+    }
+
     pub(super) fn owns_view(&self, player: LivePlayer) -> bool {
         self.camera.as_ref().is_some_and(|camera| {
             camera.pawn == player.pawn_handle
@@ -212,7 +235,7 @@ impl ThirdPerson {
         })
     }
 
-    pub(super) fn update(&mut self, player: LivePlayer, placement: Placement, current: &impl Fn() -> bool) -> Result<(), Fault> {
+    pub(crate) fn update(&mut self, player: LivePlayer, placement: Placement, current: &impl Fn() -> bool) -> Result<(), Fault> {
         let check = || {
             if current() && LivePlayer::resolve(player.slot) == Some(player) {
                 Ok(())
@@ -223,11 +246,12 @@ impl ThirdPerson {
         check()?;
         let pawn = pointer(player.pawn_handle).ok_or_else(|| Fault::cancelled("third-person pawn expired"))?;
         let current_view = view(pawn).map_err(camera_fault)?;
+        let follow_entity = placement.follow_entity(player.pawn_handle);
         if let Some(camera) = &self.camera {
             if camera.pawn != player.pawn_handle {
                 return Err(Fault::cancelled("third-person captured pawn changed"));
             }
-            if current_view == camera.handle && pointer(camera.handle).is_some() {
+            if current_view == camera.handle && camera.follow_entity == follow_entity && pointer(camera.handle).is_some() {
                 return Ok(());
             }
             // An external view takes priority. Restore never writes over it.
@@ -247,6 +271,7 @@ impl ThirdPerson {
         }
         self.camera = Some(Camera {
             pawn: player.pawn_handle,
+            follow_entity,
             handle,
             previous_view,
             registration_pending: false,
@@ -273,7 +298,7 @@ impl ThirdPerson {
         set_view(pawn, handle).map_err(camera_fault)
     }
 
-    pub(super) fn restore(&mut self) -> Result<(), Fault> {
+    pub(crate) fn restore(&mut self) -> Result<(), Fault> {
         self.release().map(|_| ())
     }
 
@@ -320,8 +345,9 @@ impl ThirdPerson {
 
 fn configure(camera: usize, pawn: i32, placement: Placement) -> Result<(), Fault> {
     let (settings, height) = placement.geometry();
+    let follow_entity = placement.follow_entity(pawn);
     let class = Str::from_str(CAMERA);
-    for (field, value) in [("m_hPawn", pawn), ("m_hFollowEntity", pawn)] {
+    for (field, value) in [("m_hPawn", pawn), ("m_hFollowEntity", follow_entity)] {
         s2sdk::SetEntSchemaEnt2(camera, &class, &Str::from_str(field), value, true, 0);
     }
     for (field, value) in [
@@ -364,12 +390,12 @@ fn configure(camera: usize, pawn: i32, placement: Placement) -> Result<(), Fault
 
 fn verify(camera: usize, pawn: i32, placement: Placement) -> Result<(), Fault> {
     let (settings, height) = placement.geometry();
+    let follow_entity = placement.follow_entity(pawn);
     let class = Str::from_str(CAMERA);
     let follow = s2sdk::GetEntSchemaVector3D2(camera, &class, &Str::from_str("m_vecFollowOffset"), 0);
     let offset = s2sdk::GetEntSchemaVector3D2(camera, &class, &Str::from_str("m_vecCameraOffset"), 0);
-    let valid = ["m_hPawn", "m_hFollowEntity"]
-        .iter()
-        .all(|field| s2sdk::GetEntSchemaEnt2(camera, &class, &Str::from_str(field), 0) == pawn)
+    let valid = s2sdk::GetEntSchemaEnt2(camera, &class, &Str::from_str("m_hPawn"), 0) == pawn
+        && s2sdk::GetEntSchemaEnt2(camera, &class, &Str::from_str("m_hFollowEntity"), 0) == follow_entity
         && s2sdk::GetEntSchema2(camera, &class, &Str::from_str("m_nCameraMode"), 0) == 3
         && (s2sdk::GetEntSchema2(camera, &class, &Str::from_str("m_bFollowEyes"), 0) != 0) == settings.follow_eyes
         && (s2sdk::GetEntSchema2(camera, &class, &Str::from_str("m_bClipCameraOffset"), 0) != 0) == settings.clip_camera_offset
@@ -630,6 +656,7 @@ mod tests {
         ThirdPerson {
             camera: Some(Camera {
                 pawn: 20,
+                follow_entity: 20,
                 handle: 30,
                 previous_view: -1,
                 registration_pending: true,
@@ -885,5 +912,72 @@ mod tests {
         world(|w| w.events.clear());
         discard_map_targets().unwrap();
         assert_eq!(world(|w| w.events.clone()), ["reset"]);
+    }
+
+    #[test]
+    fn follow_target_camera_tracks_other_pawn_without_eye_hook_and_rebuilds_on_target_change() {
+        let _lock = crate::NATIVE_IMPORT_TEST.lock().unwrap();
+        let _imports = Imports::install();
+        world(|w| {
+            w.old_view = -1;
+        });
+        let player = LivePlayer {
+            slot: 0,
+            pawn_handle: 20,
+            controller_handle: 10,
+        };
+        let mut state = ThirdPerson::default();
+        assert!(state.needs_target_update(player, 99));
+        state
+            .update(
+                player,
+                Placement::FollowTarget {
+                    target_pawn: 99,
+                    distance: 120.0,
+                    height: 64.0,
+                },
+                &|| true,
+            )
+            .unwrap();
+        assert!(!state.needs_target_update(player, 99));
+        assert!(state.needs_target_update(player, 21));
+        assert_eq!(world(|w| w.integers.get("m_hPawn").copied()), Some(20));
+        assert_eq!(world(|w| w.integers.get("m_hFollowEntity").copied()), Some(99));
+        assert_eq!(
+            world(|w| w.vectors.get("m_vecFollowOffset").copied()),
+            Some(Vec3 { x: 0.0, y: 0.0, z: 64.0 })
+        );
+        assert_eq!(
+            world(|w| w.vectors.get("m_vecCameraOffset").copied()),
+            Some(Vec3 { x: -120.0, y: 0.0, z: 0.0 })
+        );
+        let events = world(|w| w.events.clone());
+        assert!(events.iter().all(|event| !event.starts_with("register:")));
+        assert_eq!(events, ["create", "spawn", "view:200:30"]);
+
+        // Changing target pawn releases and recreates cleanly.
+        world(|w| w.events.clear());
+        state
+            .update(
+                player,
+                Placement::FollowTarget {
+                    target_pawn: 21,
+                    distance: 120.0,
+                    height: 64.0,
+                },
+                &|| true,
+            )
+            .unwrap();
+        assert_eq!(world(|w| w.integers.get("m_hPawn").copied()), Some(20));
+        assert_eq!(world(|w| w.integers.get("m_hFollowEntity").copied()), Some(21));
+        assert_eq!(
+            world(|w| w.events.clone()),
+            ["view:200:-1", "remove:30", "create", "spawn", "view:200:30"]
+        );
+
+        world(|w| w.events.clear());
+        state.restore().unwrap();
+        assert!(state.is_clean());
+        assert_eq!(world(|w| w.events.clone()), ["view:200:-1", "remove:30"]);
     }
 }

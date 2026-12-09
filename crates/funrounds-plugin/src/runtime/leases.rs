@@ -9,18 +9,10 @@ use crate::fault::Mechanism;
 use funrounds_core::PlayerTask;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(dead_code, reason = "legacy key consumers migrate at their dispatch seams")]
-pub(crate) enum InputKey {
-    Inspect,
-    Use,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Resource {
     Camera,
     Movement,
-    #[allow(dead_code, reason = "legacy key consumers migrate at their dispatch seams")]
-    InputKey(InputKey),
+    InspectKey,
     RenderTransmit,
     FireGate,
 }
@@ -71,7 +63,8 @@ impl Leases {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use funrounds_core::{Capabilities, PlayerTracker, RoundController};
+    use funrounds_core::v2::RoundController;
+    use funrounds_core::{Capabilities, PlayerTracker};
 
     fn lease(task: PlayerTask, resource: Resource, owner: Mechanism) -> Lease {
         Lease { task, resource, owner }
@@ -142,17 +135,17 @@ mod tests {
             ..task
         };
         let mut leases = Leases::default();
-        let inspect = lease(task, Resource::InputKey(InputKey::Inspect), Mechanism::Chrono);
-        let use_key = lease(task, Resource::InputKey(InputKey::Use), Mechanism::Grapple);
+        let inspect = lease(task, Resource::InspectKey, Mechanism::Chrono);
+        let movement = lease(task, Resource::Movement, Mechanism::Grapple);
         let render = lease(task, Resource::RenderTransmit, Mechanism::Chrono);
         let other_fire_gate = lease(other, Resource::FireGate, Mechanism::Chrono);
-        for value in [inspect, use_key, render, other_fire_gate] {
+        for value in [inspect, movement, render, other_fire_gate] {
             assert!(leases.claim(value));
         }
         leases.release_owner(task, Mechanism::Chrono);
         assert!(leases.held(task, inspect.resource).is_none());
         assert!(leases.held(task, render.resource).is_none());
-        assert_eq!(leases.held(task, use_key.resource), Some(use_key));
+        assert_eq!(leases.held(task, movement.resource), Some(movement));
         assert_eq!(leases.held(other, other_fire_gate.resource), Some(other_fire_gate));
     }
 }

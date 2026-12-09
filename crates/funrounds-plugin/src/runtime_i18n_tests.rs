@@ -119,6 +119,10 @@ fn clear_output_imports() {
 }
 
 pub(super) fn with_feedback_config(source: &str, mode: &str, run: impl FnOnce(&mut Runtime, fn() -> Vec<String>)) {
+    with_owned_feedback_config(source, mode, |mut runtime, take_chat| run(&mut runtime, take_chat));
+}
+
+pub(super) fn with_owned_feedback_config(source: &str, mode: &str, run: impl FnOnce(Runtime, fn() -> Vec<String>)) {
     fn take_chat() -> Vec<String> {
         take_outputs().into_iter().filter(|line| line.slot == 2 && line.channel == "chat").map(|line| line.message).collect()
     }
@@ -136,8 +140,7 @@ pub(super) fn with_feedback_config(source: &str, mode: &str, run: impl FnOnce(&m
     TAKEOVER_PLAYER_ALIVE.store(true, Ordering::Relaxed);
     TAKEOVER_LIFE_STATE.store(0, Ordering::Relaxed);
     install_output_imports();
-    let mut runtime = running_chicken_runtime(source, mode);
-    run(&mut runtime, take_chat);
+    run(running_chicken_runtime(source, mode), take_chat);
 }
 
 pub(super) fn with_feedback_scene(run: impl FnOnce(&mut Runtime, fn() -> Vec<String>)) {
@@ -183,7 +186,7 @@ fn localized_broadcast_draws_one_prefix_each_time_and_removes_markers_without_pr
 
     PREFIX_DRAWS.store(0, Ordering::Relaxed);
     unsafe { crate::i18n::__imomoe_chat_prefix_GetChatPrefix = Some(prefix) };
-    runtime.broadcast("help.body", &[]);
+    runtime.broadcast("menu.help.title", &[]);
     assert_eq!(PREFIX_DRAWS.load(Ordering::Relaxed), 0);
     take_outputs();
 
@@ -215,17 +218,17 @@ fn localized_broadcast_draws_one_prefix_each_time_and_removes_markers_without_pr
 }
 
 fn text_bundle(zh_name: &str, en_name: &str, zh_help: &str, en_help: &str, zh_welcome: &str, en_welcome: &str) -> funrounds_core::TextBundle {
-    let catalog = |marker: &str, name: &str, help: &str, welcome: &str, wire: &str| {
+    let catalog = |marker: &str, name: &str, help: &str, welcome: &str| {
         funrounds_core::TextCatalog::parse(&format!(
-            r#"{{"chat_prefix_placeholder": "{marker}","messages": {{"help.body": {help:?},"welcome": {welcome:?},"wire.plant_selected": {wire:?},"mode.name": {name:?},"mode.description": "Runtime localization test","team.waiting": "waiting","team.info": "{{t}}:{{ct}} ({{seconds}}s)"}}}}"#
+            r#"{{"chat_prefix_placeholder": "{marker}","messages": {{"menu.help.title": {help:?},"welcome": {welcome:?},"mode.name": {name:?},"mode.description": "Runtime localization test","team.waiting": "waiting","team.info": "{{t}}:{{ct}} ({{seconds}}s)"}}}}"#
         ))
         .unwrap()
     };
     funrounds_core::TextBundle::load(
         "zh-CN",
         [
-            ("zh-CN".to_owned(), catalog("{brand}", zh_name, zh_help, zh_welcome, "已选择{wire}")),
-            ("en".to_owned(), catalog("【server】", en_name, en_help, en_welcome, "Selected {wire}")),
+            ("zh-CN".to_owned(), catalog("{brand}", zh_name, zh_help, zh_welcome)),
+            ("en".to_owned(), catalog("【server】", en_name, en_help, en_welcome)),
         ],
     )
     .unwrap()
@@ -234,6 +237,7 @@ fn text_bundle(zh_name: &str, en_name: &str, zh_help: &str, en_help: &str, zh_we
 fn runtime_config(id: &str) -> String {
     format!(
         r#"{{
+    "schema_version": 2,
     "i18n": {{
         "default_language": "zh-CN"
     }},
@@ -251,12 +255,12 @@ fn runtime_config(id: &str) -> String {
 
 fn write_catalogs(directory: &std::path::Path, bundle: &funrounds_core::TextBundle) {
     std::fs::create_dir_all(directory).unwrap();
-    for (language, name, help, welcome, wire) in [
-        ("zh-CN", "旧模式", "旧帮助", "欢迎回来，{version}", "已选择{wire}"),
-        ("en", "<New Mode>", "New help", "Welcome back, {version}", "Selected {wire}"),
+    for (language, name, help, welcome) in [
+        ("zh-CN", "旧模式", "旧帮助", "欢迎回来，{version}"),
+        ("en", "<New Mode>", "New help", "Welcome back, {version}"),
     ] {
         let source = format!(
-            r#"{{"messages": {{"help.body": {help:?},"welcome": {welcome:?},"wire.plant_selected": {wire:?},"mode.name": {name:?},"mode.description": "Reloaded mode description","team.waiting": "waiting","team.info": "{{t}}:{{ct}} ({{seconds}}s)"}}}}"#
+            r#"{{"messages": {{"menu.help.title": {help:?},"welcome": {welcome:?},"mode.name": {name:?},"mode.description": "Reloaded mode description","team.waiting": "waiting","team.info": "{{t}}:{{ct}} ({{seconds}}s)"}}}}"#
         );
         std::fs::write(directory.join(format!("{language}.jsonc")), source).unwrap();
     }
@@ -329,9 +333,9 @@ fn next_mode_commands_preview_pending_rules_and_texts_without_advancing_the_roun
     let _callbacks = crate::CALLBACK_TEST.lock().unwrap();
     let _imports = crate::NATIVE_IMPORT_TEST.lock().unwrap();
     let _print = unsafe { mock_imports! { s2sdk::__s2sdk_PrintToServer = takeover_print; } };
-    let before = r#"{"modes":[
+    let before = r#"{"schema_version":2,"modes":[
         {"id":"before","enabled":true,"name_key":"mode.name","description_key":"mode.description"},
-        {"id":"current-excluded","enabled":true,"name":"Current excluded","description":"Fixture","movement":{"wall_hang":true}}
+        {"id":"current-excluded","enabled":true,"name":"Current excluded","description":"Fixture","base":{"mechanisms":{"wall_hang":true}}}
     ]}"#;
     let mut runtime = running_chicken_runtime(before, "before");
     runtime.texts = text_bundle("当前模式", "Current mode", "旧帮助", "Old help", "欢迎 {version}", "Welcome {version}");
@@ -347,11 +351,11 @@ fn next_mode_commands_preview_pending_rules_and_texts_without_advancing_the_roun
     runtime.config_path = root.join("funrounds.jsonc");
     runtime.i18n_path = root.join("i18n");
     write_catalogs(&runtime.i18n_path, &runtime.texts);
-    fs::write(&runtime.config_path, r#"{"i18n":{"default_language":"en"},"modes":[
+    fs::write(&runtime.config_path, r#"{"schema_version":2,"i18n":{"default_language":"en"},"modes":[
         {"id":"after","enabled":true,"name_key":"mode.name","description_key":"mode.description"},
         {"id":"paused","enabled":false,"name":"Paused","description":"Fixture"},
-        {"id":"missing","enabled":true,"name":"Missing","description":"Fixture","movement":{"wall_hang":true}},
-        {"id":"pitch","enabled":true,"name":"Pitch","description":"Fixture","abilities":{"football":{"auto":"a"}}}
+        {"id":"missing","enabled":true,"name":"Missing","description":"Fixture","base":{"mechanisms":{"wall_hang":true}}},
+        {"id":"pitch","enabled":true,"name":"Pitch","description":"Fixture","world":{"football":{"auto":"a"}}}
     ]}"#).unwrap();
 
     with_console_runtime(runtime, |command| {
@@ -391,6 +395,65 @@ fn next_mode_commands_preview_pending_rules_and_texts_without_advancing_the_roun
         assert!(command(&["fr_next", "after"]).join("\n").contains("=after"));
     });
     fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn first_simulation_config_replaces_startup_tint_for_next_manifest() {
+    use crate::night_vision;
+    use funrounds_core::NightVisionSettings;
+    use plugify::Str;
+    use std::fs;
+
+    static PRECACHED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    unsafe extern "C" fn record_precache(resource: &Str) {
+        PRECACHED.lock().unwrap().push(resource.to_string());
+    }
+    unsafe extern "C" fn mounted_resource(_: &Str, _: &Str) -> Str {
+        Str::from_str("mounted")
+    }
+
+    let _lock = crate::NATIVE_IMPORT_TEST.lock().unwrap();
+    crate::test_support::init_plugify_strings();
+    let _imports = unsafe {
+        mock_imports! {
+            s2sdk::__s2sdk_ReadFileVPK = mounted_resource;
+            s2sdk::__s2sdk_Precache = record_precache;
+        }
+    };
+    let _manifest = RestoreImports(|| {
+        night_vision::clear_tint_manifest();
+        super::weapon_charge::clear_particle_manifest();
+    });
+    let old = NightVisionSettings {
+        post_processing_resource: Some("postprocess/old.vpost".into()),
+        ..Default::default()
+    };
+    night_vision::queue_tint(Some(&old));
+    night_vision::precache_tint();
+    assert_eq!(std::mem::take(&mut *PRECACHED.lock().unwrap()), ["postprocess/old.vpost"]);
+
+    let root = std::env::temp_dir().join(format!("funrounds-startup-tint-{}", std::process::id()));
+    let config = root.join("funrounds.jsonc");
+    let i18n = root.join("i18n");
+    fs::create_dir_all(&i18n).unwrap();
+    fs::write(
+        &config,
+        r#"{
+            "schema_version":2,
+            "night_vision": {"post_processing_resource": "postprocess/new.vpost"},
+            "modes": [{"id":"baseline","enabled":true,"name":"Baseline","description":"Test mode"}]
+        }"#,
+    )
+    .unwrap();
+    let loaded = super::load_startup_config(&config, &i18n);
+    fs::remove_file(config).unwrap();
+    fs::remove_dir(i18n).unwrap();
+    fs::remove_dir(root).unwrap();
+
+    loaded.unwrap().0.unwrap();
+    assert!(PRECACHED.lock().unwrap().is_empty());
+    night_vision::precache_tint();
+    assert_eq!(std::mem::take(&mut *PRECACHED.lock().unwrap()), ["postprocess/new.vpost"]);
 }
 
 #[test]
@@ -523,7 +586,7 @@ fn runtime_localizes_chat_console_center_delayed_welcome_and_private_wire_for_cu
         "欢迎旧版{version}",
         "Old welcome {version}",
     );
-    runtime.texts.validate_config(runtime.controller.config().unwrap()).unwrap();
+    runtime.texts.validate_v2_config(runtime.controller.config().unwrap()).unwrap();
 
     runtime.team_match = None;
     assert_eq!(runtime.team_match_text(2), "waiting");
@@ -531,7 +594,7 @@ fn runtime_localizes_chat_console_center_delayed_welcome_and_private_wire_for_cu
     GAME_TIME_BITS.store(12.0f32.to_bits(), Ordering::Relaxed);
     assert_eq!(runtime.team_match_text(2), "0:0 (58s)");
 
-    runtime.broadcast("help.body", &[]);
+    runtime.broadcast("menu.help.title", &[]);
     let chat = take_outputs();
     assert!(chat.contains(&CapturedOutput {
         channel: "chat",
@@ -559,7 +622,7 @@ fn runtime_localizes_chat_console_center_delayed_welcome_and_private_wire_for_cu
     assert_eq!(welcome.len(), 1);
     assert_eq!(welcome[0].slot, 2);
     assert!(welcome[0].message.contains("欢迎旧版"));
-    assert_eq!(runtime.command(crate::commands::Command::Help, 2).unwrap(), "旧帮助");
+    assert_eq!(runtime.text(2, "menu.help.title", &[]), "旧帮助");
 
     // A stale queued identity must not message a new occupant of the same slot.
     runtime.welcomes.push((identity, -1.0));
@@ -583,13 +646,15 @@ fn runtime_localizes_chat_console_center_delayed_welcome_and_private_wire_for_cu
     let after = runtime_config("after").replace(
         r#""description_key": "mode.description""#,
         r#""description_key": "mode.description",
-            "round_bgm_cue": "funrounds.flavor.knife_round_start",
-            "abilities": {"boss_evolution": true}"#,
+            "world": {
+                "round_bgm_cue": "funrounds.flavor.knife_round_start",
+                "boss_evolution": {"boss_pool":[{"inline":{"mechanisms":{"grapple":{}}}}]}
+            }"#,
     );
     let rows = &after[after.find('[').unwrap()..=after.rfind(']').unwrap()];
     std::fs::write(&fragment, rows).unwrap();
-    const LISTENER_CONFIG: &str = r#""boss_abilities":{"runner":{"grapple":{}}},
-        "warmup":{"abilities":{"grenade_guidance":{}}}"#;
+    const LISTENER_CONFIG: &str = r#""schema_version": 2,
+        "warmup":{"world":{"grenade_guidance":{}}}"#;
     std::fs::write(&config_path, format!("{{{LISTENER_CONFIG}}}")).unwrap();
     write_catalogs(&i18n_path, &runtime.texts);
     runtime.config_path = config_path.clone();
@@ -597,10 +662,10 @@ fn runtime_localizes_chat_console_center_delayed_welcome_and_private_wire_for_cu
     assert!(runtime.command(crate::commands::Command::Reload, -1).is_ok());
     assert!(!runtime.listener_demand.grenade_guidance && !runtime.wants_use_target_hook());
     assert_eq!(runtime.controller.current_mode().unwrap().id, "before");
-    assert_eq!(runtime.texts.render("en", "help.body", &[]).unwrap(), "Old help");
+    assert_eq!(runtime.texts.render("en", "menu.help.title", &[]).unwrap(), "Old help");
     assert_eq!(runtime.controller.pending_config().unwrap().modes[0].id, "after");
     assert_eq!(
-        runtime.pending_texts.as_ref().unwrap().render("en", "help.body", &[]).unwrap(),
+        runtime.pending_texts.as_ref().unwrap().render("en", "menu.help.title", &[]).unwrap(),
         "New help"
     );
 
@@ -612,9 +677,9 @@ fn runtime_localizes_chat_console_center_delayed_welcome_and_private_wire_for_cu
     std::fs::create_dir(i18n_path.join("backup.jsonc")).unwrap();
     #[cfg(unix)]
     std::os::unix::fs::symlink("missing.jsonc", i18n_path.join("broken.jsonc")).unwrap();
-    let candidate = funrounds_core::Config::load(&config_path).unwrap();
+    let candidate = funrounds_core::v2::Config::load(&config_path).unwrap();
     let startup = crate::i18n::load(&i18n_path, "ja", false, Some(&candidate)).unwrap();
-    startup.validate_config(&candidate).unwrap();
+    startup.validate_v2_config(&candidate).unwrap();
     assert_eq!(startup.render("ja", "mode.name", &[]).unwrap(), "<New Mode>");
     #[cfg(unix)]
     {
@@ -625,13 +690,16 @@ fn runtime_localizes_chat_console_center_delayed_welcome_and_private_wire_for_cu
     assert!(runtime.command(crate::commands::Command::Reload, -1).is_ok());
     assert_eq!(runtime.pending_texts.as_ref().unwrap().default_language(), "ja");
     assert_eq!(runtime.texts.default_language(), "zh-CN");
-    assert_eq!(runtime.pending_texts.as_ref().unwrap().render("en", "help.body", &[]).unwrap(), "New help");
+    assert_eq!(
+        runtime.pending_texts.as_ref().unwrap().render("en", "menu.help.title", &[]).unwrap(),
+        "New help"
+    );
 
     std::fs::write(&fragment, r#"[{"id":"broken"}]"#).unwrap();
     assert!(runtime.command(crate::commands::Command::Reload, -1).is_err());
     assert_eq!(runtime.controller.pending_config().unwrap().modes[0].id, "after");
     assert_eq!(
-        runtime.pending_texts.as_ref().unwrap().render("en", "help.body", &[]).unwrap(),
+        runtime.pending_texts.as_ref().unwrap().render("en", "menu.help.title", &[]).unwrap(),
         "New help"
     );
 
@@ -640,7 +708,7 @@ fn runtime_localizes_chat_console_center_delayed_welcome_and_private_wire_for_cu
     assert!(runtime.command(crate::commands::Command::Reload, -1).is_err());
     assert_eq!(runtime.controller.pending_config().unwrap().modes[0].id, "after");
     assert_eq!(
-        runtime.pending_texts.as_ref().unwrap().render("en", "help.body", &[]).unwrap(),
+        runtime.pending_texts.as_ref().unwrap().render("en", "menu.help.title", &[]).unwrap(),
         "New help"
     );
     assert!(!runtime.listener_demand.grenade_guidance && !runtime.wants_use_target_hook());
@@ -672,22 +740,7 @@ fn runtime_localizes_chat_console_center_delayed_welcome_and_private_wire_for_cu
     assert!(!runtime.hud.due(12.0, false));
     runtime.refresh_hud();
     assert!(take_outputs().is_empty());
-    SLOT_TWO_LANGUAGE.store(1, Ordering::Relaxed);
     assert!(runtime.controller.freeze_end(next));
-    let task = funrounds_core::PlayerTask {
-        round: runtime.controller.generation(),
-        player: runtime.players.connection_identity(2).unwrap(),
-    };
-    runtime.bombs.begin_plant(task.round, Some(task));
-    let wire_reply = runtime
-        .command(crate::commands::Command::Wire(crate::bombs::WireColor::Green), 2)
-        .unwrap();
-    crate::i18n::send_chat(2, &wire_reply);
-    let wire = take_outputs();
-    assert_eq!(wire.len(), 1);
-    assert_eq!(wire[0].channel, "chat");
-    assert_eq!(wire[0].slot, 2);
-    assert_eq!(wire[0].message, "已选择Green");
     SLOT_TWO_LANGUAGE.store(2, Ordering::Relaxed);
     runtime.broadcast("mode.name", &[]);
     let mode_chat = take_outputs();
@@ -701,8 +754,8 @@ fn runtime_localizes_chat_console_center_delayed_welcome_and_private_wire_for_cu
             .iter()
             .any(|output| output.channel == "chat" && output.slot == 5 && output.message == "旧模式")
     );
-    assert_eq!(runtime.command(crate::commands::Command::Help, 2).unwrap(), "New help");
-    assert_eq!(runtime.command(crate::commands::Command::Help, 5).unwrap(), "旧帮助");
+    assert_eq!(runtime.text(2, "menu.help.title", &[]), "New help");
+    assert_eq!(runtime.text(5, "menu.help.title", &[]), "旧帮助");
 
     take_outputs();
     runtime.refresh_hud();

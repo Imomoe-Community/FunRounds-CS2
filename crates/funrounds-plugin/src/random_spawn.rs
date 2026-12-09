@@ -5,7 +5,7 @@ use crate::{
     fault::{Fault, Mechanism},
     s2sdk,
 };
-use funrounds_core::{Mode, TeamFilter};
+use funrounds_core::v2::primitives::RandomSpawnWorld;
 use plugify::{Str, Vec3};
 use rand::{SeedableRng, seq::IndexedRandom};
 
@@ -40,8 +40,11 @@ fn native_selector_supported() -> bool {
     has_support.zip(select).is_some_and(|(has_support, _)| unsafe { has_support() })
 }
 
-fn team_matches(filter: TeamFilter, team: i32) -> bool {
-    matches!(team, 2 | 3) && filter.matches(team)
+fn team_matches(filter: RandomSpawnWorld, team: i32) -> bool {
+    matches!(
+        (filter, team),
+        (RandomSpawnWorld::All, 2 | 3) | (RandomSpawnWorld::Terrorists, 2) | (RandomSpawnWorld::CounterTerrorists, 3)
+    )
 }
 
 fn mechanism(message: impl Into<String>) -> Fault {
@@ -84,15 +87,15 @@ fn deathmatch_spawn_points() -> Result<Vec<i32>, Fault> {
 /// Move an eligible live player to an engine deathmatch spawn point before loadout application.
 /// If no point is available, keep the engine spawn without cancelling the loadout.
 /// The caller supplies the action identity guard and must run this on the game thread.
-pub(crate) fn apply(player: crate::game::LivePlayer, mode: &Mode, mut is_current: impl FnMut() -> bool) -> Result<(), Fault> {
-    let Some(filter) = mode.random_spawn.filter(|filter| *filter != TeamFilter::None) else {
+pub(crate) fn apply(player: crate::game::LivePlayer, enabled: bool, mut is_current: impl FnMut() -> bool) -> Result<(), Fault> {
+    if !enabled {
         return Ok(());
-    };
+    }
     if !is_current() {
         return Err(Fault::cancelled("random spawn cancelled before player identity validation"));
     }
     let team = s2sdk::GetClientTeam(player.slot) as i32;
-    if !team_matches(filter, team) {
+    if !team_matches(RandomSpawnWorld::All, team) {
         return Ok(());
     }
     if !s2sdk::IsClientAlive(player.slot) {
@@ -156,6 +159,7 @@ fn vector_is_finite(vector: &Vec3) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use funrounds_core::v2::Mode;
     use std::sync::{
         Mutex,
         atomic::{AtomicBool, AtomicI32, Ordering},
@@ -311,19 +315,20 @@ mod tests {
     }
 
     fn configured_mode(source: &str) -> Mode {
-        funrounds_core::Config::parse(source).unwrap().modes.remove(0)
+        funrounds_core::v2::Config::parse(source).unwrap().modes.remove(0)
     }
 
     fn random_spawn_mode() -> Mode {
         configured_mode(
             r#"{
+    "schema_version": 2,
     "modes": [
         {
             "id": "random-spawn",
             "enabled": true,
             "name": "Random spawn",
             "description": "Map-defined deathmatch spawn points",
-            "rules": {
+            "world": {
                 "random_spawn": "all"
             }
         }
@@ -342,40 +347,25 @@ mod tests {
 
     #[test]
     fn random_spawn_team_filter_only_selects_matching_live_teams() {
-        assert!(team_matches(TeamFilter::All, 2));
-        assert!(team_matches(TeamFilter::All, 3));
-        assert!(team_matches(TeamFilter::Terrorists, 2));
-        assert!(!team_matches(TeamFilter::Terrorists, 3));
-        assert!(team_matches(TeamFilter::CounterTerrorists, 3));
-        assert!(!team_matches(TeamFilter::CounterTerrorists, 2));
-        assert!(!team_matches(TeamFilter::None, 2));
-        assert!(!team_matches(TeamFilter::None, 3));
-        assert!(!team_matches(TeamFilter::All, 1));
-        assert!(!team_matches(TeamFilter::All, 0));
+        assert!(team_matches(RandomSpawnWorld::All, 2));
+        assert!(team_matches(RandomSpawnWorld::All, 3));
+        assert!(team_matches(RandomSpawnWorld::Terrorists, 2));
+        assert!(!team_matches(RandomSpawnWorld::Terrorists, 3));
+        assert!(team_matches(RandomSpawnWorld::CounterTerrorists, 3));
+        assert!(!team_matches(RandomSpawnWorld::CounterTerrorists, 2));
+        assert!(!team_matches(RandomSpawnWorld::None, 2));
+        assert!(!team_matches(RandomSpawnWorld::None, 3));
+        assert!(!team_matches(RandomSpawnWorld::All, 1));
+        assert!(!team_matches(RandomSpawnWorld::All, 0));
     }
 
     #[test]
-    fn random_spawn_none_filter_is_a_noop_without_querying_new_imports() {
+    fn disabled_random_spawn_capability_is_a_noop_without_querying_new_imports() {
         let _imports = crate::NATIVE_IMPORT_TEST.lock().unwrap();
         crate::test_support::init_plugify_strings();
         clear_imports();
         let _reset = ResetImports;
-        let mode = configured_mode(
-            r#"{
-    "modes": [
-        {
-            "id": "spawn-disabled",
-            "enabled": true,
-            "name": "Spawn disabled",
-            "description": "None means no players use deathmatch spawn points",
-            "rules": {
-                "random_spawn": "none"
-            }
-        }
-    ]
-}"#,
-        );
-        assert!(apply(player(), &mode, || panic!("disabled random spawn queried player action state")).is_ok());
+        assert!(apply(player(), false, || panic!("disabled random spawn queried player action state")).is_ok());
     }
 
     #[test]
@@ -385,22 +375,7 @@ mod tests {
         install_imports();
         let _reset = ResetImports;
         TEAM.store(3, Ordering::Relaxed);
-        let mode = configured_mode(
-            r#"{
-    "modes": [
-        {
-            "id": "terrorist-spawn",
-            "enabled": true,
-            "name": "T spawn",
-            "description": "Counter-terrorists are not selected",
-            "rules": {
-                "random_spawn": "terrorists"
-            }
-        }
-    ]
-}"#,
-        );
-        assert!(apply(player(), &mode, || true).is_ok());
+        assert!(apply(player(), false, || true).is_ok());
         assert_eq!(SELECTOR_PAWN.load(Ordering::Relaxed), -1);
         assert!(TELEPORTS.lock().unwrap().is_empty());
     }
@@ -412,7 +387,7 @@ mod tests {
         install_imports();
         let _reset = ResetImports;
         NO_SPAWN_POINTS.store(true, Ordering::Relaxed);
-        assert!(apply(player(), &random_spawn_mode(), || true).is_ok());
+        assert!(apply(player(), true, || true).is_ok());
         assert_eq!(SELECTOR_PAWN.load(Ordering::Relaxed), -1);
         assert!(TELEPORTS.lock().unwrap().is_empty());
     }
@@ -422,19 +397,7 @@ mod tests {
         crate::test_support::init_plugify_strings();
         clear_imports();
         let _reset = ResetImports;
-        let mode = configured_mode(
-            r#"{
-    "modes": [
-        {
-            "id": "legacy",
-            "enabled": true,
-            "name": "Legacy",
-            "description": "No random spawn capability"
-        }
-    ]
-}"#,
-        );
-        assert!(apply(player(), &mode, || panic!("legacy mode queried player action state")).is_ok());
+        assert!(apply(player(), false, || panic!("disabled capability queried player action state")).is_ok());
     }
 
     #[test]
@@ -444,7 +407,7 @@ mod tests {
         install_imports();
         let _reset = ResetImports;
         let mut checks = 0;
-        let result = apply(player(), &random_spawn_mode(), || {
+        let result = apply(player(), true, || {
             checks += 1;
             checks < 4
         });
@@ -459,7 +422,7 @@ mod tests {
         crate::test_support::init_plugify_strings();
         install_imports();
         let _reset = ResetImports;
-        assert!(apply(player(), &random_spawn_mode(), || true).is_ok());
+        assert!(apply(player(), true, || true).is_ok());
         let start = SELECTOR_START.load(Ordering::Relaxed);
         assert!(
             matches!(start, SPAWN_A | SPAWN_B),
@@ -486,11 +449,11 @@ mod tests {
         install_imports();
         let _reset = ResetImports;
         SELECTOR_RESULT.store(1, Ordering::Relaxed);
-        assert!(apply(player(), &random_spawn_mode(), || true).is_ok());
+        assert!(apply(player(), true, || true).is_ok());
         assert_eq!(SELECTOR_PAWN.load(Ordering::Relaxed), PAWN);
         assert!(TELEPORTS.lock().unwrap().is_empty());
         SELECTOR_RESULT.store(2, Ordering::Relaxed);
-        let error = apply(player(), &random_spawn_mode(), || true).unwrap_err();
+        let error = apply(player(), true, || true).unwrap_err();
         assert_eq!(error.scope, crate::fault::Scope::Mechanism(Mechanism::RandomSpawn));
         assert!(TELEPORTS.lock().unwrap().is_empty());
     }
@@ -559,13 +522,16 @@ mod tests {
         WRITES.store(0, Ordering::Relaxed);
         let mut mode = random_spawn_mode();
         let mut parameters = crate::parameters::Parameters::default();
-        mode.random_spawn = None;
-        parameters.apply(&mode).unwrap();
+        mode.world.random_spawn = None;
+        parameters.apply(&mode, Default::default()).unwrap();
         assert_eq!(WRITES.load(Ordering::Relaxed), 0);
-        mode.random_spawn = Some(TeamFilter::None);
-        parameters.apply(&mode).unwrap();
+        mode.world.random_spawn = Some(RandomSpawnWorld::None);
+        parameters.apply(&mode, Default::default()).unwrap();
         assert_eq!(CONVAR.load(Ordering::Relaxed), 0);
-        assert!(apply(player(), &mode, || true).is_ok(), "none must not call the absent selector");
+        assert!(
+            apply(player(), false, || true).is_ok(),
+            "disabled capability must not call the absent selector"
+        );
         parameters.restore().unwrap();
         assert_eq!(CONVAR.load(Ordering::Relaxed), 2);
         assert_eq!(WRITES.load(Ordering::Relaxed), 2);

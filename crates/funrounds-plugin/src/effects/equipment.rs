@@ -4,12 +4,12 @@
 use super::__s2sdk_GetWeaponItemDefinition;
 use crate::{
     capability::{Probe, imports},
-    fault::{Fault, PlayerFailure},
+    fault::{Fault, PlayerFailure, PlayerResult},
     game::{LivePlayer, engine_removal_acknowledged, live_entity_pointer},
     s2sdk,
 };
 pub use funrounds_core::GrenadeKind;
-use funrounds_core::{Mode, PlayerTask, TeamFilter, WeaponSlot, item_classname, item_id, weapon_slot};
+use funrounds_core::{PlayerTask, WeaponSlot, item_classname, item_id, v2, weapon_slot};
 use plugify::Str;
 use std::collections::{HashMap, HashSet};
 
@@ -29,17 +29,29 @@ pub(crate) struct GroundKnives {
 
 impl GroundKnives {
     pub fn positions(self) -> impl Iterator<Item = plugify::Vec3> {
-        (0..self.extra).map(move |index| {
-            let angle = std::f32::consts::TAU * f32::from(index) / f32::from(self.extra);
-            let (sin, cos) = angle.sin_cos();
-            // Stay inside the occupied horizontal player hull at spawn.
-            let radius = if self.extra == 1 { 0.0 } else { 12.0 };
-            plugify::Vec3 {
-                x: self.origin.x + radius * cos,
-                y: self.origin.y + radius * sin,
-                z: self.origin.z + 16.0,
-            }
-        })
+        ground_knife_positions(self.origin, self.extra)
+    }
+}
+
+fn ground_knife_positions(origin: plugify::Vec3, extra: u8) -> impl Iterator<Item = plugify::Vec3> {
+    (0..extra).map(move |index| {
+        let angle = std::f32::consts::TAU * f32::from(index) / f32::from(extra);
+        let (sin, cos) = angle.sin_cos();
+        // Stay inside the occupied horizontal player hull at spawn.
+        let radius = if extra == 1 { 0.0 } else { 12.0 };
+        plugify::Vec3 {
+            x: origin.x + radius * cos,
+            y: origin.y + radius * sin,
+            z: origin.z + 16.0,
+        }
+    })
+}
+
+pub(crate) fn ground_knife_definition(team: s2sdk::CSTeam) -> u16 {
+    if team == s2sdk::CSTeam::T {
+        T_KNIFE_DEFINITION
+    } else {
+        CT_KNIFE_DEFINITION
     }
 }
 
@@ -84,14 +96,28 @@ pub enum Action {
         map_epoch: u64,
         action_id: u64,
         handle: i32,
-        unowned_only: bool,
+        owner: RemovalOwner,
     },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RemovalOwner {
+    Created,
+    WorldDrop,
+    PawnItem(i32),
 }
 
 struct Transaction {
     refill: Refill,
     in_flight: bool,
     cancelled: bool,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct OverlayLoadout {
+    pub id: u64,
+    pub items: Vec<String>,
+    reconcile_weapons: bool,
 }
 
 #[derive(Default)]
@@ -101,12 +127,20 @@ pub struct EquipmentLifecycle {
     next_action_id: u64,
     map_epoch: u64,
     transactions: HashMap<u64, Transaction>,
-    aborted_births: HashMap<i32, PlayerTask>,
+    births: HashMap<i32, (PlayerTask, BirthOutcome)>,
+    overlays: HashMap<i32, (PlayerTask, OverlayLoadout)>,
     retiring: HashSet<i32>,
+    retiring_pawn_items: HashMap<i32, i32>,
     world_drops: HashSet<i32>,
     retiring_world_drops: HashSet<i32>,
     ground_knife_slots: HashSet<i32>,
     removing: HashMap<i32, u64>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BirthOutcome {
+    Aborted,
+    Committed,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -196,10 +230,14 @@ impl EquipmentLifecycle {
                 map_epoch,
                 action_id,
                 handle,
-                unowned_only,
+                owner,
             } => {
                 map_epoch == self.map_epoch
-                    && (if unowned_only { &self.retiring_world_drops } else { &self.retiring }).contains(&handle)
+                    && match owner {
+                        RemovalOwner::Created => self.retiring.contains(&handle),
+                        RemovalOwner::WorldDrop => self.retiring_world_drops.contains(&handle),
+                        RemovalOwner::PawnItem(pawn) => self.retiring_pawn_items.get(&handle) == Some(&pawn),
+                    }
                     && self.removing.get(&handle) == Some(&action_id)
             }
         }
@@ -227,20 +265,61 @@ impl EquipmentLifecycle {
     }
 
     pub(crate) fn abort_birth(&mut self, task: PlayerTask) {
-        self.aborted_births.insert(task.player.slot, task);
+        self.births.insert(task.player.slot, (task, BirthOutcome::Aborted));
     }
 
     pub(crate) fn birth_aborted(&self, task: PlayerTask) -> bool {
-        self.aborted_births.get(&task.player.slot) == Some(&task)
+        self.births.get(&task.player.slot) == Some(&(task, BirthOutcome::Aborted))
+    }
+
+    pub(crate) fn commit_birth(&mut self, task: PlayerTask) {
+        self.births.insert(task.player.slot, (task, BirthOutcome::Committed));
+    }
+
+    pub(crate) fn birth_committed(&self, task: PlayerTask) -> bool {
+        self.births.get(&task.player.slot) == Some(&(task, BirthOutcome::Committed))
+    }
+
+    pub(crate) fn pawn_item_retirement_pending(&self, pawn: u32) -> bool {
+        self.retiring_pawn_items.values().any(|&owner| owner as u32 == pawn)
+    }
+
+    pub(crate) fn queue_overlay(&mut self, task: PlayerTask, items: Vec<String>, reconcile_weapons: bool) -> OverlayLoadout {
+        self.next_id = self.next_id.checked_add(1).expect("overlay loadout sequence exhausted");
+        let reconcile_weapons = reconcile_weapons || self.overlay_request(task).is_some_and(|request| request.reconcile_weapons);
+        let request = OverlayLoadout {
+            id: self.next_id,
+            items,
+            reconcile_weapons,
+        };
+        self.overlays.insert(task.player.slot, (task, request.clone()));
+        request
+    }
+
+    pub(crate) fn overlay_request(&self, task: PlayerTask) -> Option<&OverlayLoadout> {
+        self.overlays
+            .get(&task.player.slot)
+            .filter(|(owner, _)| *owner == task)
+            .map(|(_, request)| request)
+    }
+
+    pub(crate) fn settle_overlay(&mut self, task: PlayerTask, id: u64) -> bool {
+        if self.overlay_request(task).is_none_or(|request| request.id != id) {
+            return false;
+        }
+        self.overlays.remove(&task.player.slot);
+        true
     }
 
     pub fn cancel_player(&mut self, slot: i32) {
-        self.aborted_births.remove(&slot);
+        self.births.remove(&slot);
+        self.overlays.remove(&slot);
         self.cancel_matching(|refill| refill.task.player.slot == slot);
     }
 
     pub fn cancel_all(&mut self) {
-        self.aborted_births.clear();
+        self.births.clear();
+        self.overlays.clear();
         self.cancel_matching(|_| true);
         self.retiring_world_drops.extend(self.world_drops.drain());
         self.ground_knife_slots.clear();
@@ -278,8 +357,10 @@ impl EquipmentLifecycle {
         self.ammo_recovery = Default::default();
         self.map_epoch = self.map_epoch.checked_add(1).expect("grenade refill map epoch exhausted");
         self.transactions.clear();
-        self.aborted_births.clear();
+        self.births.clear();
+        self.overlays.clear();
         self.retiring.clear();
+        self.retiring_pawn_items.clear();
         self.world_drops.clear();
         self.retiring_world_drops.clear();
         self.ground_knife_slots.clear();
@@ -344,19 +425,24 @@ impl EquipmentLifecycle {
                     map_epoch,
                     action_id,
                     handle,
-                    unowned_only,
+                    owner,
                 },
                 ActionResult::Removed(gone),
             ) => {
                 if map_epoch == self.map_epoch && self.removing.get(&handle) == Some(&action_id) {
                     self.removing.remove(&handle);
                     if gone {
-                        (if unowned_only {
-                            &mut self.retiring_world_drops
-                        } else {
-                            &mut self.retiring
-                        })
-                        .remove(&handle);
+                        match owner {
+                            RemovalOwner::Created => {
+                                self.retiring.remove(&handle);
+                            }
+                            RemovalOwner::WorldDrop => {
+                                self.retiring_world_drops.remove(&handle);
+                            }
+                            RemovalOwner::PawnItem(_) => {
+                                self.retiring_pawn_items.remove(&handle);
+                            }
+                        }
                     }
                 }
                 Ok(Completion::default())
@@ -404,15 +490,22 @@ impl EquipmentLifecycle {
 
     fn cleanup_actions_with(&mut self, mut valid: impl FnMut(i32) -> bool) -> Vec<Action> {
         self.retiring.retain(|handle| valid(*handle));
+        self.retiring_pawn_items.retain(|handle, _| valid(*handle));
         self.retiring_world_drops.retain(|handle| valid(*handle));
-        self.removing
-            .retain(|handle, _| self.retiring.contains(handle) || self.retiring_world_drops.contains(handle));
+        self.removing.retain(|handle, _| {
+            self.retiring.contains(handle) || self.retiring_pawn_items.contains_key(handle) || self.retiring_world_drops.contains(handle)
+        });
         let mut actions = Vec::new();
-        for (handle, unowned_only) in self
+        for (handle, owner) in self
             .retiring
             .iter()
-            .map(|handle| (*handle, false))
-            .chain(self.retiring_world_drops.iter().map(|handle| (*handle, true)))
+            .map(|&handle| (handle, RemovalOwner::Created))
+            .chain(self.retiring_world_drops.iter().map(|&handle| (handle, RemovalOwner::WorldDrop)))
+            .chain(
+                self.retiring_pawn_items
+                    .iter()
+                    .map(|(&handle, &pawn)| (handle, RemovalOwner::PawnItem(pawn))),
+            )
         {
             if self.removing.contains_key(&handle) {
                 continue;
@@ -423,14 +516,19 @@ impl EquipmentLifecycle {
                 map_epoch: self.map_epoch,
                 action_id: self.next_action_id,
                 handle,
-                unowned_only,
+                owner,
             });
         }
         actions
     }
 
     pub fn is_clean(&self) -> bool {
-        self.transactions.is_empty() && self.retiring.is_empty() && self.retiring_world_drops.is_empty() && self.removing.is_empty()
+        self.transactions.is_empty()
+            && self.overlays.is_empty()
+            && self.retiring.is_empty()
+            && self.retiring_world_drops.is_empty()
+            && self.retiring_pawn_items.is_empty()
+            && self.removing.is_empty()
     }
 }
 
@@ -449,9 +547,15 @@ pub fn refill_probe(grenade_event: bool) -> Probe {
 pub fn execute(action: Action, mut current: impl FnMut() -> bool) -> ActionResult {
     match action {
         Action::Refill(refill) => ActionResult::Refilled(execute_refill(refill, current)),
-        Action::Remove { handle, unowned_only, .. } => {
-            if !s2sdk::IsValidEntHandle(handle) || (unowned_only && s2sdk::GetEntityOwner(handle) != -1) {
+        Action::Remove { handle, owner, .. } => {
+            if !s2sdk::IsValidEntHandle(handle) {
                 return ActionResult::Removed(true);
+            }
+            if !matches!(owner, RemovalOwner::Created) {
+                let actual = s2sdk::GetEntityOwner(handle);
+                if actual != -1 && !matches!(owner, RemovalOwner::PawnItem(pawn) if pawn == actual) {
+                    return ActionResult::Removed(true);
+                }
             }
             if current() {
                 s2sdk::RemoveEntity(handle);
@@ -686,6 +790,58 @@ fn weapon_snapshot(
     })
 }
 
+pub(super) struct OverlayWeapon {
+    handle: i32,
+    classname: String,
+    item_definition: u16,
+}
+
+fn overlay_drop_owned(pawn: i32, handle: i32) -> bool {
+    s2sdk::IsValidEntHandle(handle) && {
+        let owner = s2sdk::GetEntityOwner(handle);
+        owner == -1 || owner == pawn
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OverlayWeaponLocation {
+    Equipped,
+    LooseKnife,
+}
+
+fn overlay_weapon_location(
+    player: LivePlayer,
+    receipt: &OverlayWeapon,
+    read_definition: unsafe extern "C" fn(i32) -> u16,
+) -> Option<OverlayWeaponLocation> {
+    let handle = receipt.handle;
+    if !s2sdk::IsValidEntHandle(handle)
+        || receipt.classname != s2sdk::GetEntityClassname(handle).as_str()
+        || receipt.item_definition != unsafe { read_definition(handle) }
+    {
+        return None;
+    }
+    let owner = s2sdk::GetEntityOwner(handle);
+    if owner == player.pawn_handle && s2sdk::GetClientWeapons(player.slot).iter().any(|&owned| owned == handle) {
+        Some(OverlayWeaponLocation::Equipped)
+    } else if (owner == -1 || owner == player.pawn_handle) && is_knife_classname(&receipt.classname) {
+        Some(OverlayWeaponLocation::LooseKnife)
+    } else {
+        None
+    }
+}
+
+fn remove_overlay_ground_item(pawn: i32, handle: i32, current: &impl Fn() -> bool) -> PlayerResult<()> {
+    super::run_equipment_action(current, || s2sdk::RemoveEntity(handle))?;
+    if !engine_removal_acknowledged(handle) && overlay_drop_owned(pawn, handle) {
+        return Err(PlayerFailure::failed(
+            "loadout.overlay_remove",
+            format!("native removal did not retire ground knife {handle}"),
+        ));
+    }
+    Ok(())
+}
+
 fn snapshot_matches(snapshot: &WeaponSnapshot, classname: &str, item_definition: u16) -> bool {
     snapshot.classname == classname && snapshot.item_definition == item_definition
 }
@@ -721,6 +877,7 @@ fn upgrade_weapon_readback_matches(requested: &str, readback: UpgradeWeaponReadb
 }
 
 pub(super) struct EquipmentReplacement {
+    overlay: Option<u64>,
     previous: Vec<WeaponSnapshot>,
     created: Vec<(i32, String)>,
     retiring: Vec<i32>,
@@ -770,24 +927,164 @@ enum EquipmentGrantOutcome {
 }
 
 impl super::Effect {
-    pub(super) fn replace_equipment_inner(&mut self, equipment: &[String], mode: &Mode, current: &impl Fn() -> bool) -> Result<(), PlayerFailure> {
-        self.replace_equipment_targets(equipment, mode, None, current)
+    pub(super) fn retire_overlay_weapons(&mut self, lifecycle: &mut EquipmentLifecycle) {
+        if let Some(replacement) = &mut self.replacement {
+            // A partial replacement may have removed an earlier grant. Don't restore that
+            // grant as part of undoing the unfinished operation during effect retirement.
+            replacement
+                .previous
+                .retain(|weapon| !self.overlay_weapons.iter().any(|owned| owned.handle == weapon.handle));
+        }
+        let pawn = self.player.pawn_handle;
+        lifecycle.retiring_pawn_items.extend(
+            self.overlay_weapons
+                .drain(..)
+                .map(|weapon| (weapon.handle, pawn))
+                .chain(self.overlay_ground_knives.drain(..).map(|handle| (handle, pawn))),
+        );
+    }
+
+    pub(crate) fn overlay_loadout_id(&self) -> Option<u64> {
+        self.replacement.as_ref()?.overlay
+    }
+
+    pub(crate) fn apply_overlay_loadout(&mut self, request: &OverlayLoadout, current: impl Fn() -> bool) -> PlayerResult<()> {
+        super::ensure_equipment_action_current(&current)?;
+        let player = self.player;
+        if LivePlayer::resolve(player.slot) != Some(player) {
+            return Err(PlayerFailure::stale("player identity changed before applying an overlay loadout"));
+        }
+        let mut loadout = self.state.loadout.clone();
+        let team = s2sdk::GetClientTeam(player.slot);
+        let read_definition = unsafe { __s2sdk_GetWeaponItemDefinition }.expect("required native ABI checked at startup");
+        // Retire only the entities this overlay path actually created, never an item already present at grant time.
+        for index in (0..self.overlay_weapons.len()).rev() {
+            let receipt = &self.overlay_weapons[index];
+            let handle = receipt.handle;
+            let Some(location) = overlay_weapon_location(player, receipt, read_definition) else {
+                self.overlay_weapons.remove(index);
+                continue;
+            };
+            let keep = (loadout.knives > 0 && is_knife_classname(&receipt.classname))
+                || request
+                    .items
+                    .iter()
+                    .filter_map(|item| item_classname(item))
+                    .any(|requested| item_identity_matches(team_weapon(requested, team), Some(&receipt.classname), receipt.item_definition));
+            if keep {
+                continue;
+            }
+            if location == OverlayWeaponLocation::Equipped {
+                super::run_equipment_action(&current, || s2sdk::RemoveWeapon(player.slot, handle))?;
+                if LivePlayer::resolve(player.slot) != Some(player) {
+                    return Err(PlayerFailure::stale("player changed during overlay equipment removal"));
+                }
+            }
+            match overlay_weapon_location(player, receipt, read_definition) {
+                Some(OverlayWeaponLocation::Equipped) => {
+                    return Err(PlayerFailure::failed(
+                        "loadout.overlay_remove",
+                        format!("native removal did not detach grant weapon {handle}"),
+                    ));
+                }
+                Some(OverlayWeaponLocation::LooseKnife) => remove_overlay_ground_item(player.pawn_handle, handle, &current)?,
+                None => {}
+            }
+            self.overlay_weapons.remove(index);
+        }
+        self.reconcile_overlay_ground_knives(team, &current)?;
+        let mode_id = self.mode_id.clone();
+        // Knife-only changes don't clear or refill the player's existing firearms.
+        let items = if request.reconcile_weapons {
+            request.items.as_slice()
+        } else {
+            loadout.clear = false;
+            &[]
+        };
+        let result = self.replace_equipment_inner(items, &loadout, &mode_id, &current);
+        if let Some(replacement) = &mut self.replacement {
+            replacement.overlay = Some(request.id);
+        }
+        result
+    }
+
+    fn reconcile_overlay_ground_knives(&mut self, team: s2sdk::CSTeam, current: &impl Fn() -> bool) -> PlayerResult<()> {
+        let pawn = self.player.pawn_handle;
+        let desired = usize::from(self.state.loadout.knives.saturating_sub(1).saturating_sub(self.birth_ground_knives));
+        let knives = &mut self.overlay_ground_knives;
+        while knives.len() > desired {
+            let handle = knives[knives.len() - 1];
+            if overlay_drop_owned(pawn, handle) {
+                remove_overlay_ground_item(pawn, handle, current)?;
+            }
+            knives.pop();
+        }
+        let missing = (desired - knives.len()) as u8;
+        if missing != 0 {
+            super::ensure_equipment_action_current(current)?;
+            let origin = s2sdk::GetEntityAbsOrigin(pawn);
+            for position in ground_knife_positions(origin, missing) {
+                super::ensure_equipment_action_current(current)?;
+                let handle = crate::imomoe_native_base::CreateWorldItem(ground_knife_definition(team), &position, false);
+                if handle == -1 {
+                    return Err(PlayerFailure::failed("loadout.overlay_knife", "world knife could not be created"));
+                }
+                // Record the handle before revalidation so cleanup owns it even if the native call retired the action.
+                knives.push(handle);
+                super::ensure_equipment_action_current(current)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn commit_overlay_loadout(&mut self) {
+        let Some(replacement) = self.replacement.take() else { return };
+        let read_definition = unsafe { __s2sdk_GetWeaponItemDefinition }.expect("required native ABI checked at startup");
+        self.overlay_weapons
+            .retain(|receipt| overlay_weapon_location(self.player, receipt, read_definition).is_some());
+        self.overlay_weapons
+            .extend(replacement.created.into_iter().filter_map(|(handle, classname)| {
+                if !s2sdk::IsValidEntHandle(handle)
+                    || s2sdk::GetEntityOwner(handle) != self.player.pawn_handle
+                    || !s2sdk::GetClientWeapons(self.player.slot).iter().any(|&owned| owned == handle)
+                    || s2sdk::GetEntityClassname(handle).as_str() != classname
+                {
+                    return None;
+                }
+                Some(OverlayWeapon {
+                    handle,
+                    classname,
+                    item_definition: unsafe { read_definition(handle) },
+                })
+            }));
+    }
+
+    pub(super) fn replace_equipment_inner(
+        &mut self,
+        equipment: &[String],
+        loadout: &v2::LoadoutPack,
+        mode_id: &str,
+        current: &impl Fn() -> bool,
+    ) -> Result<(), PlayerFailure> {
+        self.replace_equipment_targets(equipment, loadout, mode_id, None, current)
     }
 
     pub(super) fn replace_weapon_inner(
         &mut self,
         target: i32,
         equipment: &[String],
-        mode: &Mode,
+        loadout: &v2::LoadoutPack,
+        mode_id: &str,
         current: &impl Fn() -> bool,
     ) -> Result<(), PlayerFailure> {
-        self.replace_equipment_targets(equipment, mode, Some(target), current)
+        self.replace_equipment_targets(equipment, loadout, mode_id, Some(target), current)
     }
 
     fn replace_equipment_targets(
         &mut self,
         equipment: &[String],
-        mode: &Mode,
+        loadout: &v2::LoadoutPack,
+        mode_id: &str,
         target: Option<i32>,
         current: &impl Fn() -> bool,
     ) -> Result<(), PlayerFailure> {
@@ -795,9 +1092,9 @@ impl super::Effect {
             return Err(PlayerFailure::stale("player identity changed before replacing equipment"));
         }
         let team = s2sdk::GetClientTeam(self.player.slot);
-        let clear_weapons = target.is_some() || team_filter_matches(mode.clear_weapons, team);
-        let give_weapons = target.is_some() || team_filter_matches(mode.give_weapons, team);
-        let give_knife = target.is_none() && team_filter_matches(mode.give_knife.recipients(), team);
+        let clear_weapons = target.is_some() || loadout.clear;
+        let give_weapons = target.is_some() || !equipment.is_empty();
+        let give_knife = target.is_none() && loadout.knives > 0;
         let inventory = s2sdk::GetClientWeapons(self.player.slot)
             .iter()
             .copied()
@@ -850,6 +1147,7 @@ impl super::Effect {
             return Ok(());
         }
         self.replacement = Some(EquipmentReplacement {
+            overlay: None,
             previous,
             created: Vec::new(),
             retiring: Vec::new(),
@@ -872,14 +1170,15 @@ impl super::Effect {
             }
         }
         let requests = equipment_requests(equipment_to_give);
-        self.grant_equipment_items(&requests, mode, target, team, current)?;
+        self.grant_equipment_items(&requests, loadout, mode_id, target, team, current)?;
         Ok(())
     }
 
     pub(super) fn grant_equipment_items(
         &mut self,
         requests: &[EquipmentRequest],
-        mode: &Mode,
+        loadout: &v2::LoadoutPack,
+        mode_id: &str,
         target: Option<i32>,
         team: s2sdk::CSTeam,
         current: &impl Fn() -> bool,
@@ -966,12 +1265,13 @@ impl super::Effect {
                     "equipment",
                     "loadout grant deferred slot={} mode={} equipment[{equipment_index}] requested={name} handle={handle} returned_class={} expected_definition={expected_definition:?} actual_definition=not-read inventory={current_weapons:?} tick={issued_tick}",
                     self.player.slot,
-                    mode.id,
+                    mode_id,
                     returned_class.as_deref().unwrap_or("<invalid-handle>"),
                     current_weapons = observed_inventory(),
                 );
                 self.pending_loadout = Some(super::PendingLoadout {
-                    mode: mode.clone(),
+                    mode_id: mode_id.to_owned(),
+                    loadout: loadout.clone(),
                     team,
                     remaining: requests[position + 1..].to_vec(),
                 });
@@ -988,7 +1288,7 @@ impl super::Effect {
             .map_err(|reason| {
                 let detail = format!(
                     "loadout grant failed mode={} equipment[{equipment_index}] requested={name} handle={handle} returned_class={} expected_definition={expected_definition:?} actual_definition={} current_weapons={:?}: {reason}",
-                    mode.id,
+                    mode_id,
                     returned_class.as_deref().unwrap_or("<invalid-handle>"),
                     item_definition_diagnostic(actual_definition),
                     observed_inventory(),
@@ -1002,7 +1302,7 @@ impl super::Effect {
                     "equipment",
                     "loadout grant slot={} mode={} draw={} requested={name} handle={handle} returned_class={} expected_definition={expected_definition:?} actual_definition={actual_definition_label} outcome={outcome:?} inventory={current_weapons:?}",
                     self.player.slot,
-                    mode.id,
+                    mode_id,
                     equipment_index + 1,
                     returned_class.as_deref().unwrap_or("<invalid-handle>"),
                     actual_definition_label = item_definition_diagnostic(actual_definition),
@@ -1060,7 +1360,7 @@ impl super::Effect {
         self.ground_knife_origin = None;
         let Some(replacement) = self.replacement.as_mut() else { return };
         replacement.account_grant(self.player);
-        replacement.retire_created(refills);
+        replacement.retire_created(refills, self.player.pawn_handle);
         replacement.rollback_ready = false;
         if replacement.removals_complete(refills) {
             if restore_inventory && LivePlayer::resolve(self.player.slot) == Some(self.player) {
@@ -1085,7 +1385,8 @@ fn replaces_weapon(name: &str) -> bool {
     name != "weapon_c4"
 }
 
-fn team_filter_matches(filter: TeamFilter, team: s2sdk::CSTeam) -> bool {
+#[cfg(test)]
+fn team_filter_matches(filter: funrounds_core::TeamFilter, team: s2sdk::CSTeam) -> bool {
     filter.matches(team as i32)
 }
 
@@ -1356,15 +1657,16 @@ impl EquipmentReplacement {
         self.record_grant(handle, inventory_before, classname, current)
     }
 
-    fn retire_created(&mut self, refills: &mut EquipmentLifecycle) {
-        refills.retiring.extend(self.created.iter().map(|(handle, _)| *handle));
-        self.retiring.extend(self.created.iter().map(|(handle, _)| *handle));
-        self.created.clear();
+    fn retire_created(&mut self, refills: &mut EquipmentLifecycle, pawn: i32) {
+        for (handle, _) in self.created.drain(..) {
+            refills.retiring_pawn_items.insert(handle, pawn);
+            self.retiring.push(handle);
+        }
         self.pending_confirmation = None;
     }
 
     fn removals_complete(&mut self, refills: &EquipmentLifecycle) -> bool {
-        self.retiring.retain(|handle| refills.retiring.contains(handle));
+        self.retiring.retain(|handle| refills.retiring_pawn_items.contains_key(handle));
         self.retiring.is_empty()
     }
 
@@ -1481,7 +1783,7 @@ fn team_weapon(name: &str, team: s2sdk::CSTeam) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use funrounds_core::{Capabilities, PlayerTracker, RoundController};
+    use funrounds_core::{Capabilities, PlayerTracker, v2::RoundController};
 
     fn original_weapon(handle: i32, classname: &str) -> WeaponSnapshot {
         WeaponSnapshot {
@@ -1496,6 +1798,7 @@ mod tests {
     fn failed_loadout_keeps_unverified_and_created_grants_through_panic_and_delayed_deletion() {
         let handle = 0x81003040u32 as i32;
         let mut replacement = EquipmentReplacement {
+            overlay: None,
             previous: vec![original_weapon(12, "weapon_ak47")],
             created: Vec::new(),
             retiring: Vec::new(),
@@ -1522,7 +1825,7 @@ mod tests {
         );
 
         let mut refills = EquipmentLifecycle::default();
-        replacement.retire_created(&mut refills);
+        replacement.retire_created(&mut refills, 200);
         assert!(!replacement.removals_complete(&refills));
         assert!(!refills.is_clean());
         let remove = refills.cleanup_actions_with(|candidate| candidate == handle)[0];
@@ -1541,6 +1844,7 @@ mod tests {
         use std::cell::Cell;
 
         let mut replacement = EquipmentReplacement {
+            overlay: None,
             previous: vec![original_weapon(12, "weapon_ak47")],
             created: Vec::new(),
             retiring: Vec::new(),
@@ -1603,7 +1907,13 @@ mod tests {
         equipment.cancel_all();
         let cleanup = equipment.cleanup_actions_with(|_| true);
         assert_eq!(cleanup.len(), 2);
-        assert!(cleanup.iter().all(|action| matches!(action, Action::Remove { unowned_only: true, .. })));
+        assert!(cleanup.iter().all(|action| matches!(
+            action,
+            Action::Remove {
+                owner: super::RemovalOwner::WorldDrop,
+                ..
+            }
+        )));
         let previous = unsafe {
             (
                 s2sdk::__s2sdk_IsValidEntHandle,
@@ -1642,6 +1952,7 @@ mod tests {
     fn rollback_waits_for_failed_grant_retirement_before_retry() {
         let handle = 0x81003040u32 as i32;
         let mut replacement = EquipmentReplacement {
+            overlay: None,
             previous: vec![original_weapon(12, "weapon_ak47")],
             created: vec![(handle, "weapon_mag7".into())],
             retiring: Vec::new(),
@@ -1652,7 +1963,7 @@ mod tests {
         };
         let mut refills = EquipmentLifecycle::default();
 
-        replacement.retire_created(&mut refills);
+        replacement.retire_created(&mut refills, 200);
         assert!(!replacement.rollback_ready());
         assert!(!replacement.removals_complete(&refills));
 
@@ -1676,6 +1987,7 @@ mod tests {
     #[test]
     fn failed_loadout_never_claims_c4_or_a_preexisting_grant() {
         let mut replacement = EquipmentReplacement {
+            overlay: None,
             previous: vec![original_weapon(12, "weapon_ak47")],
             created: Vec::new(),
             retiring: Vec::new(),
@@ -1688,7 +2000,7 @@ mod tests {
         replacement.pending_grant = Some((13, vec![11]));
         replacement.account_grant_with(|_| Some("weapon_c4".into()));
         let mut refills = EquipmentLifecycle::default();
-        replacement.retire_created(&mut refills);
+        replacement.retire_created(&mut refills, 200);
         assert!(replacement.removals_complete(&refills));
         assert!(refills.is_clean());
     }
@@ -1697,6 +2009,7 @@ mod tests {
     fn retiring_a_deferred_grant_cancels_confirmation_but_keeps_rollback_cleanup() {
         let handle = 0x8100_3040u32 as i32;
         let mut replacement = EquipmentReplacement {
+            overlay: None,
             previous: vec![original_weapon(12, "weapon_ak47")],
             created: vec![(handle, "weapon_mp7".into())],
             retiring: Vec::new(),
@@ -1713,7 +2026,7 @@ mod tests {
         };
         let mut refills = EquipmentLifecycle::default();
 
-        replacement.retire_created(&mut refills);
+        replacement.retire_created(&mut refills, 200);
 
         assert!(replacement.pending_confirmation().is_none());
         assert_eq!(replacement.previous, [original_weapon(12, "weapon_ak47")]);
@@ -1727,6 +2040,7 @@ mod tests {
     #[test]
     fn upgrade_grant_accepts_new_native_drops_but_not_preexisting_or_wrong_items() {
         let mut replacement = EquipmentReplacement {
+            overlay: None,
             previous: Vec::new(),
             created: vec![(21, "weapon_ak47".into())],
             retiring: Vec::new(),
@@ -2430,6 +2744,7 @@ mod tests {
             give_name: "weapon_m4a1_silencer".into(),
         };
         let mut replacement = EquipmentReplacement {
+            overlay: None,
             previous: vec![snapshot.clone()],
             created: Vec::new(),
             retiring: Vec::new(),

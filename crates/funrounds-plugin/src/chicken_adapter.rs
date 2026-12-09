@@ -225,7 +225,8 @@ pub(crate) enum ChickenAdapterError {
 #[cfg(test)]
 mod tests {
     use super::{ChickenAdapter, ChickenAdapterError};
-    use funrounds_core::{Capabilities, ChickenConfig, ChickenEatOutcome, PlayerTask, PlayerTracker, RoundController};
+    use funrounds_core::v2::RoundController;
+    use funrounds_core::{Capabilities, ChickenConfig, ChickenEatOutcome, PlayerTask, PlayerTracker};
     use rand::{SeedableRng, rngs::StdRng};
 
     fn setup() -> (RoundController, PlayerTracker) {
