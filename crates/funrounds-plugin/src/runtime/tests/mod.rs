@@ -1906,6 +1906,7 @@ fn two_queued_upgrade_actions_draw_again_after_the_first_changes_the_tracked_tar
         crate::s2sdk::__s2sdk_GetClientActiveWeapon = None;
         crate::effects::__s2sdk_GetWeaponItemDefinition = None;
     }
+    reset_takeover_state();
 }
 
 #[test]
@@ -2051,6 +2052,33 @@ static TAKEOVER_WEAPON_READS: std::sync::atomic::AtomicUsize = std::sync::atomic
 static TAKEOVER_WEAPON_SERVICES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static TAKEOVER_LAST_WEAPON_SLOT: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
 static TAKEOVER_WEAPON_GRANTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn reset_takeover_state() {
+    use std::sync::atomic::Ordering::Relaxed;
+    TAKEOVER_PAWN.store(0, Relaxed);
+    TAKEOVER_OBSERVER.store(false, Relaxed);
+    TAKEOVER_LIFE_STATE.store(0, Relaxed);
+    TAKEOVER_PLAYER_ALIVE.store(false, Relaxed);
+    TAKEOVER_CONTROLLER_HANDLE.store(102, Relaxed);
+    TAKEOVER_PAWN_CONTROLLER.store(102, Relaxed);
+    TAKEOVER_TICK.store(22280, Relaxed);
+    TAKEOVER_HELPER_VALID.store(false, Relaxed);
+    TAKEOVER_BUY_TIME.store(15.0f32.to_bits(), Relaxed);
+    TAKEOVER_GAME_TIME.store(0.0f32.to_bits(), Relaxed);
+    TAKEOVER_HEALTHSHOT_HEALTH.store(100.0f32.to_bits(), Relaxed);
+    TAKEOVER_HEALTHSHOT_ALLOW_AT_FULL.store(0, Relaxed);
+    TAKEOVER_HEALTHSHOT_WEAPON.store(-1, Relaxed);
+    TAKEOVER_SECOND_PAWN.store(0, Relaxed);
+    TAKEOVER_FAIL_HEALTHSHOT_HEALTH_RESTORE.store(false, Relaxed);
+    TAKEOVER_CASH.store(1_000, Relaxed);
+    TAKEOVER_CHICKEN_TARGET.store(-1, Relaxed);
+    TAKEOVER_HEALTH.store(100, Relaxed);
+    TAKEOVER_HEALTH_WRITES.store(0, Relaxed);
+    TAKEOVER_WEAPON_READS.store(0, Relaxed);
+    TAKEOVER_WEAPON_SERVICES.store(0, Relaxed);
+    TAKEOVER_LAST_WEAPON_SLOT.store(-1, Relaxed);
+    TAKEOVER_WEAPON_GRANTS.store(0, Relaxed);
+}
 static DROP_IN_INVENTORY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static DROP_OWNER: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
 static DROP_SCALE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1.0f32.to_bits());
@@ -2431,6 +2459,7 @@ unsafe fn clear_takeover_imports() {
         s2sdk::__s2sdk_GetEntityAbsOrigin = None;
         crate::effects::__s2sdk_GetWeaponItemDefinition = None;
     }
+    reset_takeover_state();
 }
 
 unsafe extern "C" fn chicken_test_team(slot: i32) -> crate::s2sdk::CSTeam {
@@ -4220,6 +4249,9 @@ fn protected_dodgeball_damage_consumes_once_without_replaying_the_impact() {
         alive: bool,
         projectile: i32,
         second_pawn: i32,
+        controller_handle: i32,
+        pawn_controller: i32,
+        game_time: u32,
     }
 
     impl Drop for Restore {
@@ -4228,16 +4260,19 @@ fn protected_dodgeball_damage_consumes_once_without_replaying_the_impact() {
             crate::ACTIVE.store(self.active, Ordering::Release);
             crate::PANIC_PENDING.store(self.panic_pending, Ordering::Release);
             crate::CHICKEN_DAMAGE_ACTIVE.store(self.chicken_damage_active, Ordering::Release);
-            TAKEOVER_PAWN.store(self.pawn, Ordering::Relaxed);
-            TAKEOVER_PLAYER_ALIVE.store(self.alive, Ordering::Relaxed);
-            TAKEOVER_CHICKEN_TARGET.store(self.projectile, Ordering::Relaxed);
-            TAKEOVER_SECOND_PAWN.store(self.second_pawn, Ordering::Relaxed);
             unsafe {
                 clear_takeover_imports();
                 s2sdk::__s2sdk_GetClientTeam = None;
                 s2sdk::__s2sdk_GetEntityAbsOrigin = None;
                 s2sdk::__s2sdk_GetEntityAbsVelocity = None;
             }
+            TAKEOVER_PAWN.store(self.pawn, Ordering::Relaxed);
+            TAKEOVER_PLAYER_ALIVE.store(self.alive, Ordering::Relaxed);
+            TAKEOVER_CHICKEN_TARGET.store(self.projectile, Ordering::Relaxed);
+            TAKEOVER_SECOND_PAWN.store(self.second_pawn, Ordering::Relaxed);
+            TAKEOVER_CONTROLLER_HANDLE.store(self.controller_handle, Ordering::Relaxed);
+            TAKEOVER_PAWN_CONTROLLER.store(self.pawn_controller, Ordering::Relaxed);
+            TAKEOVER_GAME_TIME.store(self.game_time, Ordering::Relaxed);
         }
     }
 
@@ -4252,6 +4287,9 @@ fn protected_dodgeball_damage_consumes_once_without_replaying_the_impact() {
         alive: TAKEOVER_PLAYER_ALIVE.swap(true, Ordering::Relaxed),
         projectile: TAKEOVER_CHICKEN_TARGET.swap(600, Ordering::Relaxed),
         second_pawn: TAKEOVER_SECOND_PAWN.swap(500, Ordering::Relaxed),
+        controller_handle: TAKEOVER_CONTROLLER_HANDLE.swap(102, Ordering::Relaxed),
+        pawn_controller: TAKEOVER_PAWN_CONTROLLER.swap(102, Ordering::Relaxed),
+        game_time: TAKEOVER_GAME_TIME.swap(0.0f32.to_bits(), Ordering::Relaxed),
     };
     unsafe {
         install_takeover_imports();
@@ -4662,6 +4700,7 @@ fn pending_spawn_and_takeover_preserve_health_baseline_and_cancel_purchases() {
         install_takeover_imports();
         crate::s2sdk::__s2sdk_GetClientTeam = Some(takeover_team);
     }
+    let _takeover_cleanup = RestoreImports(|| unsafe { clear_takeover_imports() });
     TAKEOVER_PAWN.store(0, Ordering::Relaxed);
     TAKEOVER_PLAYER_ALIVE.store(true, Ordering::Relaxed);
     TAKEOVER_CONTROLLER_HANDLE.store(102, Ordering::Relaxed);
@@ -4740,7 +4779,6 @@ fn pending_spawn_and_takeover_preserve_health_baseline_and_cancel_purchases() {
         runtime.request_healthshot(5).is_ok(),
         "cancelled takeover purchase must allow the new life to buy"
     );
-    unsafe { clear_takeover_imports() };
 }
 
 #[test]
@@ -4973,6 +5011,7 @@ fn bot_takeover_waits_for_a_real_player_pawn_then_moves_owned_state_and_cancels_
     TAKEOVER_WEAPON_READS.store(0, Ordering::Relaxed);
     TAKEOVER_WEAPON_GRANTS.store(0, Ordering::Relaxed);
     unsafe { install_takeover_imports() };
+    let _takeover_cleanup = RestoreImports(|| unsafe { clear_takeover_imports() });
 
     let capabilities = Capabilities {
         bomb_tracking: true,
@@ -5582,7 +5621,6 @@ fn bot_takeover_waits_for_a_real_player_pawn_then_moves_owned_state_and_cancels_
     assert_eq!(player.controller_handle, high_bit_controller);
     assert_eq!(player.pawn_controller(), Some(high_bit_controller));
 
-    unsafe { clear_takeover_imports() };
     assert_eq!(TAKEOVER_WEAPON_READS.load(Ordering::Relaxed), 1);
 }
 

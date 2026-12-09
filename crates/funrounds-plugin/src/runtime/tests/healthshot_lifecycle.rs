@@ -254,6 +254,7 @@ fn forced_round_prestart_from_healthshot_mode_selects_queued_mode_immediately() 
     TAKEOVER_HEALTHSHOT_ALLOW_AT_FULL.store(0, Ordering::Relaxed);
     TAKEOVER_FAIL_HEALTHSHOT_HEALTH_RESTORE.store(false, Ordering::Relaxed);
     unsafe { install_takeover_imports() };
+    let _takeover_cleanup = RestoreImports(|| unsafe { clear_takeover_imports() });
     let _parameters = unsafe {
         mock_imports! {
             s2sdk::__s2sdk_FindConVar = takeover_find_convar;
@@ -299,6 +300,7 @@ fn help_rows_filter_healthshot_by_current_round_demand() {
     TAKEOVER_HEALTHSHOT_ALLOW_AT_FULL.store(0, Ordering::Relaxed);
     TAKEOVER_FAIL_HEALTHSHOT_HEALTH_RESTORE.store(false, Ordering::Relaxed);
     unsafe { install_takeover_imports() };
+    let _takeover_cleanup = RestoreImports(|| unsafe { clear_takeover_imports() });
     let _parameters = unsafe {
         mock_imports! {
             s2sdk::__s2sdk_FindConVar = takeover_find_convar;
